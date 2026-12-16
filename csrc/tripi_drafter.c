@@ -1,0 +1,1375 @@
+/*
+ * tripi_drafter.c - Pure-C DSpark / DFlash / DFlash2 Drafter Loader & SoloSpec LoRA Adapter.
+ */
+#define _GNU_SOURCE
+
+#include "tripi_drafter.h"
+#include "tripi_cix.h"
+#include "tripi_hash.h"
+#include "tripi_json.h"
+#include "tripi_pack_cache.h"
+#include "tripi_safetensors.h"
+#include "tripi_v2.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now_sec_dr(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static inline int64_t j_i64(const TriPiJson *j, int64_t def) {
+    if (!j || j->type != TRIPI_JSON_NUMBER) return def;
+    return (int64_t)j->v.num;
+}
+static inline double j_f64(const TriPiJson *j, double def) {
+    if (!j || j->type != TRIPI_JSON_NUMBER) return def;
+    return j->v.num;
+}
+static inline bool j_bool(const TriPiJson *j, bool def) {
+    if (!j || j->type != TRIPI_JSON_BOOL) return def;
+    return j->v.b;
+}
+static inline const char *j_str(const TriPiJson *j, const char *def) {
+    if (!j || j->type != TRIPI_JSON_STRING || !j->v.str.s) return def;
+    return j->v.str.s;
+}
+
+static void dr_set_err(char *buf, size_t cap, const char *fmt, ...) {
+    if (!buf || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+}
+
+static void *dr_alloc64(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64;
+    size_t sz = (nbytes + 63u) & ~63u;
+    void *p = aligned_alloc(64, sz);
+    if (p) memset(p, 0, sz);
+    return p;
+}
+
+static char *dr_read_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > (32L << 20)) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *b = (char *)malloc((size_t)sz + 1u);
+    if (!b) { fclose(fp); return NULL; }
+    size_t got = fread(b, 1, (size_t)sz, fp);
+    fclose(fp);
+    b[got] = '\0';
+    if (out_len) *out_len = got;
+    return b;
+}
+
+/* Function pointer types for dynamic libtripi_cix.so binding */
+typedef int  (*fn_cix_init_pool)(int, const int *);
+typedef void (*fn_cix_pack_i8mm4)(const int8_t *, const uint16_t *, int, int, uint8_t *);
+typedef void (*fn_cix_pack_q4_g128_gsq)(const int8_t *, const uint16_t *, int, int, uint8_t *);
+typedef int  (*fn_cix_dflash2_init_ex)(
+    int, int, int, int, int, int, int, int, int, int, int, int, int, int, int,
+    float, float, float, int, int, int, const int32_t *, const int32_t *,
+    const uint8_t *, const float *, const float *, const uint8_t *, const uint8_t *,
+    const int8_t *, const uint16_t *, const int8_t *, const uint16_t *,
+    const int8_t *, const uint16_t *, const TriPiDFlash2Layer *);
+typedef int  (*fn_cix_dspark_init)(
+    int, int, int, int, int, int, int, int, int, int, int, int, int, int,
+    float, float, float, int, int, int, int, const int32_t *, const int32_t *,
+    const uint8_t *, const float *, const float *, const uint8_t *,
+    const int8_t *, const uint16_t *, const int8_t *, const uint16_t *,
+    const uint8_t *, const int8_t *, const uint16_t *, const float *, float,
+    const TriPiDFlash2Layer *);
+typedef void (*fn_cix_df_void)(void);
+typedef void (*fn_cix_df_set_int)(int);
+typedef int  (*fn_cix_df_get_int)(void);
+typedef void (*fn_cix_df_step)(
+    const float *, int, int, int32_t, int, int, int, int,
+    int32_t *, int32_t *, float *, double *, double *, double *, double *);
+
+typedef struct {
+    void **ptrs;
+    int    n;
+    int    cap;
+} DrKeep;
+
+static void dr_keep_add(DrKeep *k, void *p) {
+    if (!p) return;
+    if (k->n == k->cap) {
+        k->cap = k->cap ? k->cap * 2 : 64;
+        k->ptrs = (void **)realloc(k->ptrs, (size_t)k->cap * sizeof(void *));
+    }
+    k->ptrs[k->n++] = p;
+}
+
+static void dr_keep_free(DrKeep *k) {
+    for (int i = 0; i < k->n; i++) free(k->ptrs[i]);
+    free(k->ptrs);
+    memset(k, 0, sizeof(*k));
+}
+
+struct TriPiDrafter {
+    TriPiDrafterInfo         info;
+    void                    *cix_dl;
+    fn_cix_init_pool         init_pool;
+    fn_cix_pack_i8mm4        pack_i8mm4;
+    fn_cix_pack_q4_g128_gsq  pack_q4_gsq;
+    fn_cix_dflash2_init_ex   dflash2_init_ex;
+    fn_cix_dspark_init       dspark_init;
+    fn_cix_df_void           df_reset;
+    fn_cix_df_set_int        df_set_ctx;
+    fn_cix_df_get_int        df_get_ctx;
+    fn_cix_df_step           df_step;
+
+    /* Owned zero-copy mmap for prepacked tripi_packed .bin OR TriPiPackCache */
+    uint8_t                 *mm_base;
+    size_t                   mm_size;
+    TriPiPackCache          *pack_cache;
+    DrKeep                   keep;
+
+    /* Preallocated step scratch */
+    int32_t                  out_unary[32];
+    float                    out_probs[32];
+};
+
+static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t err_cap) {
+    char lib_path[512];
+    const char *sdir = (spv_dir && spv_dir[0]) ? spv_dir : "build";
+    snprintf(lib_path, sizeof(lib_path), "%s/libtripi_cix.so", sdir);
+    /* libtripi_cix.so owns process-lifetime worker threads; keep it resident via RTLD_NODELETE. */
+    void *dl = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (!dl) {
+        dr_set_err(err, err_cap, "failed to load libtripi_cix.so: %s", dlerror());
+        return -1;
+    }
+    dr->cix_dl          = dl;
+    dr->init_pool       = (fn_cix_init_pool)dlsym(dl, "tripi_init_pool");
+    dr->pack_i8mm4      = (fn_cix_pack_i8mm4)dlsym(dl, "tripi_pack_i8mm4");
+    dr->pack_q4_gsq     = (fn_cix_pack_q4_g128_gsq)dlsym(dl, "tripi_pack_q4_g128_gsq_from_q8");
+    dr->dflash2_init_ex = (fn_cix_dflash2_init_ex)dlsym(dl, "tripi_dflash2_init_ex");
+    dr->dspark_init     = (fn_cix_dspark_init)dlsym(dl, "tripi_dspark_init");
+    dr->df_reset        = (fn_cix_df_void)dlsym(dl, "tripi_dflash2_reset");
+    dr->df_set_ctx      = (fn_cix_df_set_int)dlsym(dl, "tripi_dflash2_set_ctx_len");
+    dr->df_get_ctx      = (fn_cix_df_get_int)dlsym(dl, "tripi_dflash2_get_ctx_len");
+    dr->df_step         = (fn_cix_df_step)dlsym(dl, "tripi_dflash2_step");
+    if (!dr->init_pool || !dr->pack_i8mm4 || !dr->pack_q4_gsq ||
+        !dr->dflash2_init_ex || !dr->dspark_init || !dr->df_step) {
+        dr_set_err(err, err_cap, "libtripi_cix.so missing required DSpark/DFlash2 symbols");
+        return -1;
+    }
+    int cix_cpus[7] = { 9, 10, 11, 5, 6, 7, 8 };
+    dr->init_pool(7, cix_cpus);
+    return 0;
+}
+
+static size_t dr_packed_bytes(int N, int K, int fmt) {
+    if (fmt == 2) return (size_t)(N / 4) * (size_t)(K / 64) * 160u; /* Q4_g32 */
+    if (fmt == 1) return (size_t)(N / 4) * (size_t)(K / 256) * 528u; /* Q4_g128 */
+    return (size_t)(N / 4) * (size_t)(K / 64) * 272u;               /* Q8_i8mm4 */
+}
+
+static uint8_t *dr_pack_q8_mat(TriPiDrafter *dr, const int8_t *wq, const uint16_t *ws, int N, int K, int fmt) {
+    size_t sz = dr_packed_bytes(N, K, fmt);
+    uint8_t *dst = (uint8_t *)dr_alloc64(sz);
+    if (!dst) return NULL;
+    if (fmt == 1) dr->pack_q4_gsq(wq, ws, N, K, dst);
+    else          dr->pack_i8mm4(wq, ws, N, K, dst);
+    return dst;
+}
+
+static int dr_st_cat_q8(const TriPiSafetensors *sf, const char *const *names, int n_names,
+                        const int32_t *row_ids_opt, int n_rows_opt,
+                        int8_t **out_wq, uint16_t **out_ws, int *out_N, int *out_K) {
+    int total_N = 0, K = 0;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiStTensor *t = tripi_st_find(sf, names[i]);
+        if (!t || t->ndims != 2) return -1;
+        if (i == 0) K = (int)t->dims[1];
+        else if ((int)t->dims[1] != K) return -1;
+        total_N += (row_ids_opt && n_names == 1) ? n_rows_opt : (int)t->dims[0];
+    }
+    if (total_N <= 0 || K <= 0 || (K & 31) != 0) return -1;
+    int nb = K / 32;
+    int8_t   *wq = (int8_t *)dr_alloc64((size_t)total_N * (size_t)K);
+    uint16_t *ws = (uint16_t *)dr_alloc64((size_t)total_N * (size_t)nb * sizeof(uint16_t));
+    if (!wq || !ws) { free(wq); free(ws); return -1; }
+
+    int cur_r = 0;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiStTensor *t = tripi_st_find(sf, names[i]);
+        int8_t *tq = NULL;
+        uint16_t *ts = NULL;
+        if (tripi_st_quant_q8_0(t, &tq, &ts) != 0) { free(wq); free(ws); return -1; }
+        int src_N = (int)t->dims[0];
+        if (row_ids_opt && n_names == 1) {
+            for (int r = 0; r < n_rows_opt; r++) {
+                int sr = row_ids_opt[r];
+                if (sr < 0 || sr >= src_N) { free(tq); free(ts); free(wq); free(ws); return -1; }
+                memcpy(wq + (size_t)(cur_r + r) * K, tq + (size_t)sr * K, (size_t)K);
+                memcpy(ws + (size_t)(cur_r + r) * nb, ts + (size_t)sr * nb, (size_t)nb * sizeof(uint16_t));
+            }
+            cur_r += n_rows_opt;
+        } else {
+            memcpy(wq + (size_t)cur_r * K, tq, (size_t)src_N * K);
+            memcpy(ws + (size_t)cur_r * nb, ts, (size_t)src_N * nb * sizeof(uint16_t));
+            cur_r += src_N;
+        }
+        free(tq);
+        free(ts);
+    }
+    *out_wq = wq; *out_ws = ws;
+    if (out_N) *out_N = total_N;
+    if (out_K) *out_K = K;
+    return 0;
+}
+
+static int dr_gguf_cat_q8(const TriPiGguf *gf, const char *const *names, int n_names,
+                          const int32_t *row_ids_opt, int n_rows_opt,
+                          int8_t **out_wq, uint16_t **out_ws, int *out_N, int *out_K) {
+    int total_N = 0, K = 0;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiGgufTensor *t = tripi_gguf_find_tensor(gf, names[i]);
+        if (!t || t->ndims < 2) return -1;
+        if (i == 0) K = (int)t->dims[0];
+        else if ((int)t->dims[0] != K) return -1;
+        total_N += (row_ids_opt && n_names == 1) ? n_rows_opt : (int)t->dims[1];
+    }
+    if (total_N <= 0 || K <= 0 || (K & 31) != 0) return -1;
+    int nb = K / 32;
+    int8_t   *wq = (int8_t *)dr_alloc64((size_t)total_N * (size_t)K);
+    uint16_t *ws = (uint16_t *)dr_alloc64((size_t)total_N * (size_t)nb * sizeof(uint16_t));
+    if (!wq || !ws) { free(wq); free(ws); return -1; }
+
+    int cur_r = 0;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiGgufTensor *t = tripi_gguf_find_tensor(gf, names[i]);
+        int n_r = (row_ids_opt && n_names == 1) ? n_rows_opt : (int)t->dims[1];
+        int32_t *rids = NULL;
+        const int32_t *use_ids = row_ids_opt;
+        if (!use_ids || n_names > 1) {
+            rids = (int32_t *)malloc((size_t)n_r * sizeof(int32_t));
+            if (!rids) { free(wq); free(ws); return -1; }
+            for (int r = 0; r < n_r; r++) rids[r] = r;
+            use_ids = rids;
+        }
+        tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, use_ids, n_r, K,
+                                    wq + (size_t)cur_r * K, ws + (size_t)cur_r * nb);
+        free(rids);
+        cur_r += n_r;
+    }
+    *out_wq = wq; *out_ws = ws;
+    if (out_N) *out_N = total_N;
+    if (out_K) *out_K = K;
+    return 0;
+}
+
+static int cmp_i32_asc(const void *a, const void *b) {
+    int32_t ia = *(const int32_t *)a, ib = *(const int32_t *)b;
+    return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
+}
+
+static int32_t *build_hot_vocab_ids(const TriPiTokenizer *tok, int vocab, int want_n, int *out_n) {
+    if (want_n <= 0 || want_n >= vocab) want_n = vocab;
+    int n64 = (want_n / 64) * 64;
+    if (n64 <= 0) n64 = vocab;
+    int32_t *ids = (int32_t *)dr_alloc64((size_t)n64 * sizeof(int32_t));
+    if (!ids) return NULL;
+    if (!tok || n64 == vocab) {
+        for (int i = 0; i < n64; i++) ids[i] = i;
+        *out_n = n64;
+        return ids;
+    }
+    uint8_t *used = (uint8_t *)calloc((size_t)vocab, 1);
+    int cnt = 0;
+    for (int i = 0; i < 256 && i < vocab && cnt < n64; i++) {
+        ids[cnt++] = i; used[i] = 1;
+    }
+    for (int i = (vocab > 512 ? vocab - 512 : 256); i < vocab && cnt < n64; i++) {
+        if (used[i]) continue;
+        uint32_t pl = 0;
+        const char *pc = tripi_tok_piece(tok, i, &pl);
+        if (pc && pl >= 4 && pc[0] == '<' && pc[1] == '|' && pc[pl - 2] == '|' && pc[pl - 1] == '>') {
+            ids[cnt++] = i; used[i] = 1;
+        }
+    }
+    for (int i = 256; i < vocab && cnt < n64; i++) {
+        if (!used[i]) { ids[cnt++] = i; used[i] = 1; }
+    }
+    free(used);
+    qsort(ids, (size_t)cnt, sizeof(int32_t), cmp_i32_asc);
+    *out_n = cnt;
+    return ids;
+}
+
+/* Lookup a tensor inside a prepacked tripi_packed .json + mmap'd .bin with full bounds validation */
+static const void *packed_json_ptr(const TriPiJson *tensors_obj, const uint8_t *mm_base, size_t mm_size,
+                                   const char *name, size_t *out_nbytes) {
+    if (!tensors_obj || !mm_base || !name) return NULL;
+    const TriPiJson *t = tripi_json_get(tensors_obj, name);
+    if (!t || t->type != TRIPI_JSON_OBJECT) return NULL;
+    int64_t off = j_i64(tripi_json_get(t, "offset"), -1);
+    int64_t nb  = j_i64(tripi_json_get(t, "nbytes"), -1);
+    if (off < 0 || nb <= 0 || (uint64_t)off > (uint64_t)mm_size || (uint64_t)nb > (uint64_t)mm_size - (uint64_t)off) {
+        return NULL;
+    }
+    if (out_nbytes) *out_nbytes = (size_t)nb;
+    return mm_base + (size_t)off;
+}
+
+static bool try_find_prepacked(const char *dir, const char *prefix, char *out_json, size_t cap_j,
+                               char *out_bin, size_t cap_b) {
+    char pdir[1024];
+    snprintf(pdir, sizeof(pdir), "%s/tripi_packed", dir);
+    DIR *dp = opendir(pdir);
+    if (!dp) return false;
+    struct dirent *de;
+    bool found = false;
+    off_t best_size = 0;
+    size_t plen = strlen(prefix);
+    while ((de = readdir(dp)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l > plen + 5 && l < 256 && strncmp(de->d_name, prefix, plen) == 0 && strcmp(de->d_name + l - 5, ".json") == 0) {
+            size_t pdl = strlen(pdir);
+            if (pdl + 1 + l + 1 > cap_j || pdl + 1 + (l - 5) + 4 + 1 > cap_b) continue;
+            char cj[1024], cb[1024];
+            memcpy(cj, pdir, pdl); cj[pdl] = '/'; memcpy(cj + pdl + 1, de->d_name, l + 1);
+            memcpy(cb, pdir, pdl); cb[pdl] = '/'; memcpy(cb + pdl + 1, de->d_name, l - 5); memcpy(cb + pdl + 1 + (l - 5), ".bin", 5);
+            struct stat sb;
+            if (stat(cb, &sb) == 0 && sb.st_size > 0) {
+                /* Prefer the most compact quantized prepacked bundle (e.g. Q4_g32 head + Q4_g128 body/markov) */
+                if (!found || sb.st_size < best_size) {
+                    best_size = sb.st_size;
+                    snprintf(out_json, cap_j, "%s", cj);
+                    snprintf(out_bin, cap_b, "%s", cb);
+                    found = true;
+                }
+            }
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf_path,
+                               const TriPiGguf *target_gguf, int tmax, int body_fmt, int head_fmt,
+                               char *err, size_t err_cap) {
+    dr->info.kind = TRIPI_DRAFTER_DSPARK;
+    int nl  = (int)tripi_gguf_get_i64(dg, "dflash.block_count", 0);
+    int H   = (int)tripi_gguf_get_i64(dg, "dflash.embedding_length", 0);
+    int FF  = (int)tripi_gguf_get_i64(dg, "dflash.feed_forward_length", 0);
+    int NH  = (int)tripi_gguf_get_i64(dg, "dflash.attention.head_count", 0);
+    int NKV = (int)tripi_gguf_get_i64(dg, "dflash.attention.head_count_kv", NH);
+    int HD  = (int)tripi_gguf_get_i64(dg, "dflash.attention.key_length", NH > 0 ? H / NH : 128);
+    int B   = (int)tripi_gguf_get_i64(dg, "dflash.block_size", 8);
+    int W_swa = (int)tripi_gguf_get_i64(dg, "dflash.attention.sliding_window", 512);
+    float eps   = (float)tripi_gguf_get_f64(dg, "dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    float theta = (float)tripi_gguf_get_f64(dg, "dflash.rope.freq_base", 10000.0);
+    int sample_anchor = tripi_gguf_get_bool(dg, "dflash.sample_from_anchor", true) ? 1 : 0;
+    int swa_causal    = 1;
+    int mask_id       = 4;
+
+    const TriPiGgufTensor *t_d2t = tripi_gguf_find_tensor(dg, "d2t");
+    const TriPiGgufTensor *t_mk1 = tripi_gguf_find_tensor(dg, "markov_w1.weight");
+    const TriPiGgufKv *tl_kv = tripi_gguf_find_kv(dg, "dflash.target_layers");
+    if (nl <= 0 || nl > 32 || H <= 0 || FF <= 0 || NH <= 0 || !t_d2t || !t_mk1 ||
+        !tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > 16) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "invalid DSpark GGUF metadata or tensors");
+        return -1;
+    }
+
+    int hN   = (int)t_d2t->dims[0];
+    int rank = (int)t_mk1->dims[0];
+    int n_aux = (int)tl_kv->v.arr.count;
+
+    dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
+    dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
+    dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = sample_anchor;
+    for (int i = 0; i < n_aux; i++) {
+        dr->info.capture_layers[i] = (int32_t)tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i) - 1;
+    }
+
+    int32_t is_swa[32];
+    const TriPiGgufKv *swa_kv = tripi_gguf_find_kv(dg, "dflash.attention.sliding_window_pattern");
+    for (int l = 0; l < nl; l++) {
+        if (swa_kv && swa_kv->vtype == 9u && (uint64_t)l < swa_kv->v.arr.count) {
+            is_swa[l] = (tripi_gguf_arr_i64(&swa_kv->v.arr, (uint64_t)l) != 0) ? 1 : 0;
+        } else {
+            is_swa[l] = 1;
+        }
+    }
+
+    /* Fast path: zero-copy mmap of prepacked tripi_packed/dspark_*.{bin,json} next to GGUF */
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", gguf_path);
+    char *sl = strrchr(parent, '/');
+    if (sl) *sl = '\0'; else strcpy(parent, ".");
+
+    char pj[1024], pb[1024];
+    if (try_find_prepacked(parent, "dspark_", pj, sizeof(pj), pb, sizeof(pb))) {
+        size_t jlen = 0;
+        char *jtxt = dr_read_file(pj, &jlen);
+        TriPiJson *root = jtxt ? tripi_json_parse(jtxt, jlen) : NULL;
+        const TriPiJson *tens  = root ? tripi_json_get(root, "tensors") : NULL;
+        const TriPiJson *extra = root ? tripi_json_get(root, "extra") : NULL;
+        int fd = tens ? open(pb, O_RDONLY) : -1;
+        struct stat sb;
+        if (fd >= 0 && fstat(fd, &sb) == 0 && sb.st_size > 0) {
+            uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+            if (mm != MAP_FAILED) {
+                size_t d2t_nb = 0, fc_nb = 0, hd_nb = 0, mk2w_nb = 0;
+                const int32_t  *d2t      = (const int32_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "d2t_i32", &d2t_nb);
+                const uint8_t  *fc_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "fc_w", &fc_nb);
+                const float    *enc_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "enc_norm", NULL);
+                const float    *out_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "out_norm", NULL);
+                const uint8_t  *head_w   = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "head_w", &hd_nb);
+                const float    *conf_w   = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "conf_w", NULL);
+                const int8_t   *emb_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_wq", NULL);
+                const uint16_t *emb_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_ws", NULL);
+                const int8_t   *mk1_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk1_wq", NULL);
+                const uint16_t *mk1_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk1_ws", NULL);
+                const uint8_t  *mk_w2_w  = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk_w2_w", &mk2w_nb);
+                const int8_t   *mk2_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_wq", NULL);
+                const uint16_t *mk2_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_ws", NULL);
+                float conf_b = (float)j_f64(extra ? tripi_json_get(extra, "conf_b") : NULL, 0.0);
+
+                TriPiDFlash2Layer cl[32];
+                memset(cl, 0, sizeof(cl));
+                bool ok = (d2t && (int)(d2t_nb / sizeof(int32_t)) == hN && fc_w && enc_norm && out_norm &&
+                           head_w && conf_w && emb_wq && emb_ws && mk1_wq && mk1_ws &&
+                           (mk_w2_w != NULL || (mk2_wq != NULL && mk2_ws != NULL)));
+                for (int l = 0; l < nl && ok; l++) {
+                    char nm[64];
+                    snprintf(nm, sizeof(nm), "L%d_an",  l); cl[l].attn_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_fn",  l); cl[l].ffn_norm  = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_qn",  l); cl[l].q_norm    = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_kn",  l); cl[l].k_norm    = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_qkv", l); cl[l].qkv_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_o",   l); cl[l].o_w       = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_gu",  l); cl[l].gu_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_dn",  l); cl[l].dn_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    if (!cl[l].attn_norm || !cl[l].ffn_norm || !cl[l].qkv_w || !cl[l].o_w || !cl[l].gu_w || !cl[l].dn_w) ok = false;
+                }
+                if (ok) {
+                    int det_bf = (fc_nb == dr_packed_bytes(H, n_aux * H, 2)) ? 2
+                               : (fc_nb == dr_packed_bytes(H, n_aux * H, 1)) ? 1 : 0;
+                    int det_hf = (hd_nb == dr_packed_bytes(hN, H, 2)) ? 2
+                               : (hd_nb == dr_packed_bytes(hN, H, 1)) ? 1 : 0;
+                    int det_mf = 0;
+                    if (mk_w2_w) {
+                        det_mf = (mk2w_nb == dr_packed_bytes(hN, rank, 2)) ? 2
+                               : (mk2w_nb == dr_packed_bytes(hN, rank, 1)) ? 1 : 0;
+                    }
+                    int rc = dr->dspark_init(
+                        nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
+                        swa_causal, sample_anchor, eps, theta, 1.0f,
+                        det_bf, det_hf, det_mf, hN, d2t, is_swa,
+                        fc_w, enc_norm, out_norm, head_w,
+                        emb_wq, emb_ws, mk1_wq, mk1_ws,
+                        mk_w2_w, mk2_wq, mk2_ws, conf_w, conf_b, cl);
+                    if (rc == 0) {
+                        dr->mm_base = mm;
+                        dr->mm_size = (size_t)sb.st_size;
+                        dr->info.head_N = hN;
+                        dr->info.used_mmap_cache = true;
+                        tripi_json_free(root);
+                        free(jtxt);
+                        tripi_gguf_close(dg);
+                        return 0;
+                    }
+                }
+                munmap(mm, (size_t)sb.st_size);
+            }
+        } else if (fd >= 0) {
+            close(fd);
+        }
+        tripi_json_free(root);
+        free(jtxt);
+    }
+
+    /* Cold Pure-C NEON pack directly from DSpark GGUF + target GGUF */
+    int32_t *d2t_i32 = (int32_t *)dr_alloc64((size_t)hN * sizeof(int32_t));
+    if (!d2t_i32) { tripi_gguf_close(dg); return -1; }
+    const int64_t *d2t_src = (const int64_t *)t_d2t->ptr;
+    for (int i = 0; i < hN; i++) d2t_i32[i] = (int32_t)d2t_src[i];
+    dr_keep_add(&dr->keep, d2t_i32);
+
+    int bf = (body_fmt == 0) ? 0 : 1;
+    int hf = (head_fmt == 0) ? 0 : 1;
+
+    int8_t *wq = NULL; uint16_t *ws = NULL; int rN = 0, rK = 0;
+    const char *fc_n[1] = { "fc.weight" };
+    if (dr_gguf_cat_q8(dg, fc_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark fc.weight"); return -1;
+    }
+    uint8_t *fc_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf);
+    free(wq); free(ws); dr_keep_add(&dr->keep, fc_w);
+
+    float *enc_norm = tripi_gguf_alloc_f32(dg, "enc.output_norm.weight", NULL);
+    float *out_norm = tripi_gguf_alloc_f32(dg, "output_norm.weight", NULL);
+    float *conf_w   = tripi_gguf_alloc_f32(dg, "conf_proj.weight", NULL);
+    float *conf_ba  = tripi_gguf_alloc_f32(dg, "conf_proj.bias", NULL);
+    float  conf_b   = conf_ba ? conf_ba[0] : 0.0f;
+    free(conf_ba);
+    dr_keep_add(&dr->keep, enc_norm); dr_keep_add(&dr->keep, out_norm); dr_keep_add(&dr->keep, conf_w);
+
+    const char *out_n[1] = { "output.weight" };
+    if (dr_gguf_cat_q8(dg, out_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark output.weight"); return -1;
+    }
+    uint8_t *head_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, hf);
+    free(wq); free(ws); dr_keep_add(&dr->keep, head_w);
+
+    const char *emb_n[1] = { "token_embd.weight" };
+    int8_t *emb_wq = NULL; uint16_t *emb_ws = NULL;
+    if (!target_gguf || dr_gguf_cat_q8(target_gguf, emb_n, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing target token_embd for DSpark"); return -1;
+    }
+    dr_keep_add(&dr->keep, emb_wq); dr_keep_add(&dr->keep, emb_ws);
+
+    const char *mk1_n[1] = { "markov_w1.weight" };
+    const char *mk2_n[1] = { "markov_w2.weight" };
+    int8_t *mk1_wq = NULL, *mk2_wq = NULL;
+    uint16_t *mk1_ws = NULL, *mk2_ws = NULL;
+    if (dr_gguf_cat_q8(dg, mk1_n, 1, NULL, 0, &mk1_wq, &mk1_ws, NULL, NULL) != 0 ||
+        dr_gguf_cat_q8(dg, mk2_n, 1, NULL, 0, &mk2_wq, &mk2_ws, NULL, NULL) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark markov tables"); return -1;
+    }
+    dr_keep_add(&dr->keep, mk1_wq); dr_keep_add(&dr->keep, mk1_ws);
+    dr_keep_add(&dr->keep, mk2_wq); dr_keep_add(&dr->keep, mk2_ws);
+
+    TriPiDFlash2Layer cl[32];
+    memset(cl, 0, sizeof(cl));
+    for (int l = 0; l < nl; l++) {
+        char n_an[64], n_fn[64], n_qn[64], n_kn[64], n_q[64], n_k[64], n_v[64], n_o[64], n_g[64], n_u[64], n_d[64];
+        snprintf(n_an, sizeof(n_an), "blk.%d.attn_norm.weight", l);
+        snprintf(n_fn, sizeof(n_fn), "blk.%d.ffn_norm.weight", l);
+        snprintf(n_qn, sizeof(n_qn), "blk.%d.attn_q_norm.weight", l);
+        snprintf(n_kn, sizeof(n_kn), "blk.%d.attn_k_norm.weight", l);
+        snprintf(n_q,  sizeof(n_q),  "blk.%d.attn_q.weight", l);
+        snprintf(n_k,  sizeof(n_k),  "blk.%d.attn_k.weight", l);
+        snprintf(n_v,  sizeof(n_v),  "blk.%d.attn_v.weight", l);
+        snprintf(n_o,  sizeof(n_o),  "blk.%d.attn_output.weight", l);
+        snprintf(n_g,  sizeof(n_g),  "blk.%d.ffn_gate.weight", l);
+        snprintf(n_u,  sizeof(n_u),  "blk.%d.ffn_up.weight", l);
+        snprintf(n_d,  sizeof(n_d),  "blk.%d.ffn_down.weight", l);
+        float *an = tripi_gguf_alloc_f32(dg, n_an, NULL);
+        float *fn = tripi_gguf_alloc_f32(dg, n_fn, NULL);
+        float *qn = tripi_gguf_alloc_f32(dg, n_qn, NULL);
+        float *kn = tripi_gguf_alloc_f32(dg, n_kn, NULL);
+        dr_keep_add(&dr->keep, an); dr_keep_add(&dr->keep, fn);
+        dr_keep_add(&dr->keep, qn); dr_keep_add(&dr->keep, kn);
+        cl[l].attn_norm = an; cl[l].ffn_norm = fn; cl[l].q_norm = qn; cl[l].k_norm = kn;
+
+        const char *qkv_n[3] = { n_q, n_k, n_v };
+        const char *o_n[1]   = { n_o };
+        const char *gu_n[2]  = { n_g, n_u };
+        const char *dn_n[1]  = { n_d };
+        if (dr_gguf_cat_q8(dg, qkv_n, 3, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_qkv = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_qkv);
+        if (dr_gguf_cat_q8(dg, o_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_o   = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_o);
+        if (dr_gguf_cat_q8(dg, gu_n, 2, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_gu  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_gu);
+        if (dr_gguf_cat_q8(dg, dn_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_dn);
+        cl[l].qkv_w = p_qkv; cl[l].o_w = p_o; cl[l].gu_w = p_gu; cl[l].dn_w = p_dn;
+    }
+
+    int rc = dr->dspark_init(
+        nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
+        swa_causal, sample_anchor, eps, theta, 1.0f,
+        bf, hf, 0, hN, d2t_i32, is_swa,
+        fc_w, enc_norm, out_norm, head_w,
+        emb_wq, emb_ws, mk1_wq, mk1_ws,
+        NULL, mk2_wq, mk2_ws, conf_w, conf_b, cl);
+    tripi_gguf_close(dg);
+    if (rc != 0) { dr_set_err(err, err_cap, "tripi_dspark_init failed (%d)", rc); return -1; }
+    dr->info.head_N = hN;
+    return 0;
+}
+
+static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriPiGguf *target_gguf,
+                             const TriPiTokenizer *target_tok, int tmax, int body_fmt, int head_fmt,
+                             int head_vocab, char *err, size_t err_cap) {
+    TriPiGguf *dg = tripi_gguf_open(gguf_path);
+    if (!dg) { dr_set_err(err, err_cap, "cannot open drafter GGUF: %s", gguf_path); return -1; }
+    if (tripi_gguf_find_tensor(dg, "markov_w1.weight") != NULL &&
+        tripi_gguf_find_tensor(dg, "d2t") != NULL) {
+        return dr_init_dspark_gguf(dr, dg, gguf_path, target_gguf, tmax, body_fmt, head_fmt, err, err_cap);
+    }
+    const char *arch = tripi_gguf_arch(dg);
+    bool has_conv = (tripi_gguf_find_tensor(dg, "blk.0.attn_conv_base") != NULL);
+    dr->info.kind = has_conv ? TRIPI_DRAFTER_DFLASH2 : TRIPI_DRAFTER_DFLASH;
+    int nl  = (int)tripi_gguf_arch_i64(dg, "block_count", 0);
+    int H   = (int)tripi_gguf_arch_i64(dg, "embedding_length", 0);
+    int FF  = (int)tripi_gguf_arch_i64(dg, "feed_forward_length", 0);
+    int NH  = (int)tripi_gguf_arch_i64(dg, "attention.head_count", 0);
+    int NKV = (int)tripi_gguf_arch_i64(dg, "attention.head_count_kv", NH);
+    int HD  = (int)tripi_gguf_arch_i64(dg, "attention.key_length", NH > 0 ? H / NH : 128);
+    int B   = (int)tripi_gguf_arch_i64(dg, "block_size", 8);
+    float eps   = (float)tripi_gguf_arch_f64(dg, "attention.layer_norm_rms_epsilon", 1e-6);
+    float theta = (float)tripi_gguf_arch_f64(dg, "rope.freq_base", 10000000.0);
+    int target_vocab = target_tok ? tripi_tok_vocab_size(target_tok) : 248320;
+    int mask_id = (int)tripi_gguf_arch_i64(dg, "mask_token_id", target_vocab > 248070 ? 248070 : 151669);
+    int W_swa   = (int)tripi_gguf_arch_i64(dg, "attention.sliding_window", 2048);
+    int rank    = (int)tripi_gguf_arch_i64(dg, "selector_rank", 256);
+    int topk    = (int)tripi_gguf_arch_i64(dg, "selector_top_k", 16);
+    int conv_g  = (int)tripi_gguf_arch_i64(dg, "conv_group_size", 16);
+    int swa_causal = (int)tripi_gguf_arch_i64(dg, "attention.causal", 0);
+    (void)arch;
+
+    if (nl <= 0 || nl > 32 || H <= 0 || FF <= 0 || NH <= 0) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "invalid drafter GGUF dimensions");
+        return -1;
+    }
+
+    const TriPiGgufKv *tl_kv = tripi_gguf_arch_kv(dg, "target_layers");
+    if (!tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > 16) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "drafter GGUF missing target_layers array");
+        return -1;
+    }
+    int n_aux = (int)tl_kv->v.arr.count;
+    dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
+    dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
+    dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = 0;
+    for (int i = 0; i < n_aux; i++) dr->info.capture_layers[i] = (int32_t)tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
+
+    int32_t is_swa[32];
+    for (int l = 0; l < nl; l++) is_swa[l] = 1;
+
+    /* Try zero-copy prepacked tripi_packed/v2_dflash2_gguf .json+.bin next to GGUF first! */
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", gguf_path);
+    char *sl = strrchr(parent, '/');
+    if (sl) *sl = '\0'; else strcpy(parent, ".");
+
+    char pj[1024], pb[1024];
+    const char *pref = has_conv ? "v2_dflash2_gguf_" : "v2_dflash_gguf_";
+    if (try_find_prepacked(parent, pref, pj, sizeof(pj), pb, sizeof(pb))) {
+        size_t jlen = 0;
+        char *jtxt = dr_read_file(pj, &jlen);
+        TriPiJson *root = jtxt ? tripi_json_parse(jtxt, jlen) : NULL;
+        const TriPiJson *tens = root ? tripi_json_get(root, "tensors") : NULL;
+        int fd = tens ? open(pb, O_RDONLY) : -1;
+        struct stat sb;
+        if (fd >= 0 && fstat(fd, &sb) == 0 && sb.st_size > 0) {
+            uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+            if (mm != MAP_FAILED) {
+                size_t d2t_nb = 0;
+                const int32_t  *d2t      = (const int32_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "d2t_i32", &d2t_nb);
+                const uint8_t  *fc_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "fc_w", NULL);
+                const float    *enc_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "enc_norm", NULL);
+                const float    *out_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "out_norm", NULL);
+                const uint8_t  *head_w   = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "head_w", NULL);
+                const int8_t   *emb_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_wq", NULL);
+                const uint16_t *emb_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_ws", NULL);
+                const uint8_t  *sel_hid  = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "sel_hid_w", NULL);
+                const int8_t   *sp_wq    = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "sel_pred_wq", NULL);
+                const uint16_t *sp_ws    = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "sel_pred_ws", NULL);
+                const int8_t   *ss_wq    = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "sel_succ_wq", NULL);
+                const uint16_t *ss_ws    = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "sel_succ_ws", NULL);
+
+                TriPiDFlash2Layer cl[32];
+                memset(cl, 0, sizeof(cl));
+                bool ok = (d2t && fc_w && enc_norm && out_norm && head_w && emb_wq && emb_ws);
+                for (int l = 0; l < nl && ok; l++) {
+                    char nm[64];
+                    snprintf(nm, sizeof(nm), "L%d_an",  l); cl[l].attn_norm  = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_fn",  l); cl[l].ffn_norm   = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_qn",  l); cl[l].q_norm     = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_kn",  l); cl[l].k_norm     = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_qkv", l); cl[l].qkv_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_o",   l); cl[l].o_w        = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_gu",  l); cl[l].gu_w       = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    snprintf(nm, sizeof(nm), "L%d_dn",  l); cl[l].dn_w       = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    if (has_conv) {
+                        snprintf(nm, sizeof(nm), "L%d_acb", l); cl[l].attn_conv_base = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                        snprintf(nm, sizeof(nm), "L%d_fcb", l); cl[l].ffn_conv_base  = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                        snprintf(nm, sizeof(nm), "L%d_acw", l); cl[l].attn_conv_w    = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                        snprintf(nm, sizeof(nm), "L%d_fcw", l); cl[l].ffn_conv_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
+                    }
+                    if (!cl[l].attn_norm || !cl[l].ffn_norm || !cl[l].qkv_w || !cl[l].o_w || !cl[l].gu_w || !cl[l].dn_w) ok = false;
+                }
+                if (ok) {
+                    int hN = (int)(d2t_nb / sizeof(int32_t));
+                    size_t fc_nb = 0;
+                    (void)packed_json_ptr(tens, mm, (size_t)sb.st_size, "fc_w", &fc_nb);
+                    int det_bf = (fc_nb == dr_packed_bytes(H, n_aux * H, 1)) ? 1 : 0;
+                    size_t hd_nb = 0;
+                    (void)packed_json_ptr(tens, mm, (size_t)sb.st_size, "head_w", &hd_nb);
+                    int det_hf = (hd_nb == dr_packed_bytes(hN, H, 1)) ? 1 : 0;
+
+                    int rc = dr->dflash2_init_ex(
+                        nl, H, FF, NH, NKV, HD, B, conv_g, n_aux, swa_causal,
+                        rank, topk, W_swa, tmax, mask_id, eps, theta, 1.0f,
+                        det_bf, det_hf, hN, d2t, is_swa,
+                        fc_w, enc_norm, out_norm, head_w, sel_hid,
+                        emb_wq, emb_ws, sp_wq, sp_ws, ss_wq, ss_ws, cl);
+                    if (rc == 0) {
+                        dr->mm_base = mm;
+                        dr->mm_size = (size_t)sb.st_size;
+                        dr->info.head_N = hN;
+                        dr->info.used_mmap_cache = true;
+                        tripi_json_free(root);
+                        free(jtxt);
+                        tripi_gguf_close(dg);
+                        return 0;
+                    }
+                }
+                munmap(mm, (size_t)sb.st_size);
+            }
+        } else if (fd >= 0) {
+            close(fd);
+        }
+        tripi_json_free(root);
+        free(jtxt);
+    }
+
+    /* Cold Pure-C NEON pack directly from GGUF drafter + target GGUF */
+    int hN = 0;
+    int eff_hv = (head_vocab > 0) ? head_vocab : 65536;
+    int32_t *d2t = build_hot_vocab_ids(target_tok, target_vocab, eff_hv, &hN);
+    dr_keep_add(&dr->keep, d2t);
+
+    const char *fc_n[1] = { "dflash.fc.weight" };
+    int8_t *wq = NULL; uint16_t *ws = NULL; int rN = 0, rK = 0;
+    if (dr_gguf_cat_q8(dg, fc_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing dflash.fc.weight"); return -1;
+    }
+    uint8_t *fc_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt);
+    free(wq); free(ws); dr_keep_add(&dr->keep, fc_w);
+
+    float *enc_norm = tripi_gguf_alloc_f32(dg, "dflash.hidden_norm.weight", NULL);
+    float *out_norm = tripi_gguf_alloc_f32(dg, "output_norm.weight", NULL);
+    dr_keep_add(&dr->keep, enc_norm); dr_keep_add(&dr->keep, out_norm);
+
+    const char *emb_n[1] = { "token_embd.weight" };
+    const char *out_n[1] = { tripi_gguf_find_tensor(target_gguf, "output.weight") ? "output.weight" : "token_embd.weight" };
+    int8_t *emb_wq = NULL; uint16_t *emb_ws = NULL;
+    if (dr_gguf_cat_q8(target_gguf, emb_n, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing target token_embd"); return -1;
+    }
+    dr_keep_add(&dr->keep, emb_wq); dr_keep_add(&dr->keep, emb_ws);
+
+    if (dr_gguf_cat_q8(target_gguf, out_n, 1, d2t, hN, &wq, &ws, &rN, &rK) != 0) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing target output head"); return -1;
+    }
+    uint8_t *head_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, head_fmt);
+    free(wq); free(ws); dr_keep_add(&dr->keep, head_w);
+
+    TriPiDFlash2Layer cl[32];
+    memset(cl, 0, sizeof(cl));
+    for (int l = 0; l < nl; l++) {
+        char n_an[64], n_fn[64], n_qn[64], n_kn[64], n_q[64], n_k[64], n_v[64], n_o[64], n_g[64], n_u[64], n_d[64];
+        snprintf(n_an, sizeof(n_an), "blk.%d.attn_norm.weight", l);
+        snprintf(n_fn, sizeof(n_fn), "blk.%d.ffn_norm.weight", l);
+        snprintf(n_qn, sizeof(n_qn), "blk.%d.attn_q_norm.weight", l);
+        snprintf(n_kn, sizeof(n_kn), "blk.%d.attn_k_norm.weight", l);
+        snprintf(n_q,  sizeof(n_q),  "blk.%d.attn_q.weight", l);
+        snprintf(n_k,  sizeof(n_k),  "blk.%d.attn_k.weight", l);
+        snprintf(n_v,  sizeof(n_v),  "blk.%d.attn_v.weight", l);
+        snprintf(n_o,  sizeof(n_o),  "blk.%d.attn_output.weight", l);
+        snprintf(n_g,  sizeof(n_g),  "blk.%d.ffn_gate.weight", l);
+        snprintf(n_u,  sizeof(n_u),  "blk.%d.ffn_up.weight", l);
+        snprintf(n_d,  sizeof(n_d),  "blk.%d.ffn_down.weight", l);
+        float *an = tripi_gguf_alloc_f32(dg, n_an, NULL);
+        float *fn = tripi_gguf_alloc_f32(dg, n_fn, NULL);
+        float *qn = tripi_gguf_alloc_f32(dg, n_qn, NULL);
+        float *kn = tripi_gguf_alloc_f32(dg, n_kn, NULL);
+        dr_keep_add(&dr->keep, an); dr_keep_add(&dr->keep, fn);
+        dr_keep_add(&dr->keep, qn); dr_keep_add(&dr->keep, kn);
+        cl[l].attn_norm = an; cl[l].ffn_norm = fn; cl[l].q_norm = qn; cl[l].k_norm = kn;
+
+        const char *qkv_n[3] = { n_q, n_k, n_v };
+        const char *o_n[1]   = { n_o };
+        const char *gu_n[2]  = { n_g, n_u };
+        const char *dn_n[1]  = { n_d };
+        if (dr_gguf_cat_q8(dg, qkv_n, 3, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_qkv = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_qkv);
+        if (dr_gguf_cat_q8(dg, o_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_o   = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_o);
+        if (dr_gguf_cat_q8(dg, gu_n, 2, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_gu  = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_gu);
+        if (dr_gguf_cat_q8(dg, dn_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
+        uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_dn);
+        cl[l].qkv_w = p_qkv; cl[l].o_w = p_o; cl[l].gu_w = p_gu; cl[l].dn_w = p_dn;
+    }
+
+    int rc = dr->dflash2_init_ex(
+        nl, H, FF, NH, NKV, HD, B, conv_g, n_aux, swa_causal,
+        rank, topk, W_swa, tmax, mask_id, eps, theta, 1.0f,
+        body_fmt, head_fmt, hN, d2t, is_swa,
+        fc_w, enc_norm, out_norm, head_w, NULL,
+        emb_wq, emb_ws, NULL, NULL, NULL, NULL, cl);
+    tripi_gguf_close(dg);
+    if (rc != 0) { dr_set_err(err, err_cap, "tripi_dflash2_init_ex returned %d", rc); return -1; }
+    dr->info.head_N = hN;
+    return 0;
+}
+
+static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const TriPiGguf *target_gguf,
+                                    const TriPiTokenizer *target_tok, int tmax, int body_fmt, int head_fmt,
+                                    int head_vocab, char *err, size_t err_cap) {
+    char cfg_path[1024];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", dir);
+    size_t clen = 0;
+    char *ctxt = dr_read_file(cfg_path, &clen);
+    if (!ctxt) { dr_set_err(err, err_cap, "cannot read %s", cfg_path); return -1; }
+    TriPiJson *cfg = tripi_json_parse(ctxt, clen);
+    free(ctxt);
+    if (!cfg || cfg->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "malformed config.json in %s", dir);
+        return -1;
+    }
+
+    TriPiSafetensors *sf = tripi_st_open(dir, err, err_cap);
+    if (!sf) { tripi_json_free(cfg); return -1; }
+
+    const TriPiJson *tcfg = tripi_json_get(cfg, "transformer_layer_config");
+    if (!tcfg || tcfg->type != TRIPI_JSON_OBJECT) tcfg = cfg;
+    const TriPiJson *dcfg = tripi_json_get(cfg, "dflash_config");
+
+    bool has_conv   = (tripi_st_find(sf, "layers.0.attention_conv.base_kernel") != NULL);
+    bool has_markov = (tripi_st_find(sf, "markov_head.markov_w1.weight") != NULL);
+    bool has_conf   = (tripi_st_find(sf, "confidence_head.proj.weight") != NULL);
+    dr->info.kind   = has_conv ? TRIPI_DRAFTER_DFLASH2 : (has_markov ? TRIPI_DRAFTER_DSPARK : TRIPI_DRAFTER_DFLASH);
+
+    int nl  = (int)j_i64(tripi_json_get(tcfg, "num_hidden_layers"), 0);
+    int H   = (int)j_i64(tripi_json_get(tcfg, "hidden_size"), 0);
+    int FF  = (int)j_i64(tripi_json_get(tcfg, "intermediate_size"), 0);
+    int NH  = (int)j_i64(tripi_json_get(tcfg, "num_attention_heads"), 0);
+    int NKV = (int)j_i64(tripi_json_get(tcfg, "num_key_value_heads"), NH);
+    int HD  = (int)j_i64(tripi_json_get(tcfg, "head_dim"), NH > 0 ? H / NH : 128);
+    int B   = (int)j_i64(tripi_json_get(cfg, "block_size"),
+              (int)j_i64(dcfg ? tripi_json_get(dcfg, "block_size") : NULL, 8));
+    float eps = (float)j_f64(tripi_json_get(tcfg, "rms_norm_eps"), 1e-6);
+    const TriPiJson *rp = tripi_json_get(tcfg, "rope_parameters");
+    float theta = (float)j_f64(rp ? tripi_json_get(rp, "rope_theta") : tripi_json_get(tcfg, "rope_theta"), 1000000.0);
+    int mask_id = (int)j_i64(tripi_json_get(cfg, "mask_token_id"),
+                  (int)j_i64(dcfg ? tripi_json_get(dcfg, "mask_token_id") : NULL, 151669));
+    int W_swa   = (int)j_i64(tripi_json_get(tcfg, "sliding_window"),
+                  (int)j_i64(dcfg ? tripi_json_get(dcfg, "swa_window_size") : NULL, 4096));
+    int rank    = (int)j_i64(tripi_json_get(cfg, "markov_rank"),
+                  (int)j_i64(dcfg ? tripi_json_get(dcfg, "markov_rank") : NULL,
+                  (int)j_i64(dcfg ? tripi_json_get(dcfg, "selector_rank") : NULL, 0)));
+    int topk    = (int)j_i64(dcfg ? tripi_json_get(dcfg, "selector_top_k") : NULL, 16);
+    int conv_g  = (int)j_i64(dcfg ? tripi_json_get(dcfg, "conv_group_size") : NULL, 16);
+
+    const TriPiJson *raw_l = tripi_json_get(cfg, "aux_hidden_state_layer_ids");
+    int layer_off = 0;
+    if (!raw_l) {
+        raw_l = tripi_json_get(cfg, "target_layer_ids");
+        if (!raw_l && dcfg) raw_l = tripi_json_get(dcfg, "target_layer_ids");
+        layer_off = 1;
+    }
+    size_t raw_l_len = tripi_json_len(raw_l);
+    if (!raw_l || raw_l->type != TRIPI_JSON_ARRAY || raw_l_len == 0 || raw_l_len > 16 || nl <= 0 || nl > 32) {
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "invalid drafter config in %s", dir);
+        return -1;
+    }
+    int n_aux = (int)raw_l_len;
+    dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
+    dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
+    dr->info.mask_id = mask_id;
+    for (int i = 0; i < n_aux; i++) {
+        dr->info.capture_layers[i] = (int32_t)j_i64(tripi_json_at(raw_l, (size_t)i), 0) + layer_off;
+    }
+
+    int swa_causal = 0;
+    if (tripi_json_get(tcfg, "is_causal")) swa_causal = j_bool(tripi_json_get(tcfg, "is_causal"), false) ? 1 : 0;
+    else if (tripi_json_get(cfg, "is_causal")) swa_causal = j_bool(tripi_json_get(cfg, "is_causal"), false) ? 1 : 0;
+    else if (dcfg && tripi_json_get(dcfg, "causal")) swa_causal = j_bool(tripi_json_get(dcfg, "causal"), false) ? 1 : 0;
+    dr->info.swa_causal = swa_causal;
+
+    int sample_anchor = 0;
+    if (!has_conv) {
+        if (j_bool(tripi_json_get(cfg, "sample_from_anchor"), false) ||
+            (dcfg && j_bool(tripi_json_get(dcfg, "shift_label"), false))) {
+            sample_anchor = 1;
+        }
+    }
+    dr->info.sample_from_anchor = sample_anchor;
+
+    int32_t is_swa[32];
+    const TriPiJson *ltypes = tripi_json_get(tcfg, "layer_types");
+    size_t ltypes_len = tripi_json_len(ltypes);
+    for (int l = 0; l < nl; l++) {
+        if (ltypes && ltypes->type == TRIPI_JSON_ARRAY && (size_t)l < ltypes_len) {
+            const char *lt = j_str(tripi_json_at(ltypes, (size_t)l), "sliding");
+            is_swa[l] = (strstr(lt, "sliding") != NULL) ? 1 : 0;
+        } else {
+            is_swa[l] = 1;
+        }
+    }
+
+    int target_vocab = target_tok ? tripi_tok_vocab_size(target_tok)
+                                  : (int)j_i64(tripi_json_get(tcfg, "vocab_size"), 151936);
+
+    int hN = 0;
+    int32_t *d2t = NULL;
+    const int32_t *head_src_rows = NULL;
+    const TriPiStTensor *t_d2t = tripi_st_find(sf, "d2t");
+    if (t_d2t && t_d2t->dtype == TRIPI_ST_I64 && t_d2t->n_elems > 0) {
+        hN = (int)t_d2t->n_elems;
+        d2t = (int32_t *)dr_alloc64((size_t)hN * sizeof(int32_t));
+        const int64_t *off = (const int64_t *)t_d2t->ptr;
+        for (int i = 0; i < hN; i++) d2t[i] = (int32_t)((int64_t)i + off[i]);
+    } else {
+        int eff_hv = (head_vocab > 0) ? head_vocab : (has_conv ? 65536 : 32768);
+        d2t = build_hot_vocab_ids(target_tok, target_vocab, eff_hv, &hN);
+        head_src_rows = d2t;
+    }
+    dr_keep_add(&dr->keep, d2t);
+
+    /* Pack fc, norms, embed, head, optional markov/conf/selector, and layers */
+    const char *fc_name = tripi_st_find(sf, "fc.weight") ? "fc.weight" : "dflash.fc.weight";
+    const char *fc_arr[1] = { fc_name };
+    int8_t *wq = NULL; uint16_t *ws = NULL; int rN = 0, rK = 0;
+    if (dr_st_cat_q8(sf, fc_arr, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "failed packing %s", fc_name);
+        return -1;
+    }
+    uint8_t *fc_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt);
+    free(wq); free(ws); dr_keep_add(&dr->keep, fc_w);
+
+    const TriPiStTensor *t_en = tripi_st_find(sf, "hidden_norm.weight");
+    const TriPiStTensor *t_on = tripi_st_find(sf, "norm.weight");
+    float *enc_norm = t_en ? tripi_st_alloc_f32(t_en) : NULL;
+    float *out_norm = t_on ? tripi_st_alloc_f32(t_on) : NULL;
+    dr_keep_add(&dr->keep, enc_norm); dr_keep_add(&dr->keep, out_norm);
+
+    int8_t *emb_wq = NULL; uint16_t *emb_ws = NULL;
+    if (tripi_st_find(sf, "embed_tokens.weight")) {
+        const char *en[1] = { "embed_tokens.weight" };
+        if (dr_st_cat_q8(sf, en, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+    } else if (target_gguf) {
+        const char *en[1] = { "token_embd.weight" };
+        if (dr_gguf_cat_q8(target_gguf, en, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+    }
+    dr_keep_add(&dr->keep, emb_wq); dr_keep_add(&dr->keep, emb_ws);
+
+    uint8_t *head_w = NULL;
+    if (tripi_st_find(sf, "lm_head.weight")) {
+        const char *hn[1] = { "lm_head.weight" };
+        if (dr_st_cat_q8(sf, hn, 1, head_src_rows, head_src_rows ? hN : 0, &wq, &ws, &rN, &rK) != 0) {
+            tripi_st_close(sf); tripi_json_free(cfg); return -1;
+        }
+        head_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, head_fmt);
+        free(wq); free(ws);
+    } else if (target_gguf) {
+        const char *hn[1] = { tripi_gguf_find_tensor(target_gguf, "output.weight") ? "output.weight" : "token_embd.weight" };
+        if (dr_gguf_cat_q8(target_gguf, hn, 1, head_src_rows, head_src_rows ? hN : 0, &wq, &ws, &rN, &rK) != 0) {
+            tripi_st_close(sf); tripi_json_free(cfg); return -1;
+        }
+        head_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, head_fmt);
+        free(wq); free(ws);
+    }
+    dr_keep_add(&dr->keep, head_w);
+
+    int8_t *mk1_wq = NULL, *mk2_wq = NULL;
+    uint16_t *mk1_ws = NULL, *mk2_ws = NULL;
+    if (has_markov) {
+        const char *m1[1] = { "markov_head.markov_w1.weight" };
+        const char *m2[1] = { "markov_head.markov_w2.weight" };
+        if (dr_st_cat_q8(sf, m1, 1, NULL, 0, &mk1_wq, &mk1_ws, NULL, NULL) != 0 ||
+            dr_st_cat_q8(sf, m2, 1, head_src_rows, head_src_rows ? hN : 0, &mk2_wq, &mk2_ws, NULL, NULL) != 0) {
+            tripi_st_close(sf); tripi_json_free(cfg); return -1;
+        }
+        dr_keep_add(&dr->keep, mk1_wq); dr_keep_add(&dr->keep, mk1_ws);
+        dr_keep_add(&dr->keep, mk2_wq); dr_keep_add(&dr->keep, mk2_ws);
+    }
+
+    float *conf_w = NULL;
+    float conf_b = 0.0f;
+    if (has_conf) {
+        conf_w = tripi_st_alloc_f32(tripi_st_find(sf, "confidence_head.proj.weight"));
+        dr_keep_add(&dr->keep, conf_w);
+        const TriPiStTensor *t_cb = tripi_st_find(sf, "confidence_head.proj.bias");
+        if (t_cb) {
+            float *cb = tripi_st_alloc_f32(t_cb);
+            if (cb) { conf_b = cb[0]; free(cb); }
+        }
+    }
+
+    uint8_t *sel_hid_w = NULL;
+    int8_t *sp_wq = NULL, *ss_wq = NULL;
+    uint16_t *sp_ws = NULL, *ss_ws = NULL;
+    if (has_conv && tripi_st_find(sf, "candidate_selector.hidden_projection.weight")) {
+        const char *sh[1] = { "candidate_selector.hidden_projection.weight" };
+        const char *sp[1] = { "candidate_selector.predecessor_codebook" };
+        const char *ss[1] = { "candidate_selector.successor_codebook" };
+        if (dr_st_cat_q8(sf, sh, 1, NULL, 0, &wq, &ws, &rN, &rK) == 0) {
+            sel_hid_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, 0);
+            free(wq); free(ws); dr_keep_add(&dr->keep, sel_hid_w);
+        }
+        (void)dr_st_cat_q8(sf, sp, 1, NULL, 0, &sp_wq, &sp_ws, NULL, NULL);
+        (void)dr_st_cat_q8(sf, ss, 1, NULL, 0, &ss_wq, &ss_ws, NULL, NULL);
+        dr_keep_add(&dr->keep, sp_wq); dr_keep_add(&dr->keep, sp_ws);
+        dr_keep_add(&dr->keep, ss_wq); dr_keep_add(&dr->keep, ss_ws);
+    }
+
+    TriPiDFlash2Layer cl[32];
+    memset(cl, 0, sizeof(cl));
+    for (int l = 0; l < nl; l++) {
+        char n_an[96], n_fn[96], n_qn[96], n_kn[96], n_q[96], n_k[96], n_v[96], n_o[96], n_g[96], n_u[96], n_d[96];
+        snprintf(n_an, sizeof(n_an), "layers.%d.input_layernorm.weight", l);
+        snprintf(n_fn, sizeof(n_fn), "layers.%d.post_attention_layernorm.weight", l);
+        snprintf(n_qn, sizeof(n_qn), "layers.%d.self_attn.q_norm.weight", l);
+        snprintf(n_kn, sizeof(n_kn), "layers.%d.self_attn.k_norm.weight", l);
+        snprintf(n_q,  sizeof(n_q),  "layers.%d.self_attn.q_proj.weight", l);
+        snprintf(n_k,  sizeof(n_k),  "layers.%d.self_attn.k_proj.weight", l);
+        snprintf(n_v,  sizeof(n_v),  "layers.%d.self_attn.v_proj.weight", l);
+        snprintf(n_o,  sizeof(n_o),  "layers.%d.self_attn.o_proj.weight", l);
+        snprintf(n_g,  sizeof(n_g),  "layers.%d.mlp.gate_proj.weight", l);
+        snprintf(n_u,  sizeof(n_u),  "layers.%d.mlp.up_proj.weight", l);
+        snprintf(n_d,  sizeof(n_d),  "layers.%d.mlp.down_proj.weight", l);
+
+        float *an = tripi_st_alloc_f32(tripi_st_find(sf, n_an));
+        float *fn = tripi_st_alloc_f32(tripi_st_find(sf, n_fn));
+        float *qn = tripi_st_alloc_f32(tripi_st_find(sf, n_qn));
+        float *kn = tripi_st_alloc_f32(tripi_st_find(sf, n_kn));
+        dr_keep_add(&dr->keep, an); dr_keep_add(&dr->keep, fn);
+        dr_keep_add(&dr->keep, qn); dr_keep_add(&dr->keep, kn);
+        cl[l].attn_norm = an; cl[l].ffn_norm = fn; cl[l].q_norm = qn; cl[l].k_norm = kn;
+
+        const char *qkv_n[3] = { n_q, n_k, n_v };
+        const char *o_n[1]   = { n_o };
+        const char *gu_n[2]  = { n_g, n_u };
+        const char *dn_n[1]  = { n_d };
+        if (dr_st_cat_q8(sf, qkv_n, 3, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+        uint8_t *p_qkv = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_qkv);
+        if (dr_st_cat_q8(sf, o_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+        uint8_t *p_o   = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_o);
+        if (dr_st_cat_q8(sf, gu_n, 2, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+        uint8_t *p_gu  = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_gu);
+        if (dr_st_cat_q8(sf, dn_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_st_close(sf); tripi_json_free(cfg); return -1; }
+        uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, p_dn);
+        cl[l].qkv_w = p_qkv; cl[l].o_w = p_o; cl[l].gu_w = p_gu; cl[l].dn_w = p_dn;
+
+        if (has_conv) {
+            char n_acb[96], n_fcb[96], n_acw[96], n_fcw[96];
+            snprintf(n_acb, sizeof(n_acb), "layers.%d.attention_conv.base_kernel", l);
+            snprintf(n_fcb, sizeof(n_fcb), "layers.%d.mlp_conv.base_kernel", l);
+            snprintf(n_acw, sizeof(n_acw), "layers.%d.attention_conv.kernel_projection.weight", l);
+            snprintf(n_fcw, sizeof(n_fcw), "layers.%d.mlp_conv.kernel_projection.weight", l);
+            float *acb = tripi_st_alloc_f32(tripi_st_find(sf, n_acb));
+            float *fcb = tripi_st_alloc_f32(tripi_st_find(sf, n_fcb));
+            dr_keep_add(&dr->keep, acb); dr_keep_add(&dr->keep, fcb);
+            cl[l].attn_conv_base = acb; cl[l].ffn_conv_base = fcb;
+            const char *ac_n[1] = { n_acw };
+            const char *fc_n2[1] = { n_fcw };
+            if (dr_st_cat_q8(sf, ac_n, 1, NULL, 0, &wq, &ws, &rN, &rK) == 0) {
+                uint8_t *pa = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, pa);
+                cl[l].attn_conv_w = pa;
+            }
+            if (dr_st_cat_q8(sf, fc_n2, 1, NULL, 0, &wq, &ws, &rN, &rK) == 0) {
+                uint8_t *pf = dr_pack_q8_mat(dr, wq, ws, rN, rK, body_fmt); free(wq); free(ws); dr_keep_add(&dr->keep, pf);
+                cl[l].ffn_conv_w = pf;
+            }
+        }
+    }
+
+    int rc = -1;
+    if (has_conv) {
+        rc = dr->dflash2_init_ex(
+            nl, H, FF, NH, NKV, HD, B, conv_g, n_aux, swa_causal,
+            rank, topk, W_swa, tmax, mask_id, eps, theta, 1.0f,
+            body_fmt, head_fmt, hN, d2t, is_swa,
+            fc_w, enc_norm, out_norm, head_w, sel_hid_w,
+            emb_wq, emb_ws, sp_wq, sp_ws, ss_wq, ss_ws, cl);
+    } else {
+        rc = dr->dspark_init(
+            nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
+            swa_causal, sample_anchor, eps, theta, 1.0f,
+            body_fmt, head_fmt, 0, hN, d2t, is_swa,
+            fc_w, enc_norm, out_norm, head_w,
+            emb_wq, emb_ws, mk1_wq, mk1_ws, NULL, mk2_wq, mk2_ws,
+            conf_w, conf_b, cl);
+    }
+    tripi_st_close(sf);
+    tripi_json_free(cfg);
+    if (rc != 0) {
+        dr_set_err(err, err_cap, "drafter cix init failed (rc=%d)", rc);
+        return -1;
+    }
+    dr->info.head_N = hN;
+    return 0;
+}
+
+TriPiDrafter *tripi_drafter_open(
+    const char *drafter_path,
+    const TriPiGguf *target_gguf,
+    const TriPiTokenizer *target_tok,
+    const char *spv_dir,
+    int tmax,
+    int body_fmt,
+    int head_fmt,
+    int head_vocab,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!drafter_path || !drafter_path[0]) { dr_set_err(err_buf, err_cap, "empty drafter path"); return NULL; }
+    double t0 = now_sec_dr();
+    TriPiDrafter *dr = (TriPiDrafter *)calloc(1, sizeof(TriPiDrafter));
+    if (!dr) return NULL;
+    if (dr_bind_cix(dr, spv_dir, err_buf, err_cap) != 0) { tripi_drafter_close(dr); return NULL; }
+
+    struct stat sb;
+    if (stat(drafter_path, &sb) != 0) {
+        dr_set_err(err_buf, err_cap, "drafter path not found: %s", drafter_path);
+        tripi_drafter_close(dr);
+        return NULL;
+    }
+
+    int rc = -1;
+    if (S_ISREG(sb.st_mode)) {
+        rc = dr_init_from_gguf(dr, drafter_path, target_gguf, target_tok, tmax > 0 ? tmax : 4096,
+                               body_fmt, head_fmt, head_vocab, err_buf, err_cap);
+    } else if (S_ISDIR(sb.st_mode)) {
+        rc = dr_init_from_safetensors(dr, drafter_path, target_gguf, target_tok, tmax > 0 ? tmax : 4096,
+                                      body_fmt, head_fmt, head_vocab, err_buf, err_cap);
+    } else {
+        dr_set_err(err_buf, err_cap, "unsupported drafter path: %s", drafter_path);
+    }
+    if (rc != 0) { tripi_drafter_close(dr); return NULL; }
+
+    dr->info.can_tree_verify = false; /* Explicitly gated behind backend branch-aware support */
+    dr->info.load_s = now_sec_dr() - t0;
+    return dr;
+}
+
+void tripi_drafter_close(TriPiDrafter *dr) {
+    if (!dr) return;
+    if (dr->mm_base && dr->mm_size > 0) munmap(dr->mm_base, dr->mm_size);
+    tripi_pack_cache_close(dr->pack_cache);
+    dr_keep_free(&dr->keep);
+    if (dr->cix_dl) dlclose(dr->cix_dl);
+    free(dr);
+}
+
+void tripi_drafter_info(const TriPiDrafter *dr, TriPiDrafterInfo *out) {
+    if (dr && out) *out = dr->info;
+}
+
+void tripi_drafter_reset(TriPiDrafter *dr) {
+    if (dr && dr->df_reset) dr->df_reset();
+}
+
+void tripi_drafter_set_ctx_len(TriPiDrafter *dr, int n) {
+    if (dr && dr->df_set_ctx) dr->df_set_ctx(n);
+}
+
+int tripi_drafter_get_ctx_len(const TriPiDrafter *dr) {
+    return (dr && dr->df_get_ctx) ? dr->df_get_ctx() : 0;
+}
+
+int tripi_drafter_step_linear(
+    TriPiDrafter *dr,
+    const float *aux_new,
+    int n_new_aux,
+    int ctx_pos0,
+    int32_t anchor_tok,
+    int anchor_pos,
+    int n_draft,
+    int do_draft,
+    int32_t *out_toks
+) {
+    if (!dr || !dr->df_step) return -1;
+    if (n_draft < 0) n_draft = 0;
+    if (n_draft > dr->info.B) n_draft = dr->info.B;
+    int32_t dummy[32];
+    dr->df_step(aux_new, n_new_aux, ctx_pos0, anchor_tok, anchor_pos, n_draft, do_draft, 1,
+                out_toks ? out_toks : dummy, dr->out_unary, dr->out_probs,
+                NULL, NULL, NULL, NULL);
+    return 0;
+}
+
+/* ============================================================================
+ * Pure-C SoloSpec LoRA Adapter (BF16 + Exact HF-to-GGUF GDN V-Head Permutation)
+ * ============================================================================ */
+struct TriPiSoloSpecAdapter {
+    int            nl;
+    int            rank;
+    int            H;
+    int            wo_k;
+    float          scale;
+    uint16_t     **lora_a;
+    uint16_t     **lora_b;
+    const uint8_t **a_ptrs;
+    const uint8_t **b_ptrs;
+};
+
+static inline uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+TriPiSoloSpecAdapter *tripi_solospec_open(
+    const char *adapter_dir,
+    int nl,
+    int H,
+    int wo_k,
+    int gdn_nk,
+    int gdn_nv,
+    int gdn_dv,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!adapter_dir || !adapter_dir[0] || nl <= 0 || H <= 0 || wo_k <= 0) {
+        dr_set_err(err_buf, err_cap, "invalid solospec arguments");
+        return NULL;
+    }
+    char cfg_p[1024], w_p[1024];
+    snprintf(cfg_p, sizeof(cfg_p), "%s/adapter_config.json", adapter_dir);
+    snprintf(w_p,   sizeof(w_p),   "%s/adapter_model.safetensors", adapter_dir);
+
+    size_t clen = 0;
+    char *ctxt = dr_read_file(cfg_p, &clen);
+    if (!ctxt) { dr_set_err(err_buf, err_cap, "missing %s", cfg_p); return NULL; }
+    TriPiJson *jcfg = tripi_json_parse(ctxt, clen);
+    free(ctxt);
+    if (!jcfg) { dr_set_err(err_buf, err_cap, "malformed adapter_config.json"); return NULL; }
+
+    int rank = (int)j_i64(tripi_json_get(jcfg, "r"), 0);
+    float alpha = (float)j_f64(tripi_json_get(jcfg, "lora_alpha"), (double)rank);
+    tripi_json_free(jcfg);
+    if (rank <= 0 || rank > 256) {
+        dr_set_err(err_buf, err_cap, "invalid solospec rank=%d", rank);
+        return NULL;
+    }
+
+    TriPiSafetensors *sf = tripi_st_open(w_p, err_buf, err_cap);
+    if (!sf) return NULL;
+
+    bool gdn_perm = (gdn_nk > 0 && gdn_nv > gdn_nk && (gdn_nv % gdn_nk) == 0 &&
+                     gdn_dv > 0 && gdn_nv * gdn_dv == wo_k);
+
+    TriPiSoloSpecAdapter *ss = (TriPiSoloSpecAdapter *)calloc(1, sizeof(TriPiSoloSpecAdapter));
+    ss->nl     = nl;
+    ss->rank   = rank;
+    ss->H      = H;
+    ss->wo_k   = wo_k;
+    ss->scale  = alpha / (float)rank;
+    ss->lora_a = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
+    ss->lora_b = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
+    ss->a_ptrs = (const uint8_t **)calloc((size_t)nl, sizeof(const uint8_t *));
+    ss->b_ptrs = (const uint8_t **)calloc((size_t)nl, sizeof(const uint8_t *));
+
+    for (int l = 0; l < nl; l++) {
+        char pa_g[160], pb_g[160], pa_a[160], pb_a[160];
+        snprintf(pa_g, sizeof(pa_g), "base_model.model.model.layers.%d.linear_attn.out_proj.lora_A.weight", l);
+        snprintf(pb_g, sizeof(pb_g), "base_model.model.model.layers.%d.linear_attn.out_proj.lora_B.weight", l);
+        snprintf(pa_a, sizeof(pa_a), "base_model.model.model.layers.%d.self_attn.o_proj.lora_A.weight", l);
+        snprintf(pb_a, sizeof(pb_a), "base_model.model.model.layers.%d.self_attn.o_proj.lora_B.weight", l);
+
+        const TriPiStTensor *ta = tripi_st_find(sf, pa_g);
+        const TriPiStTensor *tb = tripi_st_find(sf, pb_g);
+        bool is_gdn = (ta && tb);
+        if (!is_gdn) {
+            ta = tripi_st_find(sf, pa_a);
+            tb = tripi_st_find(sf, pb_a);
+        }
+        if (!ta || !tb || ta->ndims != 2 || tb->ndims != 2 ||
+            (int)ta->dims[0] != rank || (int)ta->dims[1] != wo_k ||
+            (int)tb->dims[0] != H    || (int)tb->dims[1] != rank) {
+            dr_set_err(err_buf, err_cap, "layer %d SoloSpec LoRA tensor missing or shape mismatch", l);
+            tripi_st_close(sf);
+            tripi_solospec_close(ss);
+            return NULL;
+        }
+        float *fa = tripi_st_alloc_f32(ta);
+        float *fb = tripi_st_alloc_f32(tb);
+        uint16_t *ba = (uint16_t *)dr_alloc64((size_t)rank * (size_t)wo_k * sizeof(uint16_t));
+        uint16_t *bb = (uint16_t *)dr_alloc64((size_t)H    * (size_t)rank * sizeof(uint16_t));
+        if (!fa || !fb || !ba || !bb) {
+            free(fa); free(fb); free(ba); free(bb);
+            tripi_st_close(sf); tripi_solospec_close(ss);
+            return NULL;
+        }
+        if (is_gdn && gdn_perm) {
+            /* HF [rank, NK, rep, DV] -> GGUF tiled [rank, rep, NK, DV] */
+            int rep = gdn_nv / gdn_nk;
+            for (int r = 0; r < rank; r++) {
+                for (int rp_i = 0; rp_i < rep; rp_i++) {
+                    for (int nk_i = 0; nk_i < gdn_nk; nk_i++) {
+                        size_t src_off = (((size_t)r * gdn_nk + nk_i) * rep + rp_i) * gdn_dv;
+                        size_t dst_off = (((size_t)r * rep + rp_i) * gdn_nk + nk_i) * gdn_dv;
+                        for (int d = 0; d < gdn_dv; d++) ba[dst_off + d] = f32_to_bf16_rne(fa[src_off + d]);
+                    }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < (size_t)rank * (size_t)wo_k; i++) ba[i] = f32_to_bf16_rne(fa[i]);
+        }
+        for (size_t i = 0; i < (size_t)H * (size_t)rank; i++) bb[i] = f32_to_bf16_rne(fb[i]);
+        free(fa);
+        free(fb);
+        ss->lora_a[l] = ba;
+        ss->lora_b[l] = bb;
+        ss->a_ptrs[l] = (const uint8_t *)ba;
+        ss->b_ptrs[l] = (const uint8_t *)bb;
+    }
+
+    tripi_st_close(sf);
+    return ss;
+}
+
+int tripi_solospec_attach(const TriPiSoloSpecAdapter *ss) {
+    if (!ss) return -1;
+    return tripi_v2_moe_set_solospec_lora(ss->nl, ss->rank, ss->wo_k, ss->scale, 30 /* BF16 */,
+                                          ss->a_ptrs, ss->b_ptrs);
+}
+
+void tripi_solospec_detach(void) {
+    (void)tripi_v2_moe_set_solospec_lora(0, 0, 0, 0.0f, 0, NULL, NULL);
+}
+
+void tripi_solospec_close(TriPiSoloSpecAdapter *ss) {
+    if (!ss) return;
+    for (int l = 0; l < ss->nl; l++) {
+        free(ss->lora_a[l]);
+        free(ss->lora_b[l]);
+    }
+    free(ss->lora_a);
+    free(ss->lora_b);
+    free(ss->a_ptrs);
+    free(ss->b_ptrs);
+    free(ss);
+}
+
+int tripi_solospec_rank(const TriPiSoloSpecAdapter *ss) {
+    return ss ? ss->rank : 0;
+}
+
+float tripi_solospec_scale(const TriPiSoloSpecAdapter *ss) {
+    return ss ? ss->scale : 0.0f;
+}

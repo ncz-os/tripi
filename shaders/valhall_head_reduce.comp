@@ -1,0 +1,49 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Final 1-WG per row reduction: [M, n_sg] -> [M] final (max_val, argmax_id).
+// Cuts uncached PanVK coherent host readback from 64-512 KB (~1.7-8 ms) to 64 B (~1 us).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer InMax { float in_val[]; };
+layout(std430, binding = 1) readonly buffer InId  { uint  in_id[]; };
+layout(std430, binding = 2) writeonly buffer FinalMax { float fin_val[]; };
+layout(std430, binding = 3) writeonly buffer FinalId  { uint  fin_id[]; };
+
+layout(push_constant) uniform PC { uint n_sg; uint M; };
+
+shared float s_val[8];
+shared uint  s_id[8];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = m * n_sg;
+
+    float bv = -3.4e38;
+    uint  bi = 0u;
+    for (uint i = tid; i < n_sg; i += 128u) {
+        float v = in_val[base + i];
+        if (v > bv) { bv = v; bi = in_id[base + i]; }
+    }
+
+    float sm = subgroupMax(bv);
+    uint w = subgroupBallotFindLSB(subgroupBallot(bv == sm));
+    if (gl_SubgroupInvocationID == w) {
+        s_val[gl_SubgroupID] = sm;
+        s_id[gl_SubgroupID]  = bi;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float fv = s_val[0];
+        uint  fi = s_id[0];
+        for (uint j = 1u; j < 8u; j++) {
+            if (s_val[j] > fv) { fv = s_val[j]; fi = s_id[j]; }
+        }
+        fin_val[m] = fv;
+        fin_id[m]  = fi;
+    }
+}

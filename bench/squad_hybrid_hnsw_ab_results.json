@@ -1,0 +1,217 @@
+{
+  "summary": {
+    "ctx_len": 32768,
+    "n_questions": 20,
+    "n_corpus_docs": 203,
+    "prefill_tps": 148.8,
+    "avg_q_encode_ms": 206.97,
+    "lexical_gold_doc_pct": 100.0,
+    "lexical_strict_doc_and_ans_pct": 90.0,
+    "lexical_avg_query_ms": 43.39,
+    "hybrid_gold_doc_pct": 100.0,
+    "hybrid_strict_doc_and_ans_pct": 90.0,
+    "hybrid_avg_query_ms": 91.32
+  },
+  "per_question": [
+    {
+      "idx": 0,
+      "query": "What civilization did the pottery belong to?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 22.66,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 93.71
+    },
+    {
+      "idx": 1,
+      "query": "When was the confederation of the Rhine?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 40.7,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 67.26
+    },
+    {
+      "idx": 2,
+      "query": "What is the process in which neutrophils move towards the site of inflammation called?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 56.72,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 81.12
+    },
+    {
+      "idx": 3,
+      "query": "Families with French names in South Africa speak what language today?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 60.21,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 104.62
+    },
+    {
+      "idx": 4,
+      "query": "What was Maria Curie the first female recipient of?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 28.06,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 88.4
+    },
+    {
+      "idx": 5,
+      "query": "By what name is that first Huguenot church known today?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 41.91,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 82.58
+    },
+    {
+      "idx": 6,
+      "query": "What does the word Rheinrinne translate to?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 23.88,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 73.29
+    },
+    {
+      "idx": 7,
+      "query": "What liberal succeeded Joseph Willard as president?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 39.95,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 98.82
+    },
+    {
+      "idx": 8,
+      "query": "What type of process is the oxygen cycle?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 41.63,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 96.91
+    },
+    {
+      "idx": 9,
+      "query": "What does the Islamic State lack from the international community?",
+      "lex_doc": true,
+      "lex_strict": false,
+      "lex_ms": 45.16,
+      "hyb_doc": true,
+      "hyb_strict": false,
+      "hyb_ms": 72.32
+    },
+    {
+      "idx": 10,
+      "query": "What is the world's busiest general aviation airport?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 66.08,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 98.62
+    },
+    {
+      "idx": 11,
+      "query": "Why is the seating of the debating chamber arranged as it is?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 38.52,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 70.96
+    },
+    {
+      "idx": 12,
+      "query": "What area in South Africa accepted Huguenot colonists?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 51.13,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 95.53
+    },
+    {
+      "idx": 13,
+      "query": "How sure did the statement say scientists were that temperatures would keep rising?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 35.88,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 101.27
+    },
+    {
+      "idx": 14,
+      "query": "What is the magnitude of force divided by when external force is added?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 40.61,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 96.19
+    },
+    {
+      "idx": 15,
+      "query": "How are forces classified with regard to push and pull strengt?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 44.42,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 75.11
+    },
+    {
+      "idx": 16,
+      "query": "Most aspects of transport safety is a subject dealt with by whom?",
+      "lex_doc": true,
+      "lex_strict": false,
+      "lex_ms": 51.89,
+      "hyb_doc": true,
+      "hyb_strict": false,
+      "hyb_ms": 80.17
+    },
+    {
+      "idx": 17,
+      "query": "Large predators of the Amazon rainforest include the jaguar, cougar, and anaconda, what is one other example?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 44.14,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 111.8
+    },
+    {
+      "idx": 18,
+      "query": "What ruined Richard's plans to reach Acre?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 44.27,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 126.03
+    },
+    {
+      "idx": 19,
+      "query": "What is an example of a machine model that deviates from a generally accepted multi-tape Turing machine?",
+      "lex_doc": true,
+      "lex_strict": true,
+      "lex_ms": 50.09,
+      "hyb_doc": true,
+      "hyb_strict": true,
+      "hyb_ms": 111.65
+    }
+  ]
+}

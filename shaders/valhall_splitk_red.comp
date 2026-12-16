@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer PartBuf { float part[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float outv[]; };
+layout(push_constant) uniform PC { uint N; uint SK; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = 8u * N;
+    if (idx >= total) return;
+    float s = 0.0;
+    for (uint k = 0u; k < SK; k++) s += part[k * total + idx];
+    outv[idx] = s;
+}

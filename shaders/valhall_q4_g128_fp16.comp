@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// TriPi CIX P1 Engine: Mali-G720 (Valhall 5th-Gen) Shared-Memory Weight-Stationary Q4_g128 GEMM
+// using native FP16 (f16vec4) FMA pipeline (1.28 TFLOP/s peak on Mali-G720 MC10!).
+// Workgroup: 64x4 = 256 threads computes BM=48 tokens x BN=64 output cols.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf  { uvec4 wq[]; };       // [(K/128)*4, N] coalesced N-major
+layout(std430, binding = 1) readonly buffer WsBuf  { float16_t ws[]; };   // [K/128, N] fp16 scales
+layout(std430, binding = 2) readonly buffer XfBuf  { f16vec4 xf[]; };     // [M, K/4] fp16 activations
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_y[]; };   // [SK, M, N]
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+    uint M;
+    uint SK;
+};
+
+shared uvec4     sh_w[4][64];    // 4 KB
+shared float16_t sh_ws[64];      // 128 B
+shared f16vec4   sh_x[48][32];   // 12 KB: 48 tokens x 128 fp16 (32 f16vec4)
+
+#define UNPACK_F16_4(uval, sc) \
+    ((f16vec4((uvec4(uval) >> uvec4(0u, 8u, 16u, 24u)) & uvec4(0xFu)) - f16vec4(8.0hf)) * (sc))
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 64u + lx;
+    uint col = gl_WorkGroupID.x * 64u + lx;
+    uint sk_id = gl_WorkGroupID.z;
+
+    uint n_g128 = K >> 7;
+    uint row_v4 = K >> 2;
+    uint g0 = (n_g128 * sk_id) / SK;
+    uint g1 = (n_g128 * (sk_id + 1u)) / SK;
+
+    uint m_base = ly * 12u;
+    bool col_ok = (col < N);
+    bool row_ok = (m_base < M);
+
+    float a0  = 0.0, a1  = 0.0, a2  = 0.0, a3  = 0.0;
+    float a4  = 0.0, a5  = 0.0, a6  = 0.0, a7  = 0.0;
+    float a8  = 0.0, a9  = 0.0, a10 = 0.0, a11 = 0.0;
+
+    for (uint g = g0; g < g1; g++) {
+        if (col_ok) {
+            sh_w[ly][lx] = wq[(g * 4u + ly) * N + col];
+            if (ly == 0u) sh_ws[lx] = ws[g * N + col];
+        }
+        // Cooperative load of 48 * 32 = 1536 f16vec4 across 256 threads (6 loads/thread)
+        uint g_off = g * 32u;
+        for (uint it = 0u; it < 6u; it++) {
+            uint idx = it * 256u + tid;
+            uint tm = idx >> 5;
+            uint tk = idx & 31u;
+            if (tm < M) sh_x[tm][tk] = xf[tm * row_v4 + g_off + tk];
+        }
+        barrier();
+
+        if (col_ok && row_ok) {
+            f16vec4 s0  = f16vec4(0.0hf), s1  = f16vec4(0.0hf), s2  = f16vec4(0.0hf), s3  = f16vec4(0.0hf);
+            f16vec4 s4  = f16vec4(0.0hf), s5  = f16vec4(0.0hf), s6  = f16vec4(0.0hf), s7  = f16vec4(0.0hf);
+            f16vec4 s8  = f16vec4(0.0hf), s9  = f16vec4(0.0hf), s10 = f16vec4(0.0hf), s11 = f16vec4(0.0hf);
+            float16_t one = float16_t(1.0hf);
+            for (uint s = 0u; s < 4u; s++) {
+                uvec4 wp = sh_w[s][lx];
+                uvec4 wl = wp & uvec4(0x0F0F0F0Fu);
+                uvec4 wh = (wp >> 4u) & uvec4(0x0F0F0F0Fu);
+                uint kb = s * 8u;
+                #define ACC_STEP(UWORD, KIDX) { \
+                    f16vec4 wf = UNPACK_F16_4((UWORD), one); \
+                    s0  = fma(wf, sh_x[m_base + 0u][(KIDX)],  s0);  \
+                    s1  = fma(wf, sh_x[m_base + 1u][(KIDX)],  s1);  \
+                    s2  = fma(wf, sh_x[m_base + 2u][(KIDX)],  s2);  \
+                    s3  = fma(wf, sh_x[m_base + 3u][(KIDX)],  s3);  \
+                    s4  = fma(wf, sh_x[m_base + 4u][(KIDX)],  s4);  \
+                    s5  = fma(wf, sh_x[m_base + 5u][(KIDX)],  s5);  \
+                    s6  = fma(wf, sh_x[m_base + 6u][(KIDX)],  s6);  \
+                    s7  = fma(wf, sh_x[m_base + 7u][(KIDX)],  s7);  \
+                    s8  = fma(wf, sh_x[m_base + 8u][(KIDX)],  s8);  \
+                    s9  = fma(wf, sh_x[m_base + 9u][(KIDX)],  s9);  \
+                    s10 = fma(wf, sh_x[m_base + 10u][(KIDX)], s10); \
+                    s11 = fma(wf, sh_x[m_base + 11u][(KIDX)], s11); \
+                }
+                ACC_STEP(wl.x, kb + 0u) ACC_STEP(wl.y, kb + 1u)
+                ACC_STEP(wl.z, kb + 2u) ACC_STEP(wl.w, kb + 3u)
+                ACC_STEP(wh.x, kb + 4u) ACC_STEP(wh.y, kb + 5u)
+                ACC_STEP(wh.z, kb + 6u) ACC_STEP(wh.w, kb + 7u)
+            }
+            float wsc = float(sh_ws[lx]);
+            a0  += (float(s0.x  + s0.y)  + float(s0.z  + s0.w))  * wsc;
+            a1  += (float(s1.x  + s1.y)  + float(s1.z  + s1.w))  * wsc;
+            a2  += (float(s2.x  + s2.y)  + float(s2.z  + s2.w))  * wsc;
+            a3  += (float(s3.x  + s3.y)  + float(s3.z  + s3.w))  * wsc;
+            a4  += (float(s4.x  + s4.y)  + float(s4.z  + s4.w))  * wsc;
+            a5  += (float(s5.x  + s5.y)  + float(s5.z  + s5.w))  * wsc;
+            a6  += (float(s6.x  + s6.y)  + float(s6.z  + s6.w))  * wsc;
+            a7  += (float(s7.x  + s7.y)  + float(s7.z  + s7.w))  * wsc;
+            a8  += (float(s8.x  + s8.y)  + float(s8.z  + s8.w))  * wsc;
+            a9  += (float(s9.x  + s9.y)  + float(s9.z  + s9.w))  * wsc;
+            a10 += (float(s10.x + s10.y) + float(s10.z + s10.w)) * wsc;
+            a11 += (float(s11.x + s11.y) + float(s11.z + s11.w)) * wsc;
+        }
+        barrier();
+    }
+
+    if (col_ok && row_ok) {
+        uint base = sk_id * M * N + m_base * N + col;
+        if (m_base + 0u  < M) out_y[base + 0u  * N] = a0;
+        if (m_base + 1u  < M) out_y[base + 1u  * N] = a1;
+        if (m_base + 2u  < M) out_y[base + 2u  * N] = a2;
+        if (m_base + 3u  < M) out_y[base + 3u  * N] = a3;
+        if (m_base + 4u  < M) out_y[base + 4u  * N] = a4;
+        if (m_base + 5u  < M) out_y[base + 5u  * N] = a5;
+        if (m_base + 6u  < M) out_y[base + 6u  * N] = a6;
+        if (m_base + 7u  < M) out_y[base + 7u  * N] = a7;
+        if (m_base + 8u  < M) out_y[base + 8u  * N] = a8;
+        if (m_base + 9u  < M) out_y[base + 9u  * N] = a9;
+        if (m_base + 10u < M) out_y[base + 10u * N] = a10;
+        if (m_base + 11u < M) out_y[base + 11u * N] = a11;
+    }
+}

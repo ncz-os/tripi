@@ -1,0 +1,101 @@
+{
+  "timestamp": "2026-12-15",
+  "board": "Orange Pi 6 Plus (CIX P1 / CD8180, 32 GB LPDDR5, perf_mode on)",
+  "summary": "Hardware-verified implementation and A/B evaluation of Optimization's 10 ranked optimizations targeting TriPi's 5 lowest-gain models (SmallThinker-21B Q3_K_S, Qwen4-35B UD-IQ4_NL, Qwen3-30B Q4_K_M, LFM2-8B Q4_K_M, ERNIE-4.5-0.3B Q4_K_M & Q8_0).",
+  "unit_parity": {
+    "tripi_iq4nl_smmla_2rows_m16": {"max_err": 0.0, "tested_mc": "2..14", "bit_exact": true},
+    "tripi_dot_q3k_q8k_4rows": {"max_err": 0.0, "bit_exact": true},
+    "tripi_dot_q3kf_q8k_4rows": {"max_err": 0.0, "bit_exact": true},
+    "tripi_q3k_smmla_2rows_m16": {"max_err": 0.0, "tested_mc": "1..16", "bit_exact": true},
+    "tripi_q3kf_smmla_4rows_m16": {"max_err": 0.0, "tested_mc": "1..16", "bit_exact": true}
+  },
+  "optimizations_verdict": [
+    {"id": 1, "name": "Wall-time adaptive speculative controller + warmed exact-parity harness", "status": "KEPT", "impact": "Eliminated open-ended spec regressions (SmallThinker 0.75x -> 0.98x, Qwen3 0.92x -> 1.03x exact) and removed cold-NVMe plain bias."},
+    {"id": 2, "name": "Qwen4 pack_attn loader fix + real GGUF audit -> M16 Q4_K/Q5_K USMMLA in Qwen4 MoE", "status": "KEPT", "impact": "Qwen4 UD-IQ4_NL pp512 57.81 -> 90.78 (94.58 peak) tok/s (+57%..+64%), MTP k=3 GeoMean 16.74 -> 21.82 tok/s (+30.3%)."},
+    {"id": 3, "name": "Qwen4 UD-IQ4_NL NPU split rebalance (112 -> 128 check)", "status": "EVALUATED_KEEP_112", "impact": "Measured RAM budget at split_e=112 is 9.23 GB pinned NPU + 18.83 GB mmap RSS = 28.06 / 30.0 GiB (npu=1.70s || cpu=2.05s); keeping split_e=112 avoids NVMe decode thrashing. On Qwen3-30B-A3B, rebalanced split_e=32 lifted hetero pp512 65.13 -> 84.48 tok/s (+29.7%), while CPU+GPU (split_e=0) reached 86.24 tok/s (+56.3%)."},
+    {"id": 4, "name": "Packed LFM2 experts inside v2_moe_sm_task (TRIPI_SM_PACKED=1)", "status": "KEPT", "impact": "LFM2 code_edit PLD 37.85 -> 41.14 tok/s (+8.7%, 1.16x vs plain) with exact parity on hyb_tk2_sk0/hyb_tk1_sk0."},
+    {"id": 5, "name": "Compact 4-row interleaved Q3K_FAST (+5.45% RAM, bit-exact) + hoisted native Q3_K SDOT/SMMLA", "status": "KEPT", "impact": "SmallThinker-21B Q3_K_S pp512 31.06 -> 69.77 (hoisted native) -> 85.99 tok/s (Q3K_FAST+LPT, +176.9%, 2.77x); tg128 14.94 -> 15.79 -> 19.07 tok/s (+27.6%, 32/32 exact)."},
+    {"id": 6, "name": "LPT descending-token-count MoE scheduling + M16 Q4_K/Q5_K/IQ4_NL across all 4 MoEs", "status": "KEPT", "impact": "SmallThinker +16.5% pp512 (69.77 -> 81.28), LFM2 +9.4% pp512 (145.56 -> 159.31), Qwen3 CPU +20.5% pp512 (71.56 -> 86.24)."},
+    {"id": 7, "name": "Fused L1-resident singletons in v2_moe_sm_task & q4_moe_sm_task (TRIPI_SM_FUSED_SINGLE)", "status": "REJECTED_DEFAULT_OFF", "impact": "Regressed LFM2 code_edit (41.14 -> 35.38), Qwen3 code_edit (16.17 -> 14.89), and Qwen4 MTP k=2/3 (19.72 -> 18.41, 21.82 -> 21.26, verify_match=False) due to indivisible whole-expert tail stragglers. Default locked to 0; env toggle retained."},
+    {"id": 8, "name": "M16 IQ4_NL SMMLA kernel (tripi_iq4nl_smmla_2rows_m16, bit-exact)", "status": "KEPT", "impact": "0-spill M16 SMMLA wired into dense + MoE + Qwen4 with max_err=0.000000."},
+    {"id": 9, "name": "ERNIE-4.5-0.3B: NEON NORM RoPE, zero-copy fused QKV (q_stride), NEON head argmax fast-skip, parallel prefill prep, TRIPI_DENSE_M1_NATIVE", "status": "KEPT", "impact": "ERNIE Q8_0 pp512 1101.82 -> 1167.10 (+5.9%), tg128 99.01 -> 100.46 (nt=6) / 99.50 (nt=8); ERNIE Q4_K_M pp512 840.79 -> 881.79 (+4.9%), tg128 142.17 -> 142.63 (145.38 native M1)."},
+    {"id": 10, "name": "SmallThinker early pre-attention routing (zero router_in memcpy) + selective L2 expert prefetch", "status": "KEPT", "impact": "SmallThinker tg128 18.98 -> 19.07 tok/s with 32/32 exact greedy parity."}
+  ],
+  "models": {
+    "smallthinker-21b-a3b-q3ks": {
+      "llama_cpp_ref": {"pp512_tps": 18.14, "tg128_tps": 14.84},
+      "before": {"pp512_tps": 31.06, "tg128_tps": 14.94, "spec_code_edit_tps": 14.99, "spec_open_ended_tps": 14.33},
+      "after": {
+        "hoisted_native_lpt0": {"pp512_tps": 69.77, "tg128_tps": 15.78, "exact32": true},
+        "hoisted_native_lpt1": {"pp512_tps": 81.28, "tg128_tps": 15.79, "exact32": true},
+        "q3k_fast_lpt1": {"pp512_tps": 85.99, "tg128_tps": 18.98},
+        "q3k_fast_early_pf_lpt1": {"pp512_tps": 85.95, "tg128_tps": 19.07, "exact32": true},
+        "spec_plain_code_edit_tps": 18.18,
+        "spec_plain_open_ended_tps": 18.95,
+        "spec_pld_open_ended_tps": 18.65
+      }
+    },
+    "qwen4-35b-a3b-ud-iq4nl": {
+      "llama_cpp_ref": {"pp512_tps": 49.17, "tg128_tps": 10.47},
+      "before": {"pp512_tps": 57.81, "plain_gmean_tps": 11.47, "mtp_k3_gmean_tps": 16.74, "wyn_mtp_gmean_tps": 17.56},
+      "after": {
+        "split_e": 112,
+        "pp512_tps": 90.78,
+        "pp512_peak_tps": 94.58,
+        "plain_gmean_tps": 11.42,
+        "mtp_k1_gmean_tps": 17.13,
+        "mtp_k2_gmean_tps": 19.72,
+        "mtp_k3_gmean_tps": 21.82,
+        "wyn_r6_mtp_k3_gmean_tps": 22.28,
+        "wyn_r6_mtp_k3_code_tps": 25.20,
+        "verify_match": true,
+        "rb_match": true
+      }
+    },
+    "qwen3-30b-a3b-q4km": {
+      "llama_cpp_ref": {"pp512_tps": 33.10, "tg128_tps": 17.42},
+      "before": {"cpu_pp512_tps": 55.16, "hetero_pp512_tps": 65.13, "hetero_peak_pp512_tps": 66.72, "tg128_tps": 17.84},
+      "after": {
+        "cpu_gpu_lpt0_pp512_tps": 71.56,
+        "cpu_gpu_lpt1_pp512_tps": 86.24,
+        "cpu_gpu_lpt1_tg128_tps": 18.10,
+        "hetero_split32_pp512_tps": 84.48,
+        "hetero_split56_pp512_tps": 79.31,
+        "hetero_split56_tg128_tps": 18.15,
+        "spec_open_ended_pld_tps": 18.04,
+        "spec_open_ended_hyb_exact_tps": 17.80,
+        "spec_code_edit_hyb_tps": 16.49
+      }
+    },
+    "lfm2-8b-a1b-q4km": {
+      "llama_cpp_ref": {"pp512_tps": 95.02, "tg128_tps": 35.99},
+      "before": {"pp512_tps": 143.38, "tg128_tps": 36.82, "spec_code_edit_pld_tps": 37.60, "spec_open_ended_pld_tps": 65.95},
+      "after": {
+        "lpt0_pp512_tps": 145.56,
+        "lpt1_pp512_tps": 159.31,
+        "lpt1_tg128_tps": 36.42,
+        "spec_sm_packed1_code_edit_pld_tps": 41.14,
+        "spec_sm_packed1_code_edit_hyb_exact_tps": 37.51,
+        "spec_sm_packed1_open_ended_pld_tps": 75.10,
+        "spec_open_ended_peak_tps": 83.11
+      }
+    },
+    "ernie-4.5-0.3b-q4km": {
+      "llama_cpp_ref": {"pp512_tps": 355.5, "tg128_tps": 119.3},
+      "before": {"pp512_tps": 840.79, "tg128_tps": 142.17},
+      "after": {
+        "pp512_tps": 881.79,
+        "tg128_packed_exact_tps": 142.63,
+        "tg128_m1_native_tps": 145.38
+      }
+    },
+    "ernie-4.5-0.3b-q8": {
+      "before": {"pp512_tps": 1101.82, "tg128_tps": 99.01},
+      "after": {
+        "pp512_tps": 1167.10,
+        "tg128_nt8_exact_tps": 99.50,
+        "tg128_nt6_exact_tps": 100.46
+      }
+    }
+  }
+}

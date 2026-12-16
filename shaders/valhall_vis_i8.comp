@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Mali-G720 Valhall Subgroup-Broadcast W8A8 INT8 Vision GEMM (dotPacked4x8EXT, ~417 GOPS!).
+// Per-channel symmetric weight scale s_w[c] x per-token symmetric activation scale s_x[m] + bias + optional QAT clamp.
+// Layout:
+//   W  (binding 0): ivec4[(K/16) * N_slice]  transposed [K/16, N_slice] for 100% coalesced warp loads
+//   X  (binding 1): ivec4[M * (K/16)]        row-major [M, K] int8
+//   WB (binding 2): vec2[N_slice]            (s_w[c], bias[c])
+//   SX (binding 3): float[M]                 per-token activation scale s_x[m]
+//   Y  (binding 4): float[M * N_slice]       output [M, N_slice]
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly  buffer WBuf  { ivec4 w_buf[]; };
+layout(std430, binding = 1) readonly  buffer XBuf  { ivec4 x_buf[]; };
+layout(std430, binding = 2) readonly  buffer WBBuf { vec2  wb_buf[]; };
+layout(std430, binding = 3) readonly  buffer SXBuf { float sx_buf[]; };
+layout(std430, binding = 4) writeonly buffer YBuf  { float y_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off_v4;   // offset in ivec4 (16B) into w_buf
+    uint wb_off;     // offset in vec2 into wb_buf
+    uint N_slice;
+    uint K;          // multiple of 32
+    uint M;
+    uint flags;      // bit 0: has_clamp
+    float out_min;
+    float out_max;
+};
+
+void main() {
+    uint sg_id  = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint lane   = gl_SubgroupInvocationID; // 0..15
+    uint c0     = sg_id * 32u + lane;
+    uint c1     = c0 + 16u;
+    uint m_base = gl_WorkGroupID.y * 8u;
+    if (m_base >= M || c0 >= N_slice) return;
+
+    uint c0s = c0;
+    uint c1s = min(c1, N_slice - 1u);
+    uint k_v16 = K >> 4;
+    uint n_g32 = K >> 5;
+
+    uint my_m     = min(m_base + (lane & 7u), M - 1u);
+    uint my_half  = lane >> 3;
+    uint my_xbase = my_m * k_v16 + my_half;
+
+    ivec2 a0 = ivec2(0), a1 = ivec2(0), a2 = ivec2(0), a3 = ivec2(0);
+    ivec2 a4 = ivec2(0), a5 = ivec2(0), a6 = ivec2(0), a7 = ivec2(0);
+
+    for (uint g = 0u; g < n_g32; g++) {
+        ivec4 my_x = x_buf[my_xbase + g * 2u];
+
+        uint wb0 = w_off_v4 + (g * 2u) * N_slice;
+        ivec4 w0 = w_buf[wb0 + c0s];
+        ivec4 w1 = w_buf[wb0 + c1s];
+
+        #define STEP_I8(LN, AV) { \
+            ivec4 xv = subgroupBroadcast(my_x, (LN)); \
+            (AV).x = dotPacked4x8EXT(w0.x, xv.x) + dotPacked4x8EXT(w0.y, xv.y) + dotPacked4x8EXT(w0.z, xv.z) + dotPacked4x8EXT(w0.w, xv.w) + (AV).x; \
+            (AV).y = dotPacked4x8EXT(w1.x, xv.x) + dotPacked4x8EXT(w1.y, xv.y) + dotPacked4x8EXT(w1.z, xv.z) + dotPacked4x8EXT(w1.w, xv.w) + (AV).y; \
+        }
+        STEP_I8(0u, a0) STEP_I8(1u, a1) STEP_I8(2u, a2) STEP_I8(3u, a3)
+        STEP_I8(4u, a4) STEP_I8(5u, a5) STEP_I8(6u, a6) STEP_I8(7u, a7)
+
+        uint wb1 = wb0 + N_slice;
+        w0 = w_buf[wb1 + c0s];
+        w1 = w_buf[wb1 + c1s];
+
+        STEP_I8(8u,  a0) STEP_I8(9u,  a1) STEP_I8(10u, a2) STEP_I8(11u, a3)
+        STEP_I8(12u, a4) STEP_I8(13u, a5) STEP_I8(14u, a6) STEP_I8(15u, a7)
+        #undef STEP_I8
+    }
+
+    vec2 wb0 = wb_buf[wb_off + c0s];
+    vec2 wb1 = wb_buf[wb_off + c1s];
+    vec2 sw  = vec2(wb0.x, wb1.x);
+    vec2 bv  = vec2(wb0.y, wb1.y);
+
+    float my_sx = sx_buf[my_m];
+    bool has_c1 = (c1 < N_slice);
+    bool do_clamp = ((flags & 1u) != 0u);
+    vec2 lo = vec2(out_min), hi = vec2(out_max);
+
+    #define STORE_I8(MI, LN, AV) \
+        if (m_base + (MI) < M) { \
+            float sx = subgroupBroadcast(my_sx, (LN)); \
+            vec2 v = fma(vec2((AV)) * sx, sw, bv); \
+            if (do_clamp) v = clamp(v, lo, hi); \
+            uint row = (m_base + (MI)) * N_slice; \
+            y_buf[row + c0] = v.x; \
+            if (has_c1) y_buf[row + c1] = v.y; \
+        }
+    STORE_I8(0u, 0u, a0) STORE_I8(1u, 1u, a1) STORE_I8(2u, 2u, a2) STORE_I8(3u, 3u, a3)
+    STORE_I8(4u, 4u, a4) STORE_I8(5u, 5u, a5) STORE_I8(6u, 6u, a6) STORE_I8(7u, 7u, a7)
+    #undef STORE_I8
+}

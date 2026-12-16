@@ -1,0 +1,299 @@
+{
+  "timestamp": "2026-12-13T21:26:39Z",
+  "board": "Orange Pi 6 Plus (orange-pi-6-plus, CIX P1 / CD8180, Cortex-A520 cpu2..4 pinned)",
+  "mongreldb_version": "0.68.0",
+  "scales": {
+    "32k": [
+      {
+        "backend": "sqlite_inram_bm25",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 0.611,
+        "ingest_chunks_per_s": 2234.8,
+        "ingest_ms_per_chunk": 0.4475,
+        "query_p50_ms": 0.38,
+        "query_p95_ms": 1.346,
+        "query_p99_ms": 1.348,
+        "cold_reopen_first_query_ms": 595.73,
+        "disk_mb": 0.418,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "sqlite_fts5_disk",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 0.075,
+        "ingest_chunks_per_s": 18171.6,
+        "ingest_ms_per_chunk": 0.055,
+        "query_p50_ms": 0.79,
+        "query_p95_ms": 1.058,
+        "query_p99_ms": 1.093,
+        "cold_reopen_first_query_ms": 3.21,
+        "disk_mb": 0.535,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 0.448,
+        "ingest_chunks_per_s": 3044.5,
+        "ingest_ms_per_chunk": 0.3285,
+        "query_p50_ms": 2.055,
+        "query_p95_ms": 2.186,
+        "query_p99_ms": 2.203,
+        "cold_reopen_first_query_ms": 47.94,
+        "disk_mb": 0.281,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 0.557,
+        "ingest_chunks_per_s": 2449.7,
+        "ingest_ms_per_chunk": 0.4082,
+        "query_p50_ms": 0.805,
+        "query_p95_ms": 1.19,
+        "query_p99_ms": 1.225,
+        "cold_reopen_first_query_ms": 272.5,
+        "disk_mb": 0.457,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_hybrid_ann",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 1.552,
+        "ingest_chunks_per_s": 879.3,
+        "ingest_ms_per_chunk": 1.1372,
+        "query_p50_ms": 2.838,
+        "query_p95_ms": 3.01,
+        "query_p99_ms": 3.093,
+        "cold_reopen_first_query_ms": 106.17,
+        "disk_mb": 0.891,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6",
+        "embed_prep_s": 0.147
+      }
+    ],
+    "128k": [
+      {
+        "backend": "sqlite_inram_bm25",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 2.457,
+        "ingest_chunks_per_s": 2222.0,
+        "ingest_ms_per_chunk": 0.45,
+        "query_p50_ms": 0.433,
+        "query_p95_ms": 4.219,
+        "query_p99_ms": 4.328,
+        "cold_reopen_first_query_ms": 2709.09,
+        "disk_mb": 1.648,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "sqlite_fts5_disk",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 0.29,
+        "ingest_chunks_per_s": 18827.9,
+        "ingest_ms_per_chunk": 0.0531,
+        "query_p50_ms": 0.806,
+        "query_p95_ms": 1.075,
+        "query_p99_ms": 1.111,
+        "cold_reopen_first_query_ms": 3.62,
+        "disk_mb": 2.039,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 1.758,
+        "ingest_chunks_per_s": 3105.2,
+        "ingest_ms_per_chunk": 0.322,
+        "query_p50_ms": 2.034,
+        "query_p95_ms": 2.156,
+        "query_p99_ms": 2.158,
+        "cold_reopen_first_query_ms": 123.0,
+        "disk_mb": 0.925,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 2.225,
+        "ingest_chunks_per_s": 2453.6,
+        "ingest_ms_per_chunk": 0.4076,
+        "query_p50_ms": 0.811,
+        "query_p95_ms": 0.862,
+        "query_p99_ms": 0.865,
+        "cold_reopen_first_query_ms": 1098.55,
+        "disk_mb": 1.666,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_hybrid_ann",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 6.969,
+        "ingest_chunks_per_s": 783.4,
+        "ingest_ms_per_chunk": 1.2764,
+        "query_p50_ms": 3.177,
+        "query_p95_ms": 3.311,
+        "query_p99_ms": 3.34,
+        "cold_reopen_first_query_ms": 344.19,
+        "disk_mb": 3.384,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6",
+        "embed_prep_s": 0.517
+      }
+    ],
+    "512k": [
+      {
+        "backend": "sqlite_inram_bm25",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 11.263,
+        "ingest_chunks_per_s": 1939.5,
+        "ingest_ms_per_chunk": 0.5156,
+        "query_p50_ms": 0.41,
+        "query_p95_ms": 16.549,
+        "query_p99_ms": 17.04,
+        "cold_reopen_first_query_ms": 11936.71,
+        "disk_mb": 6.59,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "sqlite_fts5_disk",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 1.445,
+        "ingest_chunks_per_s": 15121.7,
+        "ingest_ms_per_chunk": 0.0661,
+        "query_p50_ms": 4.269,
+        "query_p95_ms": 6.572,
+        "query_p99_ms": 6.572,
+        "cold_reopen_first_query_ms": 8.67,
+        "disk_mb": 8.383,
+        "wal_bytes": 0,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 7.27,
+        "ingest_chunks_per_s": 3004.6,
+        "ingest_ms_per_chunk": 0.3328,
+        "query_p50_ms": 2.162,
+        "query_p95_ms": 2.347,
+        "query_p99_ms": 2.351,
+        "cold_reopen_first_query_ms": 447.8,
+        "disk_mb": 3.456,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_s": 9.562,
+        "ingest_chunks_per_s": 2284.6,
+        "ingest_ms_per_chunk": 0.4377,
+        "query_p50_ms": 22.411,
+        "query_p95_ms": 22.673,
+        "query_p99_ms": 22.805,
+        "cold_reopen_first_query_ms": 4826.79,
+        "disk_mb": 6.497,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ]
+  },
+  "semantic_paraphrase": {
+    "sqlite_bm25_semantic_recall": "0/3",
+    "mongrel_hybrid_semantic_recall": "2/3",
+    "mongrel_hybrid_avg_ms": 4.342
+  },
+  "mongreldb_c_fast_path_v068": {
+    "library": "build/libtripi_recall.so (dlopen libmongreldb.so v0.68.0, 3x Cortex-A520 cpu2..4)",
+    "512k_split": {
+      "bulk_load_s": 0.977,
+      "bulk_load_chunks_per_s": 22364.2,
+      "avg_ingest_ms_per_chunk": 0.045,
+      "checkpoint_s": 1.391,
+      "total_s": 2.367,
+      "total_chunks_per_s": 9227.1
+    },
+    "32k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "ingest_with_checkpoint_s": 0.151,
+        "ingest_with_checkpoint_ch_s": 9056.5,
+        "query_p50_ms": 1.613,
+        "query_p95_ms": 1.704,
+        "cold_reopen_first_query_ms": 50.74,
+        "disk_mb": 0.28,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_fm_sparse",
+        "ingest_with_checkpoint_s": 0.258,
+        "ingest_with_checkpoint_ch_s": 5293.6,
+        "query_p50_ms": 0.716,
+        "query_p95_ms": 1.008,
+        "cold_reopen_first_query_ms": 268.21,
+        "disk_mb": 0.46,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_hybrid_ann",
+        "ingest_with_checkpoint_s": 1.188,
+        "ingest_with_checkpoint_ch_s": 1148.7,
+        "query_p50_ms": 2.392,
+        "query_p95_ms": 2.499,
+        "cold_reopen_first_query_ms": 104.32,
+        "disk_mb": 0.89,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ],
+    "128k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "ingest_with_checkpoint_s": 0.531,
+        "ingest_with_checkpoint_ch_s": 10277.0,
+        "query_p50_ms": 1.642,
+        "query_p95_ms": 1.739,
+        "cold_reopen_first_query_ms": 121.85,
+        "disk_mb": 0.91,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_fm_sparse",
+        "ingest_with_checkpoint_s": 1.017,
+        "ingest_with_checkpoint_ch_s": 5368.6,
+        "query_p50_ms": 0.627,
+        "query_p95_ms": 0.692,
+        "cold_reopen_first_query_ms": 1110.54,
+        "disk_mb": 1.65,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ],
+    "512k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "ingest_with_checkpoint_s": 2.333,
+        "ingest_with_checkpoint_ch_s": 9365.1,
+        "query_p50_ms": 1.688,
+        "query_p95_ms": 1.806,
+        "cold_reopen_first_query_ms": 444.72,
+        "disk_mb": 3.48,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ]
+  }
+}

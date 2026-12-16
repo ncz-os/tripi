@@ -1,0 +1,248 @@
+{
+  "timestamp": "2026-12-13T06:06:56-0600",
+  "board": "Orange Pi 6 Plus (orange-pi-6-plus, CIX P1 / CD8180, 30 GiB RAM)",
+  "engine": "stock llama.cpp CPU 8T (KleidiAI, taskset 0,5-11, perf_mode boosted 2.2-2.6 GHz)",
+  "note": "Reference stock llama.cpp CPU baselines (NOT TriPi) for exact pp512 & tg128 comparison.",
+  "models": [
+    {
+      "id": "ernie-4.5-0.3b-q4km",
+      "name": "ERNIE-4.5-0.3B-PT Q4_K_M",
+      "arch": "ernie4_5 (Dense GQA)",
+      "path": "~/ai_models/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q4_K_M.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 21.1,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 355.52,
+          "stddev_ts": 1.82
+        },
+        "tg128_fa0": {
+          "avg_ts": 94.56,
+          "stddev_ts": 10.47
+        },
+        "pp512_fa1": {
+          "avg_ts": 315.35,
+          "stddev_ts": 0.97
+        },
+        "tg128_fa1": {
+          "avg_ts": 119.32,
+          "stddev_ts": 1.96
+        }
+      },
+      "model_size_gb": 0.24,
+      "model_n_params_b": 0.36,
+      "best_pp512_tps": 355.52,
+      "best_tg128_tps": 119.32
+    },
+    {
+      "id": "ernie-4.5-0.3b-q8",
+      "name": "ERNIE-4.5-0.3B-PT Q8_0",
+      "arch": "ernie4_5 (Dense GQA)",
+      "path": "~/ai_models/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 20.8,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 464.37,
+          "stddev_ts": 5.49
+        },
+        "tg128_fa0": {
+          "avg_ts": 82.52,
+          "stddev_ts": 1.08
+        },
+        "pp512_fa1": {
+          "avg_ts": 397.01,
+          "stddev_ts": 1.12
+        },
+        "tg128_fa1": {
+          "avg_ts": 92.43,
+          "stddev_ts": 2.58
+        }
+      },
+      "model_size_gb": 0.38,
+      "model_n_params_b": 0.36,
+      "best_pp512_tps": 464.37,
+      "best_tg128_tps": 92.43
+    },
+    {
+      "id": "lfm2-8b-a1b-q4km",
+      "name": "LFM2-8B-A1B Q4_K_M",
+      "arch": "lfm2moe (ShortConv + GQA + MoE)",
+      "path": "~/ai_models/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 74.7,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 94.74,
+          "stddev_ts": 0.05
+        },
+        "tg128_fa0": {
+          "avg_ts": 35.39,
+          "stddev_ts": 0.11
+        },
+        "pp512_fa1": {
+          "avg_ts": 95.02,
+          "stddev_ts": 0.13
+        },
+        "tg128_fa1": {
+          "avg_ts": 35.99,
+          "stddev_ts": 0.26
+        }
+      },
+      "model_size_gb": 5.04,
+      "model_n_params_b": 8.34,
+      "best_pp512_tps": 95.02,
+      "best_tg128_tps": 35.99
+    },
+    {
+      "id": "smallthinker-21b-a3b-q3ks",
+      "name": "SmallThinker-21B-A3B-Instruct Q3_K_S",
+      "arch": "smallthinker (Pre-Attn ReLU MoE + SWA)",
+      "path": "~/ai_models/bench_models/smallthinker-21b-a3b/SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 289.1,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 18.14,
+          "stddev_ts": 0.01
+        },
+        "tg128_fa0": {
+          "avg_ts": 13.72,
+          "stddev_ts": 0.03
+        },
+        "pp512_fa1": {
+          "avg_ts": 17.63,
+          "stddev_ts": 0.01
+        },
+        "tg128_fa1": {
+          "avg_ts": 14.84,
+          "stddev_ts": 0.05
+        }
+      },
+      "model_size_gb": 9.42,
+      "model_n_params_b": 21.51,
+      "best_pp512_tps": 18.14,
+      "best_tg128_tps": 14.84
+    },
+    {
+      "id": "qwen3.5-35b-a3b-iq2xxs",
+      "name": "Qwen3.5-35B-A3B UD-IQ2_XXS",
+      "arch": "qwen35moe (Gated DeltaNet + 256E MoE)",
+      "path": "~/ai_models/bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 190.1,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 33.46,
+          "stddev_ts": 0.24
+        },
+        "tg128_fa0": {
+          "avg_ts": 13.78,
+          "stddev_ts": 0.09
+        },
+        "pp512_fa1": {
+          "avg_ts": 32.88,
+          "stddev_ts": 0.06
+        },
+        "tg128_fa1": {
+          "avg_ts": 14.13,
+          "stddev_ts": 0.06
+        }
+      },
+      "model_size_gb": 10.65,
+      "model_n_params_b": 34.66,
+      "best_pp512_tps": 33.46,
+      "best_tg128_tps": 14.13
+    },
+    {
+      "id": "qwen3-30b-a3b-q4km",
+      "name": "Qwen3-30B-A3B Q4_K_M",
+      "arch": "qwen3moe (Standard 128E Top-8 MoE)",
+      "path": "~/ai_models/bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 204.6,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 33.1,
+          "stddev_ts": 0.01
+        },
+        "tg128_fa0": {
+          "avg_ts": 15.66,
+          "stddev_ts": 0.07
+        },
+        "pp512_fa1": {
+          "avg_ts": 32.05,
+          "stddev_ts": 0.03
+        },
+        "tg128_fa1": {
+          "avg_ts": 17.42,
+          "stddev_ts": 0.04
+        }
+      },
+      "model_size_gb": 18.55,
+      "model_n_params_b": 30.53,
+      "best_pp512_tps": 33.1,
+      "best_tg128_tps": 17.42
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq4nl",
+      "name": "Qwen4-35B-A3B UD-IQ4_NL",
+      "arch": "qwen4exp (Hybrid MoE, 33.1 GB split GGUF)",
+      "path": "~/ai_models/bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted)",
+      "wall_s": 142.0,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 43.26,
+          "stddev_ts": 4.93
+        },
+        "tg128_fa0": {
+          "avg_ts": 10.29,
+          "stddev_ts": 0.01
+        },
+        "pp512_fa1": {
+          "avg_ts": 49.17,
+          "stddev_ts": 0.13
+        },
+        "tg128_fa1": {
+          "avg_ts": 10.47,
+          "stddev_ts": 0.04
+        }
+      },
+      "model_size_gb": 33.09,
+      "model_n_params_b": 56.38,
+      "best_pp512_tps": 49.17,
+      "best_tg128_tps": 10.47
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq2s",
+      "name": "Qwen4-35B-A3B UD-IQ2_S",
+      "arch": "qwen4exp (Hybrid MoE, 25.5 GB split GGUF)",
+      "path": "~/ai_models/bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+      "engine": "stock llama.cpp CPU 8T (KleidiAI, 8x A720 boosted, -ngl 0)",
+      "wall_s": 240.0,
+      "runs": {
+        "pp512_fa0": {
+          "avg_ts": 26.55,
+          "stddev_ts": 0.01
+        },
+        "tg128_fa0": {
+          "avg_ts": 10.66,
+          "stddev_ts": 0.05
+        },
+        "pp512_fa1": {
+          "avg_ts": 27.06,
+          "stddev_ts": 0.05
+        },
+        "tg128_fa1": {
+          "avg_ts": 10.76,
+          "stddev_ts": 0.08
+        }
+      },
+      "model_size_gb": 25.53,
+      "model_n_params_b": 56.38,
+      "best_pp512_tps": 27.06,
+      "best_tg128_tps": 10.76
+    }
+  ]
+}

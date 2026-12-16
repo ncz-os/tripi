@@ -1,0 +1,295 @@
+{
+  "timestamp": "2026-12-13T22:25:04-0600",
+  "tiers": {
+    "q4t-hgsq0": {
+      "tier": "q4t-hgsq0",
+      "cache": "~/ai_models/gemma4-e2b-npu-q4t-hgsq0",
+      "bpw": 4.125,
+      "kl_vs_q8": 0.14,
+      "m48_full35_ms": 142.81,
+      "m48_full35_tps": 336.1,
+      "m48_kv_only_ms": 47.05,
+      "m48_kv_only_tps": 1020.1,
+      "kv_exact_16": 16,
+      "prefill": {
+        "256": {
+          "ttft_s": 0.3382,
+          "tps": 756.91,
+          "tok0": 6571
+        },
+        "1024": {
+          "ttft_s": 1.6302,
+          "tps": 628.14,
+          "tok0": 236764
+        },
+        "4096": {
+          "ttft_s": 9.0489,
+          "tps": 452.65,
+          "tok0": 4360
+        }
+      },
+      "m1_tps": 30.01,
+      "m1_ms": 33.32,
+      "dspark_tree_core": {
+        "fib": {
+          "tps": 98.56,
+          "nt": 127,
+          "tok_per_pass": 4.7
+        },
+        "sky": {
+          "tps": 61.52,
+          "nt": 124,
+          "tok_per_pass": 2.82
+        },
+        "math": {
+          "tps": 109.17,
+          "nt": 127,
+          "tok_per_pass": 5.77
+        }
+      },
+      "gm2": 77.87,
+      "gm3": 87.15,
+      "dspark_tree_pld4_6w": {
+        "fib": {
+          "tps": 100.71,
+          "nt": 127,
+          "tok_per_pass": 4.88,
+          "pld_hits": 0
+        },
+        "sky": {
+          "tps": 58.42,
+          "nt": 127,
+          "tok_per_pass": 2.65,
+          "pld_hits": 0
+        },
+        "math": {
+          "tps": 127.41,
+          "nt": 127,
+          "tok_per_pass": 6.35,
+          "pld_hits": 1
+        },
+        "edit": {
+          "tps": 106.05,
+          "nt": 127,
+          "tok_per_pass": 5.52,
+          "pld_hits": 5
+        },
+        "json": {
+          "tps": 64.9,
+          "nt": 127,
+          "tok_per_pass": 3.34,
+          "pld_hits": 8
+        },
+        "rag": {
+          "tps": 75.89,
+          "nt": 127,
+          "tok_per_pass": 3.97,
+          "pld_hits": 10
+        }
+      },
+      "geo6_pld4": 85.53,
+      "ag3_pld4": 80.53,
+      "heldout_4": {
+        "c_ring": {
+          "tps": 55.67,
+          "nt": 127
+        },
+        "explain_kv": {
+          "tps": 57.56,
+          "nt": 127
+        },
+        "sql": {
+          "tps": 82.9,
+          "nt": 127
+        },
+        "story": {
+          "tps": 43.1,
+          "nt": 127
+        }
+      },
+      "gm_heldout_4": 58.17
+    },
+    "rco-v5": {
+      "tier": "rco-v5",
+      "cache": "~/ai_models/gemma4-e2b-npu-rco-v5",
+      "bpw": 4.6,
+      "kl_vs_q8": 0.023,
+      "m48_full35_ms": 155.84,
+      "m48_full35_tps": 308.01,
+      "m48_kv_only_ms": 52.26,
+      "m48_kv_only_tps": 918.53,
+      "kv_exact_16": 16,
+      "prefill": {
+        "256": {
+          "ttft_s": 0.3713,
+          "tps": 689.47,
+          "tok0": 6571
+        },
+        "1024": {
+          "ttft_s": 1.7561,
+          "tps": 583.12,
+          "tok0": 236764
+        },
+        "4096": {
+          "ttft_s": 9.5125,
+          "tps": 430.59,
+          "tok0": 4360
+        }
+      },
+      "m1_tps": 27.7,
+      "m1_ms": 36.11,
+      "dspark_tree_core": {
+        "fib": {
+          "tps": 91.14,
+          "nt": 127,
+          "tok_per_pass": 4.7
+        },
+        "sky": {
+          "tps": 54.71,
+          "nt": 127,
+          "tok_per_pass": 2.65
+        },
+        "math": {
+          "tps": 120.37,
+          "nt": 127,
+          "tok_per_pass": 6.68
+        }
+      },
+      "gm2": 70.61,
+      "gm3": 84.35,
+      "dspark_tree_pld4_6w": {
+        "fib": {
+          "tps": 87.97,
+          "nt": 127,
+          "tok_per_pass": 4.54,
+          "pld_hits": 0
+        },
+        "sky": {
+          "tps": 54.38,
+          "nt": 127,
+          "tok_per_pass": 2.59,
+          "pld_hits": 0
+        },
+        "math": {
+          "tps": 111.77,
+          "nt": 127,
+          "tok_per_pass": 6.05,
+          "pld_hits": 1
+        },
+        "edit": {
+          "tps": 105.11,
+          "nt": 127,
+          "tok_per_pass": 5.77,
+          "pld_hits": 5
+        },
+        "json": {
+          "tps": 57.64,
+          "nt": 127,
+          "tok_per_pass": 3.17,
+          "pld_hits": 9
+        },
+        "rag": {
+          "tps": 82.58,
+          "nt": 127,
+          "tok_per_pass": 4.54,
+          "pld_hits": 11
+        }
+      },
+      "geo6_pld4": 80.27,
+      "ag3_pld4": 79.39,
+      "heldout_4": {},
+      "gm_heldout_4": null
+    },
+    "q8-lossless": {
+      "tier": "q8-lossless",
+      "cache": "~/ai_models/gemma4-e2b-npu",
+      "bpw": 8.5,
+      "kl_vs_q8": 0.0,
+      "m48_full35_ms": 237.4,
+      "m48_full35_tps": 202.19,
+      "m48_kv_only_ms": 73.87,
+      "m48_kv_only_tps": 649.78,
+      "kv_exact_16": 16,
+      "prefill": {
+        "256": {
+          "ttft_s": 0.5165,
+          "tps": 495.6,
+          "tok0": 6571
+        },
+        "1024": {
+          "ttft_s": 2.2461,
+          "tps": 455.91,
+          "tok0": 236764
+        },
+        "4096": {
+          "ttft_s": 11.3489,
+          "tps": 360.92,
+          "tok0": 4360
+        }
+      },
+      "m1_tps": 16.97,
+      "m1_ms": 58.92,
+      "dspark_tree_core": {
+        "fib": {
+          "tps": 56.41,
+          "nt": 127,
+          "tok_per_pass": 4.1
+        },
+        "sky": {
+          "tps": 40.26,
+          "nt": 127,
+          "tok_per_pass": 2.89
+        },
+        "math": {
+          "tps": 93.87,
+          "nt": 127,
+          "tok_per_pass": 7.06
+        }
+      },
+      "gm2": 47.66,
+      "gm3": 59.74,
+      "dspark_tree_pld4_6w": {
+        "fib": {
+          "tps": 54.21,
+          "nt": 127,
+          "tok_per_pass": 3.97,
+          "pld_hits": 1
+        },
+        "sky": {
+          "tps": 38.74,
+          "nt": 127,
+          "tok_per_pass": 2.82,
+          "pld_hits": 0
+        },
+        "math": {
+          "tps": 90.95,
+          "nt": 127,
+          "tok_per_pass": 6.68,
+          "pld_hits": 1
+        },
+        "edit": {
+          "tps": 74.01,
+          "nt": 127,
+          "tok_per_pass": 5.77,
+          "pld_hits": 4
+        },
+        "json": {
+          "tps": 44.03,
+          "nt": 127,
+          "tok_per_pass": 3.43,
+          "pld_hits": 8
+        },
+        "rag": {
+          "tps": 50.74,
+          "nt": 127,
+          "tok_per_pass": 3.97,
+          "pld_hits": 8
+        }
+      },
+      "geo6_pld4": 56.22,
+      "ag3_pld4": 54.89,
+      "heldout_4": {},
+      "gm_heldout_4": null
+    }
+  }
+}

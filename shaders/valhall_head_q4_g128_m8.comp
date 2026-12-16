@@ -1,0 +1,108 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// TriPi CIX P1 Engine: Valhall subgroupBroadcast Q4_g128 LM-Head GEMM + Fused Subgroup-16 Argmax!
+// Supports ANY M = 1..12 via grid.y = ceil(M/8), 1 subgroup (16 lanes = 32 vocab rows) per WG!
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf  { uvec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf  { float16_t ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf  { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf  { vec2 xs[]; };
+layout(std430, binding = 4) writeonly buffer OutMax { float out_val[]; };
+layout(std430, binding = 5) writeonly buffer OutId  { uint  out_id[]; };
+
+layout(push_constant) uniform PC {
+    uint N_stride;
+    uint K;
+    uint row_off;
+    uint M;
+    uint slice_off;
+    uint slice_N;
+};
+
+void main() {
+    uint sg_idx = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint c0 = sg_idx * 32u + lane;
+    uint c1 = c0 + 16u;
+    uint m_base = gl_WorkGroupID.y * 8u;
+    if (m_base >= M) return;
+
+    uint n_g128 = K >> 7;
+    uint row_v4 = K >> 4;
+
+    uint w0_c = slice_off + min(c0, slice_N - 1u);
+    uint w1_c = slice_off + min(c1, slice_N - 1u);
+    uint my_m = min(m_base + (lane & 7u), M - 1u);
+    uint my_xrow = my_m * row_v4 + (lane >> 3);
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    for (uint g = 0u; g < n_g128; g++) {
+        uint ws_g = g * N_stride;
+        vec2 wsc = vec2(float(ws[ws_g + w0_c]), float(ws[ws_g + w1_c]));
+        vec2 my_xs = xs[my_m * n_g128 + g];
+        a0 = fma(vec2(subgroupBroadcast(my_xs.y, 0u)), wsc, a0);
+        a1 = fma(vec2(subgroupBroadcast(my_xs.y, 1u)), wsc, a1);
+        a2 = fma(vec2(subgroupBroadcast(my_xs.y, 2u)), wsc, a2);
+        a3 = fma(vec2(subgroupBroadcast(my_xs.y, 3u)), wsc, a3);
+        a4 = fma(vec2(subgroupBroadcast(my_xs.y, 4u)), wsc, a4);
+        a5 = fma(vec2(subgroupBroadcast(my_xs.y, 5u)), wsc, a5);
+        a6 = fma(vec2(subgroupBroadcast(my_xs.y, 6u)), wsc, a6);
+        a7 = fma(vec2(subgroupBroadcast(my_xs.y, 7u)), wsc, a7);
+
+        uint xbase = g * 8u;
+        for (uint s = 0u; s < 4u; s++) {
+            uint wb = (g * 4u + s) * N_stride;
+            uvec4 wp0 = wq[wb + w0_c];
+            uvec4 wp1 = wq[wb + w1_c];
+            ivec4 my_x = xq[my_xrow + xbase + s * 2u];
+
+            ivec4 l0 = ivec4(wp0 & uvec4(0x0F0F0F0Fu));
+            ivec4 l1 = ivec4(wp1 & uvec4(0x0F0F0F0Fu));
+            ivec4 h0 = ivec4((wp0 >> 4u) & uvec4(0x0F0F0F0Fu));
+            ivec4 h1 = ivec4((wp1 >> 4u) & uvec4(0x0F0F0F0Fu));
+
+            #define STEP32(LN0, LN1, AV) { \
+                ivec4 xv0 = subgroupBroadcast(my_x, (LN0)); \
+                ivec4 xv1 = subgroupBroadcast(my_x, (LN1)); \
+                int d0 = dotPacked4x8EXT(l0.x, xv0.x); d0 = dotPacked4x8EXT(l0.y, xv0.y) + d0; \
+                d0 = dotPacked4x8EXT(l0.z, xv0.z) + d0; d0 = dotPacked4x8EXT(l0.w, xv0.w) + d0; \
+                d0 = dotPacked4x8EXT(h0.x, xv1.x) + d0; d0 = dotPacked4x8EXT(h0.y, xv1.y) + d0; \
+                d0 = dotPacked4x8EXT(h0.z, xv1.z) + d0; d0 = dotPacked4x8EXT(h0.w, xv1.w) + d0; \
+                int d1 = dotPacked4x8EXT(l1.x, xv0.x); d1 = dotPacked4x8EXT(l1.y, xv0.y) + d1; \
+                d1 = dotPacked4x8EXT(l1.z, xv0.z) + d1; d1 = dotPacked4x8EXT(l1.w, xv0.w) + d1; \
+                d1 = dotPacked4x8EXT(h1.x, xv1.x) + d1; d1 = dotPacked4x8EXT(h1.y, xv1.y) + d1; \
+                d1 = dotPacked4x8EXT(h1.z, xv1.z) + d1; d1 = dotPacked4x8EXT(h1.w, xv1.w) + d1; \
+                (AV) = fma(vec2(float(d0), float(d1)) * subgroupBroadcast(my_xs.x, (LN0)), wsc, (AV)); \
+            }
+            STEP32(0u, 8u,  a0) STEP32(1u, 9u,  a1)
+            STEP32(2u, 10u, a2) STEP32(3u, 11u, a3)
+            STEP32(4u, 12u, a4) STEP32(5u, 13u, a5)
+            STEP32(6u, 14u, a6) STEP32(7u, 15u, a7)
+        }
+    }
+
+    uint n_sg = gl_NumWorkGroups.x;
+    bool ok0 = (c0 < slice_N);
+    bool ok1 = (c1 < slice_N);
+
+    #define RED_M(MOFF, AV) if (m_base + (MOFF) < M) { \
+        uint mm = m_base + (MOFF); \
+        float v0 = ok0 ? (AV).x : -3.4e38; \
+        float v1 = ok1 ? (AV).y : -3.4e38; \
+        float bv = (v1 > v0) ? v1 : v0; \
+        uint  bi = row_off + ((v1 > v0) ? c1 : c0); \
+        float sm = subgroupMax(bv); \
+        uint w = subgroupBallotFindLSB(subgroupBallot(bv == sm)); \
+        if (lane == w) { out_val[mm * n_sg + sg_idx] = sm; out_id[mm * n_sg + sg_idx] = bi; } \
+    }
+    RED_M(0u, a0) RED_M(1u, a1) RED_M(2u, a2) RED_M(3u, a3)
+    RED_M(4u, a4) RED_M(5u, a5) RED_M(6u, a6) RED_M(7u, a7)
+}

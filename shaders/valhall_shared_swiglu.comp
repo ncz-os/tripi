@@ -1,0 +1,51 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// TriPi v4 Phase 9: Valhall Fused SwiGLU Activation + Per-32 Q8_0 Quantization for Down Projection.
+// One workgroup (16 lanes) processes 1 block of 32 elements (2 elements/lane), writing packed ivec4 + float scale!
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly  buffer GateBuf { float g_data[]; };
+layout(std430, binding = 1) readonly  buffer UpBuf   { float u_data[]; };
+layout(std430, binding = 2) writeonly buffer MQBuf   { int   m_q[]; };
+layout(std430, binding = 3) writeonly buffer MSBuf   { float m_s[]; };
+
+layout(push_constant) uniform PC {
+    uint FF;
+    uint M;
+};
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint blk  = gl_WorkGroupID.x;
+    uint m    = gl_WorkGroupID.y;
+    uint n_blks = FF >> 5;
+    if (blk >= n_blks || m >= M) return;
+
+    uint base = m * FF + blk * 32u;
+    float g0 = g_data[base + lane * 2u];
+    float u0 = u_data[base + lane * 2u];
+    float g1 = g_data[base + lane * 2u + 1u];
+    float u1 = u_data[base + lane * 2u + 1u];
+
+    float y0 = (g0 / (1.0 + exp(-g0))) * u0;
+    float y1 = (g1 / (1.0 + exp(-g1))) * u1;
+
+    float amax = subgroupMax(max(abs(y0), abs(y1)));
+    float d = amax / 127.0;
+    float id = (d > 0.0) ? (1.0 / d) : 0.0;
+    if (lane == 0u) {
+        m_s[m * n_blks + blk] = d;
+    }
+
+    int q0 = clamp(int(round(y0 * id)), -127, 127) & 0xFF;
+    int q1 = clamp(int(round(y1 * id)), -127, 127) & 0xFF;
+    int pair = q0 | (q1 << 8);
+    // Pack pairs from adjacent even/odd lanes into 32-bit int words (4 int8s per int, 8 ints per 32-blk)
+    int partner = subgroupShuffleXor(pair, 1u);
+    if ((lane & 1u) == 0u) {
+        int word = pair | (partner << 16);
+        m_q[(m * n_blks + blk) * 8u + (lane >> 1)] = word;
+    }
+}

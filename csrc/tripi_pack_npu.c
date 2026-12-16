@@ -1,0 +1,1464 @@
+/*
+ * tripi_pack_npu.c - Unified Pure-C Multi-Threaded Zhouyi V3 NPU Weight Packer (Zero Python!).
+ *
+ * Supported modes (--mode):
+ *   moe-q4m     : MoE experts [0..split_e) -> q4m (per-32 affine 4-bit, NS=3, KS=32) [default]
+ *   dense-q4t   : Dense-27B partial FFN + attn + wo -> q4t (per-128 MSE-clipped 4-bit, 4.125 bpw)
+ *   dense-tern  : Ternary-Bonsai-2.5-27B PQ2_0 -> lossless tern (per-128 {-1,0,+1}, 2.125 bpw)
+ *                 with exact PrismML Hadamard sign/scale folding on up & down
+ *   gemma4-q4t  : Gemma-4 E2B fast profile (q4t linears + q4t head + q8 PLE)
+ *   gemma4-rco  : Gemma-4 E2B balanced mixed-precision profile (--recipe <json> or built-in RCO)
+ *   gemma4-q8   : Gemma-4 E2B lossless Q8_0 profile (q8 linears + q8 head + q8 PLE)
+ */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tripi_gguf.h"
+#include "tripi_hash.h"
+#include "tripi_json.h"
+#include "tripi_v2.h"
+#include "tripi_version.h"
+
+#define NPU_NS 3
+#define NPU_KS 32
+#define TRIPI_GGML_Q8_0  8
+#define TRIPI_GGML_TQ1_0 34
+#define TRIPI_GGML_PQ2_0 142
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static inline uint16_t f32_to_f16_rne(float x) {
+    __fp16 h = (__fp16)x;
+    uint16_t bits;
+    memcpy(&bits, &h, 2);
+    return bits;
+}
+
+static inline float f16_to_f32_val(uint16_t bits) {
+    __fp16 h;
+    memcpy(&h, &bits, 2);
+    return (float)h;
+}
+
+/* ============================================================================
+ * 1. Exact Zhouyi V3 Bit-Packers: q4m, q4t, tern, q8
+ * ============================================================================ */
+
+/* q4m: per-32 affine 4-bit (NS=3, KS=32), 3840 bytes/slice */
+static size_t pack_q4m_from_arrays(const uint8_t *u, const uint16_t *a, const uint16_t *b,
+                                   int N, int K, uint8_t *out) {
+    const int ng  = (N + 16 * NPU_NS - 1) / (16 * NPU_NS);
+    const int nsl = K / 128;
+    const int nbk = K / 32;
+    const size_t slice_nib_bytes = (size_t)NPU_NS * 16u * 4u * 4u * 4u; /* 3072 */
+    const size_t slice_a_bytes   = (size_t)NPU_NS * 64u * 2u;          /* 384 */
+    const size_t slice_b_bytes   = (size_t)NPU_NS * 64u * 2u;          /* 384 */
+    const size_t slice_bytes     = slice_nib_bytes + slice_a_bytes + slice_b_bytes; /* 3840 */
+
+    uint8_t *dst = out;
+    for (int g = 0; g < ng; g++) {
+        int r0 = 16 * NPU_NS * g;
+        for (int sl = 0; sl < nsl; sl++) {
+            uint8_t  *nib_out = dst;
+            uint16_t *a_out   = (uint16_t *)(dst + slice_nib_bytes);
+            uint16_t *b_out   = (uint16_t *)(dst + slice_nib_bytes + slice_a_bytes);
+
+            size_t ni = 0;
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int k2 = 0; k2 < 16; k2++) {
+                    for (int j = 0; j < 4; j++) {
+                        for (int n = 0; n < 4; n++) {
+                            int row = r0 + s * 16 + j * 4 + n;
+                            if (row < N) {
+                                const uint8_t *ur = u + (size_t)row * (size_t)K + sl * 128 + k2 * 8;
+                                for (int c = 0; c < 4; c++) {
+                                    nib_out[ni++] = (uint8_t)(ur[c] | (ur[4 + c] << 4));
+                                }
+                            } else {
+                                nib_out[ni++] = 0; nib_out[ni++] = 0;
+                                nib_out[ni++] = 0; nib_out[ni++] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            size_t ai = 0;
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int sb = 0; sb < 4; sb++) {
+                    for (int col = 0; col < 16; col++) {
+                        int row = r0 + s * 16 + col;
+                        a_out[ai++] = (row < N) ? a[(size_t)row * (size_t)nbk + (size_t)(sl * 4 + sb)] : 0;
+                    }
+                }
+            }
+            size_t bi = 0;
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int j = 0; j < 4; j++) {
+                    for (int n = 0; n < 4; n++) {
+                        int row = r0 + s * 16 + j * 4 + n;
+                        for (int sb = 0; sb < 4; sb++) {
+                            b_out[bi++] = (row < N) ? b[(size_t)row * (size_t)nbk + (size_t)(sl * 4 + sb)] : 0;
+                        }
+                    }
+                }
+            }
+            dst += slice_bytes;
+        }
+    }
+    return (size_t)ng * (size_t)nsl * slice_bytes;
+}
+
+static size_t pack_q4m_matrix(const float *w, int N, int K, uint8_t *out) {
+    const int nbk = K / 32;
+    uint8_t  *u = (uint8_t  *)malloc((size_t)N * (size_t)K);
+    uint16_t *a = (uint16_t *)malloc((size_t)N * (size_t)nbk * sizeof(uint16_t));
+    uint16_t *b = (uint16_t *)malloc((size_t)N * (size_t)nbk * sizeof(uint16_t));
+    for (int r = 0; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        uint8_t *ur     = u + (size_t)r * (size_t)K;
+        for (int blk = 0; blk < nbk; blk++) {
+            const float *wb = wr + blk * 32;
+            float lo = wb[0], hi = wb[0];
+            for (int k = 1; k < 32; k++) {
+                if (wb[k] < lo) lo = wb[k];
+                if (wb[k] > hi) hi = wb[k];
+            }
+            float sc = (hi - lo) / 15.0f;
+            if (sc == 0.0f) sc = 1.0f;
+            float inv = 1.0f / sc;
+            a[(size_t)r * (size_t)nbk + (size_t)blk] = f32_to_f16_rne(sc);
+            b[(size_t)r * (size_t)nbk + (size_t)blk] = f32_to_f16_rne(lo);
+            for (int k = 0; k < 32; k++) {
+                int q = (int)lrintf((wb[k] - lo) * inv);
+                if (q < 0) q = 0;
+                if (q > 15) q = 15;
+                ur[blk * 32 + k] = (uint8_t)q;
+            }
+        }
+    }
+    size_t sz = pack_q4m_from_arrays(u, a, b, N, K, out);
+    free(u); free(a); free(b);
+    return sz;
+}
+
+/* Quantize [N, K] FP32 -> q4t arrays: u [N, K] in [1..15], scale_f16 [N, K/128] */
+static void quant_f32_to_q4t(const float *w, int N, int K, bool mse_clip, float max_scale,
+                             uint8_t *out_u, uint16_t *out_sc_f16, float *out_max_sc) {
+    static const float ALPHAS[5] = { 1.00f, 0.92f, 0.85f, 0.78f, 0.72f };
+    const int nb = K / 128;
+    float max_seen = 0.0f;
+    for (int r = 0; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        uint8_t *ur     = out_u + (size_t)r * (size_t)K;
+        for (int blk = 0; blk < nb; blk++) {
+            const float *wb = wr + (size_t)blk * 128u;
+            float amax = 0.0f;
+            for (int k = 0; k < 128; k++) {
+                float av = fabsf(wb[k]);
+                if (av > amax) amax = av;
+            }
+            uint16_t best_sh = 0;
+            if (!mse_clip) {
+                float sc = amax / 7.0f;
+                if (sc > max_scale) sc = max_scale;
+                best_sh = f32_to_f16_rne(sc);
+            } else {
+                float best_err = INFINITY;
+                for (int ai = 0; ai < 5; ai++) {
+                    float st = (amax * ALPHAS[ai]) / 7.0f;
+                    if (st > max_scale) st = max_scale;
+                    uint16_t sh = f32_to_f16_rne(st);
+                    float sf = f16_to_f32_val(sh);
+                    float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                    float err = 0.0f;
+                    for (int k = 0; k < 128; k++) {
+                        float q = rintf(wb[k] * inv);
+                        if (q < -7.0f) q = -7.0f;
+                        if (q >  7.0f) q =  7.0f;
+                        float d = wb[k] - q * sf;
+                        err += d * d;
+                    }
+                    if (err < best_err) {
+                        best_err = err;
+                        best_sh  = sh;
+                    }
+                }
+            }
+            float sf = f16_to_f32_val(best_sh);
+            if (fabsf(sf) > max_seen) max_seen = fabsf(sf);
+            float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+            out_sc_f16[(size_t)r * (size_t)nb + (size_t)blk] = best_sh;
+            for (int k = 0; k < 128; k++) {
+                int q = (int)lrintf(wb[k] * inv);
+                if (q < -7) q = -7;
+                if (q >  7) q =  7;
+                ur[blk * 128 + k] = (uint8_t)(q + 8);
+            }
+        }
+    }
+    if (out_max_sc && max_seen > *out_max_sc) *out_max_sc = max_seen;
+}
+
+/* q4t stream packer (exact match to gemm_fp16.pack_b_group_q4t, NS=3, KS=32).
+ * tscale_f16=true  -> 3072 + 96  = 3168 bytes/slice (s * 2^17 as fp16, interleaved lane 2i/2i+1 = col i / 8+i)
+ * tscale_f16=false -> 3072 + 192 = 3264 bytes/slice (s * 2^20 as fp32)
+ */
+static size_t pack_q4t_from_arrays(const uint8_t *u, const uint16_t *sc_f16, int N, int K,
+                                   bool tscale_f16, uint8_t *out) {
+    const int ng  = (N + 16 * NPU_NS - 1) / (16 * NPU_NS);
+    const int nsl = K / 128;
+    const size_t code_bytes = (size_t)NPU_NS * (size_t)NPU_KS * 32u; /* 3072 */
+    const size_t sc_bytes   = tscale_f16 ? ((size_t)NPU_NS * 32u) : ((size_t)NPU_NS * 64u);
+    const size_t sl_bytes   = code_bytes + sc_bytes;
+
+    uint8_t *dst = out;
+    for (int g = 0; g < ng; g++) {
+        int r0 = 16 * NPU_NS * g;
+        for (int sl = 0; sl < nsl; sl++) {
+            uint8_t *cout = dst;
+            size_t ci = 0;
+            /* [s=0..2][q=0..15][unit=0..1][h=0..1][n=0..3][k=0..3] */
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int q = 0; q < 16; q++) {
+                    for (int unit = 0; unit < 2; unit++) {
+                        int j0 = unit * 2;
+                        int j1 = j0 + 1;
+                        for (int h = 0; h < 2; h++) {
+                            int k0 = sl * 128 + (q * 2 + h) * 4;
+                            for (int n = 0; n < 4; n++) {
+                                int row0 = r0 + s * 16 + j0 * 4 + n;
+                                int row1 = r0 + s * 16 + j1 * 4 + n;
+                                const uint8_t *u0 = (row0 < N) ? (u + (size_t)row0 * (size_t)K + k0) : NULL;
+                                const uint8_t *u1 = (row1 < N) ? (u + (size_t)row1 * (size_t)K + k0) : NULL;
+                                for (int k = 0; k < 4; k++) {
+                                    uint8_t c0 = u0 ? u0[k] : 8u;
+                                    uint8_t c1 = u1 ? u1[k] : 8u;
+                                    cout[ci++] = (uint8_t)((c0 & 0x0Fu) | ((c1 & 0x0Fu) << 4));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (tscale_f16) {
+                uint16_t *sout = (uint16_t *)(dst + code_bytes);
+                size_t si = 0;
+                /* [s=0..2][i=0..7][half=0..1] where col = half*8 + i, val = scale * 2^17 */
+                for (int s = 0; s < NPU_NS; s++) {
+                    for (int i = 0; i < 8; i++) {
+                        for (int half = 0; half < 2; half++) {
+                            int row = r0 + s * 16 + half * 8 + i;
+                            float v = (row < N) ? (f16_to_f32_val(sc_f16[(size_t)row * (size_t)nsl + (size_t)sl]) * 131072.0f) : 0.0f;
+                            sout[si++] = f32_to_f16_rne(v);
+                        }
+                    }
+                }
+            } else {
+                float *sout = (float *)(dst + code_bytes);
+                size_t si = 0;
+                for (int s = 0; s < NPU_NS; s++) {
+                    for (int col = 0; col < 16; col++) {
+                        int row = r0 + s * 16 + col;
+                        sout[si++] = (row < N) ? (f16_to_f32_val(sc_f16[(size_t)row * (size_t)nsl + (size_t)sl]) * 1048576.0f) : 0.0f;
+                    }
+                }
+            }
+            dst += sl_bytes;
+        }
+    }
+    return (size_t)ng * (size_t)nsl * sl_bytes;
+}
+
+/* tern stream packer (exact match to gemm_fp16.pack_b_group_tern, NS=3, KS=32).
+ * w_i8 [N, K] in {-1,0,+1}, scale_f32 [N, K/128].
+ * tscale_f16=true  -> 1536 + 96  = 1632 bytes/slice (s * 2^15 as fp16, lane 2i/2i+1 = col i / 8+i)
+ * tscale_f16=false -> 1536 + 192 = 1728 bytes/slice (s * 2^18 as fp32)
+ */
+static size_t pack_tern_from_arrays(const int8_t *w_i8, const float *sc_f32, int N, int K,
+                                    bool tscale_f16, uint8_t *out) {
+    const int ng  = (N + 16 * NPU_NS - 1) / (16 * NPU_NS);
+    const int nsl = K / 128;
+    const size_t code_bytes = (size_t)NPU_NS * (size_t)NPU_KS * 16u; /* 1536 */
+    const size_t sc_bytes   = tscale_f16 ? ((size_t)NPU_NS * 32u) : ((size_t)NPU_NS * 64u);
+    const size_t sl_bytes   = code_bytes + sc_bytes;
+
+    uint8_t *dst = out;
+    for (int g = 0; g < ng; g++) {
+        int r0 = 16 * NPU_NS * g;
+        for (int sl = 0; sl < nsl; sl++) {
+            uint8_t *cout = dst;
+            size_t ci = 0;
+            /* [s=0..2][q=0..15][h=0..1][n=0..3][k=0..3]: (c0<<6)|(c1<<4)|(c2<<2)|c3, c = w + 1 */
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int q = 0; q < 16; q++) {
+                    for (int h = 0; h < 2; h++) {
+                        int k0 = sl * 128 + (q * 2 + h) * 4;
+                        for (int n = 0; n < 4; n++) {
+                            int row0 = r0 + s * 16 + 0 * 4 + n;
+                            int row1 = r0 + s * 16 + 1 * 4 + n;
+                            int row2 = r0 + s * 16 + 2 * 4 + n;
+                            int row3 = r0 + s * 16 + 3 * 4 + n;
+                            const int8_t *p0 = (row0 < N) ? (w_i8 + (size_t)row0 * (size_t)K + k0) : NULL;
+                            const int8_t *p1 = (row1 < N) ? (w_i8 + (size_t)row1 * (size_t)K + k0) : NULL;
+                            const int8_t *p2 = (row2 < N) ? (w_i8 + (size_t)row2 * (size_t)K + k0) : NULL;
+                            const int8_t *p3 = (row3 < N) ? (w_i8 + (size_t)row3 * (size_t)K + k0) : NULL;
+                            for (int k = 0; k < 4; k++) {
+                                uint8_t c0 = p0 ? (uint8_t)(p0[k] + 1) : 1u;
+                                uint8_t c1 = p1 ? (uint8_t)(p1[k] + 1) : 1u;
+                                uint8_t c2 = p2 ? (uint8_t)(p2[k] + 1) : 1u;
+                                uint8_t c3 = p3 ? (uint8_t)(p3[k] + 1) : 1u;
+                                cout[ci++] = (uint8_t)((c0 << 6) | (c1 << 4) | (c2 << 2) | c3);
+                            }
+                        }
+                    }
+                }
+            }
+            if (tscale_f16) {
+                uint16_t *sout = (uint16_t *)(dst + code_bytes);
+                size_t si = 0;
+                for (int s = 0; s < NPU_NS; s++) {
+                    for (int i = 0; i < 8; i++) {
+                        for (int half = 0; half < 2; half++) {
+                            int row = r0 + s * 16 + half * 8 + i;
+                            float v = (row < N) ? (sc_f32[(size_t)row * (size_t)nsl + (size_t)sl] * 32768.0f) : 0.0f;
+                            sout[si++] = f32_to_f16_rne(v);
+                        }
+                    }
+                }
+            } else {
+                float *sout = (float *)(dst + code_bytes);
+                size_t si = 0;
+                for (int s = 0; s < NPU_NS; s++) {
+                    for (int col = 0; col < 16; col++) {
+                        int row = r0 + s * 16 + col;
+                        sout[si++] = (row < N) ? (sc_f32[(size_t)row * (size_t)nsl + (size_t)sl] * 262144.0f) : 0.0f;
+                    }
+                }
+            }
+            dst += sl_bytes;
+        }
+    }
+    return (size_t)ng * (size_t)nsl * sl_bytes;
+}
+
+/* Deadzone ternary quantizer for Gemma-4 RCO (when source isn't native PQ2_0) */
+static void quant_f32_to_tern(const float *w, int N, int K, int8_t *out_t, float *out_sc_f32) {
+    static const float TAUS[7] = { 0.50f, 0.62f, 0.72f, 0.82f, 0.92f, 1.04f, 1.18f };
+    const int nb = K / 128;
+    for (int r = 0; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        int8_t *tr      = out_t + (size_t)r * (size_t)K;
+        for (int blk = 0; blk < nb; blk++) {
+            const float *wb = wr + (size_t)blk * 128u;
+            float am = 0.0f;
+            for (int k = 0; k < 128; k++) am += fabsf(wb[k]);
+            am = am / 128.0f + 1e-12f;
+
+            float best_err = INFINITY;
+            float best_sc  = 0.0f;
+            int8_t best_t[128];
+            memset(best_t, 0, sizeof(best_t));
+
+            for (int ti = 0; ti < 7; ti++) {
+                float thr = am * TAUS[ti];
+                int8_t cur_t[128];
+                float num = 0.0f, den = 0.0f;
+                for (int k = 0; k < 128; k++) {
+                    float v = wb[k];
+                    if (fabsf(v) >= thr) {
+                        int8_t sgn = (v >= 0.0f) ? 1 : -1;
+                        cur_t[k] = sgn;
+                        num += v * (float)sgn;
+                        den += 1.0f;
+                    } else {
+                        cur_t[k] = 0;
+                    }
+                }
+                if (den < 1.0f) den = 1.0f;
+                float sf = f16_to_f32_val(f32_to_f16_rne(num / den));
+                float err = 0.0f;
+                for (int k = 0; k < 128; k++) {
+                    float d = wb[k] - (float)cur_t[k] * sf;
+                    err += d * d;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_sc  = sf;
+                    memcpy(best_t, cur_t, sizeof(best_t));
+                }
+            }
+            if (best_sc >  1.99f) best_sc =  1.99f;
+            if (best_sc < -1.99f) best_sc = -1.99f;
+            out_sc_f32[(size_t)r * (size_t)nb + (size_t)blk] = best_sc;
+            memcpy(tr + blk * 128, best_t, 128);
+        }
+    }
+}
+
+/* q8 stream packer (exact match to gemm_fp16.pack_b_group_q8, NS=3, KS=8).
+ * q_i8 [N, K], d_f32 [N, K/32] -> 1536 + 96 = 1632 bytes/slice (d * 1024 as fp16).
+ */
+static size_t pack_q8_from_arrays(const int8_t *q_i8, const float *d_f32, int N, int K, uint8_t *out) {
+    const int ng  = (N + 16 * NPU_NS - 1) / (16 * NPU_NS);
+    const int nsl = K / 32;
+    const size_t code_bytes = (size_t)NPU_NS * 8u * 64u; /* 1536 */
+    const size_t sc_bytes   = (size_t)NPU_NS * 32u;      /* 96 */
+    const size_t sl_bytes   = code_bytes + sc_bytes;     /* 1632 */
+
+    uint8_t *dst = out;
+    for (int g = 0; g < ng; g++) {
+        int r0 = 16 * NPU_NS * g;
+        for (int sl = 0; sl < nsl; sl++) {
+            uint8_t *cout = dst;
+            size_t ci = 0;
+            /* [s=0..2][kk=0..7][j=0..3][n=0..3][k=0..3]: u = q + 128 */
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int kk = 0; kk < 8; kk++) {
+                    int k0 = sl * 32 + kk * 4;
+                    for (int j = 0; j < 4; j++) {
+                        for (int n = 0; n < 4; n++) {
+                            int row = r0 + s * 16 + j * 4 + n;
+                            if (row < N) {
+                                const int8_t *qr = q_i8 + (size_t)row * (size_t)K + k0;
+                                for (int k = 0; k < 4; k++) cout[ci++] = (uint8_t)((int)qr[k] + 128);
+                            } else {
+                                cout[ci++] = 128u; cout[ci++] = 128u;
+                                cout[ci++] = 128u; cout[ci++] = 128u;
+                            }
+                        }
+                    }
+                }
+            }
+            uint16_t *sout = (uint16_t *)(dst + code_bytes);
+            size_t si = 0;
+            for (int s = 0; s < NPU_NS; s++) {
+                for (int col = 0; col < 16; col++) {
+                    int row = r0 + s * 16 + col;
+                    float v = (row < N) ? (d_f32[(size_t)row * (size_t)nsl + (size_t)sl] * 1024.0f) : 0.0f;
+                    sout[si++] = f32_to_f16_rne(v);
+                }
+            }
+            dst += sl_bytes;
+        }
+    }
+    return (size_t)ng * (size_t)nsl * sl_bytes;
+}
+
+static void unpack_pq2_0_sub(const uint8_t *raw, int N, int K_full, int K_use,
+                             int8_t *out_w, float *out_sc) {
+    const int nb_full = K_full / 128;
+    const int nb_use  = K_use / 128;
+    const size_t row_bytes = (size_t)nb_full * 34u;
+    for (int r = 0; r < N; r++) {
+        const uint8_t *rr = raw + (size_t)r * row_bytes;
+        int8_t *wr        = out_w + (size_t)r * (size_t)K_use;
+        float  *sr        = out_sc + (size_t)r * (size_t)nb_use;
+        for (int b = 0; b < nb_use; b++) {
+            const uint8_t *blk = rr + (size_t)b * 34u;
+            uint16_t sh = 0;
+            memcpy(&sh, blk, 2);
+            sr[b] = f16_to_f32_val(sh);
+            const uint8_t *qs = blk + 2;
+            int8_t *wb = wr + b * 128;
+            for (int j = 0; j < 32; j++) {
+                uint8_t byte = qs[j];
+                wb[4 * j + 0] = (int8_t)((byte & 0x03u) - 1);
+                wb[4 * j + 1] = (int8_t)(((byte >> 2) & 0x03u) - 1);
+                wb[4 * j + 2] = (int8_t)(((byte >> 4) & 0x03u) - 1);
+                wb[4 * j + 3] = (int8_t)(((byte >> 6) & 0x03u) - 1);
+            }
+        }
+    }
+}
+
+/* Exact GGML TQ1_0 (256 trits in 54B: qs[48] + qh[4] + fp16 d) unpacker with optional explicit-post sign folding. */
+static void unpack_tq1_0_sub(const uint8_t *raw, int N, int K_full, int K_use,
+                             const int8_t *post_signs, int8_t *out_w, float *out_sc) {
+    static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+    const int nb256_full = K_full / 256;
+    const int nb256_use  = K_use / 256;
+    const int nb128_use  = K_use / 128;
+    const size_t row_bytes = (size_t)nb256_full * 54u;
+    for (int r = 0; r < N; r++) {
+        const uint8_t *rr = raw + (size_t)r * row_bytes;
+        int8_t *wr        = out_w + (size_t)r * (size_t)K_use;
+        float  *sr        = out_sc + (size_t)r * (size_t)nb128_use;
+        for (int b = 0; b < nb256_use; b++) {
+            const uint8_t *blk = rr + (size_t)b * 54u;
+            const uint8_t *qs  = blk;
+            const uint8_t *qh  = blk + 48;
+            uint16_t sh = 0;
+            memcpy(&sh, blk + 52, 2);
+            float d = f16_to_f32_val(sh);
+            sr[2 * b + 0] = d;
+            sr[2 * b + 1] = d;
+            int8_t *wb = wr + (size_t)b * 256u;
+            for (int i = 0; i < 160; i++) {
+                uint8_t q = (uint8_t)(qs[i & 31] * pow3[i >> 5]);
+                wb[i] = (int8_t)((int)(((uint32_t)q * 3u) >> 8) - 1);
+            }
+            for (int s = 0; s < 80; s++) {
+                uint8_t q = (uint8_t)(qs[32 + (s & 15)] * pow3[s >> 4]);
+                wb[160 + s] = (int8_t)((int)(((uint32_t)q * 3u) >> 8) - 1);
+            }
+            for (int s = 0; s < 16; s++) {
+                uint8_t q = (uint8_t)(qh[s & 3] * pow3[s >> 2]);
+                wb[240 + s] = (int8_t)((int)(((uint32_t)q * 3u) >> 8) - 1);
+            }
+            if (post_signs) {
+                const int8_t *ps = post_signs + (size_t)b * 256u;
+                for (int i = 0; i < 256; i++) wb[i] = (int8_t)(wb[i] * ps[i]);
+            }
+        }
+    }
+}
+
+static int8_t *load_hdmd_post_signs(const TriPiGguf *g, int want_width) {
+    const TriPiGgufKv *kv_sw = tripi_gguf_find_kv(g, "prism.hadamard.sign_widths");
+    const TriPiGgufKv *kv_sv = tripi_gguf_find_kv(g, "prism.hadamard.sign_values");
+    if (!kv_sw || !kv_sv || kv_sw->vtype != TRIPI_GGUF_TYPE_ARRAY || kv_sv->vtype != TRIPI_GGUF_TYPE_ARRAY) {
+        return NULL;
+    }
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < kv_sw->v.arr.count; i++) {
+        int w = (int)tripi_gguf_arr_i64(&kv_sw->v.arr, i);
+        if (w == want_width && off + (uint64_t)w <= kv_sv->v.arr.count) {
+            int8_t *arr = (int8_t *)malloc((size_t)w);
+            if (!arr) return NULL;
+            for (int k = 0; k < w; k++) {
+                double v = tripi_gguf_arr_f64(&kv_sv->v.arr, off + (uint64_t)k);
+                arr[k] = (v < 0.0) ? (int8_t)-1 : (int8_t)1;
+            }
+            return arr;
+        }
+        off += (uint64_t)w;
+    }
+    return NULL;
+}
+
+static void unpack_q8_0_rows(const uint8_t *raw, int r0, int n_rows, int K,
+                             int8_t *out_q, float *out_d) {
+    const int nb = K / 32;
+    const size_t row_bytes = (size_t)nb * 34u;
+    for (int r = 0; r < n_rows; r++) {
+        const uint8_t *rr = raw + (size_t)(r0 + r) * row_bytes;
+        int8_t *qr        = out_q + (size_t)r * (size_t)K;
+        float  *dr        = out_d + (size_t)r * (size_t)nb;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rr + (size_t)b * 34u;
+            uint16_t sh = 0;
+            memcpy(&sh, blk, 2);
+            dr[b] = f16_to_f32_val(sh);
+            memcpy(qr + b * 32, blk + 2, 32);
+        }
+    }
+}
+
+static void quant_f32_to_q8_0(const float *w, int N, int K, int8_t *out_q, float *out_d) {
+    const int nb = K / 32;
+    for (int r = 0; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        int8_t *qr      = out_q + (size_t)r * (size_t)K;
+        float  *dr      = out_d + (size_t)r * (size_t)nb;
+        for (int b = 0; b < nb; b++) {
+            const float *wb = wr + b * 32;
+            float amax = 0.0f;
+            for (int k = 0; k < 32; k++) {
+                float av = fabsf(wb[k]);
+                if (av > amax) amax = av;
+            }
+            float d = f16_to_f32_val(f32_to_f16_rne(amax / 127.0f));
+            float denom = (d != 0.0f) ? d : 1.0f;
+            dr[b] = d;
+            for (int k = 0; k < 32; k++) {
+                int q = (int)lrintf(wb[k] / denom);
+                if (q < -127) q = -127;
+                if (q >  127) q =  127;
+                qr[b * 32 + k] = (int8_t)q;
+            }
+        }
+    }
+}
+
+static int write_file_atomic(const char *path, const void *buf, size_t nbytes) {
+    char tmp[1056];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return -1;
+    if (nbytes > 0 && fwrite(buf, 1, nbytes, f) != nbytes) {
+        fclose(f);
+        unlink(tmp);
+        return -1;
+    }
+    fclose(f);
+    return rename(tmp, path);
+}
+
+/* ============================================================================
+ * 2. Mode: moe-q4m (MoE Experts [0..split_e))
+ * ============================================================================ */
+static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_layers) {
+    const char *arch = tripi_gguf_arch(g);
+    int raw_nl = (int)tripi_gguf_arch_i64(g, "block_count", 0);
+    int n_mtp  = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
+    int leading_dense = (int)tripi_gguf_arch_i64(g, "leading_dense_block_count", 0);
+    int nl_tot = raw_nl - n_mtp;
+    int nl     = nl_tot - leading_dense;
+    int H      = (int)tripi_gguf_arch_i64(g, "embedding_length", 0);
+    int NE     = (int)tripi_gguf_arch_i64(g, "expert_count", 0);
+    int TOPK   = (int)tripi_gguf_arch_i64(g, "expert_used_count", 0);
+    int FF     = 0;
+    const TriPiGgufKv *kv_eff = tripi_gguf_arch_kv(g, "expert_feed_forward_length");
+    if (kv_eff && kv_eff->vtype == TRIPI_GGUF_TYPE_ARRAY && kv_eff->v.arr.count > 0) {
+        uint64_t idx = (leading_dense >= 0 && (uint64_t)leading_dense < kv_eff->v.arr.count) ? (uint64_t)leading_dense : 0;
+        FF = (int)tripi_gguf_arr_i64(&kv_eff->v.arr, idx);
+        if (FF <= 0) {
+            for (uint64_t i = 0; i < kv_eff->v.arr.count; i++) {
+                int v = (int)tripi_gguf_arr_i64(&kv_eff->v.arr, i);
+                if (v > 0) { FF = v; break; }
+            }
+        }
+    } else {
+        FF = (int)tripi_gguf_arch_i64(g, "expert_feed_forward_length", 0);
+    }
+    if (FF <= 0) FF = (int)tripi_gguf_arch_i64(g, "feed_forward_length", 0);
+    if (nl <= 0 || NE <= 0 || split_e <= 0 || split_e > NE || (H % 128 != 0) || (FF % 128 != 0)) {
+        fprintf(stderr, "error: invalid MoE geometry arch=%s nl=%d H=%d FF=%d NE=%d split_e=%d\n",
+                arch, nl, H, FF, NE, split_e);
+        return 1;
+    }
+
+    int ng_gu   = (FF + 47) / 48;
+    int npad_gu = ng_gu * 48;
+    int ng_dn   = (H + 47) / 48;
+    int npad_dn = ng_dn * 48;
+    size_t S_gu = (size_t)ng_gu * (size_t)(H / 128) * 3840u;
+    size_t S_dn = (size_t)ng_dn * (size_t)(FF / 128) * 3840u;
+
+    float   *tmp_f32 = (float   *)malloc((size_t)((FF > H ? FF : H) * (H > FF ? H : FF)) * sizeof(float));
+    uint8_t *tmp_q4m = (uint8_t *)malloc((S_gu > S_dn ? S_gu : S_dn));
+    int32_t *row_ids = (int32_t *)malloc((size_t)(FF > H ? FF : H) * sizeof(int32_t));
+    for (int r = 0; r < (FF > H ? FF : H); r++) row_ids[r] = r;
+
+    double t0 = mono_sec();
+    fprintf(stderr, "[tripi-pack-npu:moe-q4m] arch=%s %dL H=%d FF=%d NE=%d split_e=%d S_gu=%zu S_dn=%zu\n",
+            arch, nl, H, FF, NE, split_e, S_gu, S_dn);
+
+    int nl_run = (max_layers > 0 && max_layers < nl) ? max_layers : nl;
+    const char *kinds[3] = { "gate", "up", "down" };
+    for (int l = 0; l < nl_run; l++) {
+        int blk = leading_dense + l;
+        double tl0 = mono_sec();
+        for (int ki = 0; ki < 3; ki++) {
+            int N_mat = (ki < 2) ? FF : H;
+            int K_mat = (ki < 2) ? H  : FF;
+            size_t S_exp = (ki < 2) ? S_gu : S_dn;
+            const TriPiGgufTensor *t = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_%s_exps.weight", blk, kinds[ki]);
+            if (!t) { fprintf(stderr, "error: missing blk.%d.ffn_%s_exps.weight\n", blk, kinds[ki]); free(row_ids); free(tmp_q4m); free(tmp_f32); return 1; }
+            size_t exp_stride = (size_t)(t->nbytes / (uint64_t)NE);
+
+            char out_path[1024], tmp_path[1032];
+            snprintf(out_path, sizeof(out_path), "%s/L%d_%s.bin", out_dir, l, kinds[ki]);
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", out_path);
+            FILE *f = fopen(tmp_path, "wb");
+            if (!f) { free(row_ids); free(tmp_q4m); free(tmp_f32); return 1; }
+
+            for (int e = 0; e < split_e; e++) {
+                tripi_v2_dequant_rows_f32(t->ptr + (size_t)e * exp_stride, t->ggml_type,
+                                          row_ids, N_mat, K_mat, tmp_f32);
+                size_t got = pack_q4m_matrix(tmp_f32, N_mat, K_mat, tmp_q4m);
+                if (got != S_exp || fwrite(tmp_q4m, 1, got, f) != got) {
+                    fclose(f); unlink(tmp_path); free(row_ids); free(tmp_q4m); free(tmp_f32); return 1;
+                }
+            }
+            fclose(f);
+            rename(tmp_path, out_path);
+            tripi_gguf_fadvise_tensor(g, t, 4);
+        }
+        fprintf(stderr, "[tripi-pack-npu:moe-q4m] L%02d/%02d done in %.2fs\n", l + 1, nl, mono_sec() - tl0);
+    }
+
+    uint64_t total_bytes = (uint64_t)nl * (uint64_t)split_e * (2ULL * (uint64_t)S_gu + (uint64_t)S_dn);
+    char model_fp[TRIPI_SHA256_HEX];
+    if (tripi_hash_gguf_model(g, 0, model_fp) != 0) model_fp[0] = '\0';
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 2048);
+    tripi_jb_puts(&jb, "{\n  \"arch\": ");
+    tripi_jb_cstr(&jb, arch);
+    tripi_jb_printf(&jb,
+        ",\n  \"model_nl\": %d,\n  \"nl\": %d,\n  \"leading_dense\": %d,\n  \"H\": %d,\n  \"FF\": %d,\n  \"NE\": %d,\n  \"TOPK\": %d,\n"
+        "  \"split_e\": %d,\n  \"q8\": 5,\n  \"npad_gu\": %d,\n  \"npad_dn\": %d,\n"
+        "  \"S_gu\": %zu,\n  \"S_dn\": %zu,\n  \"total_bytes\": %llu,\n  \"packer_version\": 2,\n  \"model_fingerprint\": ",
+        nl_tot, nl, leading_dense, H, FF, NE, TOPK, split_e, npad_gu, npad_dn, S_gu, S_dn,
+        (unsigned long long)total_bytes);
+    tripi_jb_cstr(&jb, model_fp);
+    tripi_jb_puts(&jb, ",\n  \"layer_to_wbuf\": [");
+    for (int l = 0; l < nl_tot; l++) {
+        int wb = (l < leading_dense) ? -1 : (l - leading_dense);
+        tripi_jb_printf(&jb, "%s%d", (l > 0) ? "," : "", wb);
+    }
+    tripi_jb_puts(&jb, "],\n  \"wbuf_to_layer\": [");
+    for (int w = 0; w < nl; w++) {
+        tripi_jb_printf(&jb, "%s%d", (w > 0) ? "," : "", leading_dense + w);
+    }
+    tripi_jb_puts(&jb, "]\n}\n");
+    char meta_path[1024];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta.json", out_dir);
+    write_file_atomic(meta_path, jb.buf, jb.len);
+    if (nl_run == nl) {
+        char man_path[1024];
+        snprintf(man_path, sizeof(man_path), "%s/tripi_npu_manifest.json", out_dir);
+        write_file_atomic(man_path, jb.buf, jb.len);
+    }
+    tripi_jb_free(&jb);
+
+    fprintf(stderr, "[tripi-pack-npu:moe-q4m] DONE (%.2f GB) in %.2fs\n", (double)total_bytes / 1e9, mono_sec() - t0);
+    free(row_ids); free(tmp_q4m); free(tmp_f32);
+    return 0;
+}
+
+/* ============================================================================
+ * 3. Modes: dense-q4t & dense-tern (Dense-27B Partial FFN + Attn + WO)
+ * ============================================================================ */
+static bool gguf_hdmd_has_weight(const TriPiGguf *g, const char *wname) {
+    const TriPiGgufKv *kv = tripi_gguf_find_kv(g, "prism.hadamard.weight_names");
+    if (!kv || kv->vtype != TRIPI_GGUF_TYPE_ARRAY || kv->v.arr.elem_type != TRIPI_GGUF_TYPE_STRING) return false;
+    for (uint64_t i = 0; i < kv->v.arr.count; i++) {
+        if (kv->v.arr.data.strs[i].data && strcmp(kv->v.arr.data.strs[i].data, wname) == 0) return true;
+    }
+    return false;
+}
+
+static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_dir,
+                         bool is_tern, int ff_npu, int attn_npu, int wo_npu,
+                         bool tscale_f16, int l_start, int l_end) {
+    const char *arch = tripi_gguf_arch(g);
+    int raw_nl = (int)tripi_gguf_arch_i64(g, "block_count", 0);
+    int n_mtp  = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
+    int nl     = raw_nl;
+    if (n_mtp > 0 && raw_nl > n_mtp) {
+        char mname[64], aname[64];
+        snprintf(mname, sizeof(mname), "blk.%d.nextn.eh_proj.weight", raw_nl - n_mtp);
+        snprintf(aname, sizeof(aname), "blk.%d.attn_norm.weight", raw_nl - n_mtp);
+        if (tripi_gguf_find_tensor(g, mname) || !tripi_gguf_find_tensor(g, aname)) nl = raw_nl - n_mtp;
+    }
+    int H  = (int)tripi_gguf_arch_i64(g, "embedding_length", 0);
+    int FF = (int)tripi_gguf_arch_i64(g, "feed_forward_length", 0);
+    int hdmd_bs = (int)tripi_gguf_get_i64(g, "prism.hadamard.block_size", 0);
+    int req_align = (hdmd_bs > 1) ? hdmd_bs : 256;
+    if (ff_npu <= 0) ff_npu = is_tern ? 8192 : 9984;
+    if (ff_npu > FF || (ff_npu % req_align) != 0 || (H % 128) != 0) {
+        fprintf(stderr, "error: invalid dense geometry H=%d FF=%d ff_npu=%d align=%d\n", H, FF, ff_npu, req_align);
+        return 1;
+    }
+
+    float *signs_ff = NULL;
+    int8_t *post_signs_h = NULL, *post_signs_ff = NULL, *post_signs_wo = NULL;
+    const char *sign_mode = tripi_gguf_get_str(g, "prism.hadamard.sign_mode", "");
+    bool is_explicit_post = (hdmd_bs > 1 && strcmp(sign_mode, "explicit-post") == 0);
+    if (hdmd_bs > 1 && strcmp(sign_mode, "explicit") == 0) {
+        const TriPiGgufKv *kv_sw = tripi_gguf_find_kv(g, "prism.hadamard.sign_widths");
+        const TriPiGgufKv *kv_sv = tripi_gguf_find_kv(g, "prism.hadamard.sign_values");
+        if (kv_sw && kv_sv && kv_sw->vtype == TRIPI_GGUF_TYPE_ARRAY && kv_sv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+            uint64_t off = 0;
+            for (uint64_t i = 0; i < kv_sw->v.arr.count; i++) {
+                int w = (int)tripi_gguf_arr_i64(&kv_sw->v.arr, i);
+                if (w == FF && off + (uint64_t)ff_npu <= kv_sv->v.arr.count) {
+                    signs_ff = (float *)malloc((size_t)ff_npu * sizeof(float));
+                    for (int r = 0; r < ff_npu; r++) signs_ff[r] = (float)tripi_gguf_arr_f64(&kv_sv->v.arr, off + (uint64_t)r);
+                    break;
+                }
+                off += (uint64_t)w;
+            }
+        }
+    } else if (is_explicit_post) {
+        post_signs_h  = load_hdmd_post_signs(g, H);
+        post_signs_ff = load_hdmd_post_signs(g, FF);
+    }
+    const float down_norm_fold = (hdmd_bs > 1) ? (1.0f / sqrtf((float)hdmd_bs)) : 1.0f;
+
+    int wo_k = 0;
+    if (wo_npu > 0) {
+        const TriPiGgufTensor *wt0 = tripi_gguf_find_tensor(g, "blk.0.ssm_out.weight");
+        if (!wt0) wt0 = tripi_gguf_find_tensor(g, "blk.0.attn_output.weight");
+        if (!wt0) { fprintf(stderr, "error: missing blk.0 ssm_out/attn_output for wo_npu\n"); free(signs_ff); free(post_signs_h); free(post_signs_ff); return 1; }
+        wo_k = (int)wt0->dims[0];
+        if (is_explicit_post) post_signs_wo = load_hdmd_post_signs(g, wo_k);
+    }
+
+    const int ng_gu = (ff_npu + 47) / 48;
+    const int ng_dn = (H + 47) / 48;
+    const int ng_ap = (attn_npu > 0) ? ((attn_npu + 47) / 48) : 0;
+    const int ng_wo = (wo_npu > 0) ? ((wo_npu + 47) / 48) : 0;
+    const size_t sl_b = is_tern ? (tscale_f16 ? 1632u : 1728u) : (tscale_f16 ? 3168u : 3264u);
+    const size_t S_gu = (size_t)ng_gu * (size_t)(H / 128) * sl_b;
+    const size_t S_dn = (size_t)ng_dn * (size_t)(ff_npu / 128) * sl_b;
+    const size_t S_ap = (attn_npu > 0) ? ((size_t)ng_ap * (size_t)(H / 128) * sl_b) : 0u;
+    const size_t S_wo = (wo_npu > 0)   ? ((size_t)ng_wo * (size_t)(wo_k / 128) * sl_b) : 0u;
+
+    if (l_start < 0) l_start = 0;
+    if (l_end < 0 || l_end >= nl) l_end = nl - 1;
+
+    int max_rows = ff_npu;
+    if (H > max_rows) max_rows = H;
+    if (attn_npu > max_rows) max_rows = attn_npu;
+    if (wo_npu > max_rows) max_rows = wo_npu;
+    int max_cols = FF;
+    if (H > max_cols) max_cols = H;
+    if (wo_k > max_cols) max_cols = wo_k;
+
+    int32_t *row_ids = (int32_t *)malloc((size_t)max_rows * sizeof(int32_t));
+    for (int r = 0; r < max_rows; r++) row_ids[r] = r;
+
+    size_t max_stream = S_gu;
+    if (S_dn > max_stream) max_stream = S_dn;
+    if (S_ap > max_stream) max_stream = S_ap;
+    if (S_wo > max_stream) max_stream = S_wo;
+    uint8_t *st_buf = (uint8_t *)malloc(max_stream + 64u);
+
+    float max_sc_seen = 0.0f;
+    double t0 = mono_sec();
+    fprintf(stderr, "[tripi-pack-npu:%s] %dL (run %d..%d) H=%d FF=%d ff_npu=%d attn_npu=%d wo_npu=%d S_gu=%zu S_dn=%zu\n",
+            is_tern ? "dense-tern" : "dense-q4t", nl, l_start, l_end, H, FF, ff_npu, attn_npu, wo_npu, S_gu, S_dn);
+
+    const char *fks[3] = { "gate", "up", "down" };
+    for (int l = l_start; l <= l_end; l++) {
+        double tl0 = mono_sec();
+        char dn_name[64];
+        snprintf(dn_name, sizeof(dn_name), "blk.%d.ffn_down.weight", l);
+        bool layer_has_hdmd_dn = (hdmd_bs > 1 && gguf_hdmd_has_weight(g, dn_name));
+
+        /* FFN: gate, up, down */
+        for (int ki = 0; ki < 3; ki++) {
+            const TriPiGgufTensor *t = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_%s.weight", l, fks[ki]);
+            if (!t) { fprintf(stderr, "error: missing blk.%d.ffn_%s.weight\n", l, fks[ki]); free(st_buf); free(row_ids); free(signs_ff); return 1; }
+            int N_mat = (ki < 2) ? ff_npu : H;
+            int K_mat = (ki < 2) ? H      : ff_npu;
+            size_t want_sz = (ki < 2) ? S_gu : S_dn;
+            size_t got = 0;
+
+            if (is_tern && (t->ggml_type == TRIPI_GGML_PQ2_0 || t->ggml_type == TRIPI_GGML_TQ1_0)) {
+                int8_t *wi8 = (int8_t *)malloc((size_t)N_mat * (size_t)K_mat);
+                float  *sc  = (float  *)malloc((size_t)N_mat * (size_t)(K_mat / 128) * sizeof(float));
+                if (t->ggml_type == TRIPI_GGML_PQ2_0) {
+                    unpack_pq2_0_sub(t->ptr, N_mat, (int)t->dims[0], K_mat, wi8, sc);
+                } else {
+                    char tnm[64];
+                    snprintf(tnm, sizeof(tnm), "blk.%d.ffn_%s.weight", l, fks[ki]);
+                    const int8_t *ps = (is_explicit_post && gguf_hdmd_has_weight(g, tnm))
+                                     ? ((ki < 2) ? post_signs_h : post_signs_ff) : NULL;
+                    unpack_tq1_0_sub(t->ptr, N_mat, (int)t->dims[0], K_mat, ps, wi8, sc);
+                }
+                int nb = K_mat / 128;
+                if (ki == 1 && layer_has_hdmd_dn && signs_ff) {
+                    for (int r = 0; r < N_mat; r++) {
+                        float sg = signs_ff[r];
+                        for (int b = 0; b < nb; b++) sc[(size_t)r * (size_t)nb + (size_t)b] *= sg;
+                    }
+                } else if (ki == 2 && layer_has_hdmd_dn) {
+                    for (size_t idx = 0; idx < (size_t)N_mat * (size_t)nb; idx++) sc[idx] *= down_norm_fold;
+                }
+                for (size_t idx = 0; idx < (size_t)N_mat * (size_t)nb; idx++) {
+                    float av = fabsf(sc[idx]);
+                    if (av > max_sc_seen) max_sc_seen = av;
+                    if (tscale_f16 && av >= 1.99f) sc[idx] = (sc[idx] > 0.0f) ? 1.99f : -1.99f;
+                }
+                got = pack_tern_from_arrays(wi8, sc, N_mat, K_mat, tscale_f16, st_buf);
+                free(wi8); free(sc);
+            } else {
+                float *wf = (float *)malloc((size_t)N_mat * (size_t)t->dims[0] * sizeof(float));
+                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, row_ids, N_mat, (int)t->dims[0], wf);
+                float *wsub = wf;
+                if (K_mat < (int)t->dims[0]) {
+                    wsub = (float *)malloc((size_t)N_mat * (size_t)K_mat * sizeof(float));
+                    for (int r = 0; r < N_mat; r++) {
+                        memcpy(wsub + (size_t)r * (size_t)K_mat, wf + (size_t)r * (size_t)t->dims[0], (size_t)K_mat * sizeof(float));
+                    }
+                    free(wf);
+                }
+                if (is_tern) {
+                    int8_t *wi8 = (int8_t *)malloc((size_t)N_mat * (size_t)K_mat);
+                    float  *sc  = (float  *)malloc((size_t)N_mat * (size_t)(K_mat / 128) * sizeof(float));
+                    quant_f32_to_tern(wsub, N_mat, K_mat, wi8, sc);
+                    got = pack_tern_from_arrays(wi8, sc, N_mat, K_mat, tscale_f16, st_buf);
+                    free(wi8); free(sc);
+                } else {
+                    uint8_t  *u  = (uint8_t  *)malloc((size_t)N_mat * (size_t)K_mat);
+                    uint16_t *sc = (uint16_t *)malloc((size_t)N_mat * (size_t)(K_mat / 128) * sizeof(uint16_t));
+                    quant_f32_to_q4t(wsub, N_mat, K_mat, true, tscale_f16 ? 0.495f : 65500.0f, u, sc, &max_sc_seen);
+                    got = pack_q4t_from_arrays(u, sc, N_mat, K_mat, tscale_f16, st_buf);
+                    free(u); free(sc);
+                }
+                free(wsub);
+            }
+            char outp[1024];
+            snprintf(outp, sizeof(outp), "%s/L%d_%s.bin", out_dir, l, fks[ki]);
+            if (got != want_sz || write_file_atomic(outp, st_buf, got) != 0) {
+                fprintf(stderr, "error: write %s failed (got=%zu want=%zu)\n", outp, got, want_sz);
+                free(st_buf); free(row_ids); free(signs_ff); return 1;
+            }
+            tripi_gguf_fadvise_tensor(g, t, 4);
+        }
+
+        /* Optional attn_npu (GDN attn_gate [+ attn_qkv tail] or Full-Attn attn_q[:attn_npu]) */
+        if (attn_npu > 0) {
+            const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_gate.weight", l);
+            bool is_gdn = (tg != NULL);
+            const TriPiGgufTensor *t = is_gdn ? tg : tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_q.weight", l);
+            if (!t) { fprintf(stderr, "error: missing blk.%d attn_gate/attn_q\n", l); free(st_buf); free(row_ids); free(signs_ff); return 1; }
+            int n_prim = (int)t->dims[1];
+            size_t got = 0;
+            if (is_tern && (t->ggml_type == TRIPI_GGML_PQ2_0 || t->ggml_type == TRIPI_GGML_TQ1_0)) {
+                int8_t *wi8 = (int8_t *)malloc((size_t)attn_npu * (size_t)H);
+                float  *sc  = (float  *)malloc((size_t)attn_npu * (size_t)(H / 128) * sizeof(float));
+                char anm[64];
+                snprintf(anm, sizeof(anm), is_gdn ? "blk.%d.attn_gate.weight" : "blk.%d.attn_q.weight", l);
+                const int8_t *ps_a = (is_explicit_post && gguf_hdmd_has_weight(g, anm)) ? post_signs_h : NULL;
+                if (is_gdn && attn_npu > n_prim) {
+                    int extra = attn_npu - n_prim;
+                    const TriPiGgufTensor *tqkv = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv.weight", l);
+                    if (!tqkv || tqkv->ggml_type != t->ggml_type) { free(wi8); free(sc); free(st_buf); free(row_ids); free(signs_ff); free(post_signs_h); free(post_signs_ff); free(post_signs_wo); return 1; }
+                    int qkv_rows = (int)tqkv->dims[1];
+                    if (t->ggml_type == TRIPI_GGML_PQ2_0) {
+                        size_t rb = (size_t)(H / 128) * 34u;
+                        unpack_pq2_0_sub(t->ptr, n_prim, H, H, wi8, sc);
+                        unpack_pq2_0_sub(tqkv->ptr + (size_t)(qkv_rows - extra) * rb, extra, H, H,
+                                         wi8 + (size_t)n_prim * (size_t)H, sc + (size_t)n_prim * (size_t)(H / 128));
+                    } else {
+                        char qnm[64];
+                        snprintf(qnm, sizeof(qnm), "blk.%d.attn_qkv.weight", l);
+                        const int8_t *ps_q = (is_explicit_post && gguf_hdmd_has_weight(g, qnm)) ? post_signs_h : NULL;
+                        size_t rb = (size_t)(H / 256) * 54u;
+                        unpack_tq1_0_sub(t->ptr, n_prim, H, H, ps_a, wi8, sc);
+                        unpack_tq1_0_sub(tqkv->ptr + (size_t)(qkv_rows - extra) * rb, extra, H, H, ps_q,
+                                         wi8 + (size_t)n_prim * (size_t)H, sc + (size_t)n_prim * (size_t)(H / 128));
+                    }
+                } else {
+                    if (t->ggml_type == TRIPI_GGML_PQ2_0) {
+                        unpack_pq2_0_sub(t->ptr, attn_npu, H, H, wi8, sc);
+                    } else {
+                        unpack_tq1_0_sub(t->ptr, attn_npu, H, H, ps_a, wi8, sc);
+                    }
+                }
+                for (size_t idx = 0; idx < (size_t)attn_npu * (size_t)(H / 128); idx++) {
+                    float av = fabsf(sc[idx]);
+                    if (av > max_sc_seen) max_sc_seen = av;
+                    if (tscale_f16 && av >= 1.99f) sc[idx] = (sc[idx] > 0.0f) ? 1.99f : -1.99f;
+                }
+                got = pack_tern_from_arrays(wi8, sc, attn_npu, H, tscale_f16, st_buf);
+                free(wi8); free(sc);
+            } else {
+                float *wf = (float *)malloc((size_t)attn_npu * (size_t)H * sizeof(float));
+                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, row_ids, attn_npu, H, wf);
+                uint8_t  *u  = (uint8_t  *)malloc((size_t)attn_npu * (size_t)H);
+                uint16_t *sc = (uint16_t *)malloc((size_t)attn_npu * (size_t)(H / 128) * sizeof(uint16_t));
+                quant_f32_to_q4t(wf, attn_npu, H, true, tscale_f16 ? 0.495f : 65500.0f, u, sc, &max_sc_seen);
+                got = pack_q4t_from_arrays(u, sc, attn_npu, H, tscale_f16, st_buf);
+                free(wf); free(u); free(sc);
+            }
+            char outp[1024];
+            snprintf(outp, sizeof(outp), "%s/L%d_attn.bin", out_dir, l);
+            if (got != S_ap || write_file_atomic(outp, st_buf, got) != 0) {
+                free(st_buf); free(row_ids); free(signs_ff); return 1;
+            }
+            tripi_gguf_fadvise_tensor(g, t, 4);
+        }
+
+        /* Optional wo_npu (ssm_out / attn_output[:wo_npu]) */
+        if (wo_npu > 0) {
+            const TriPiGgufTensor *t = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_out.weight", l);
+            if (!t) t = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_output.weight", l);
+            if (!t) { free(st_buf); free(row_ids); free(signs_ff); return 1; }
+            size_t got = 0;
+            if (is_tern && (t->ggml_type == TRIPI_GGML_PQ2_0 || t->ggml_type == TRIPI_GGML_TQ1_0)) {
+                int8_t *wi8 = (int8_t *)malloc((size_t)wo_npu * (size_t)wo_k);
+                float  *sc  = (float  *)malloc((size_t)wo_npu * (size_t)(wo_k / 128) * sizeof(float));
+                if (t->ggml_type == TRIPI_GGML_PQ2_0) {
+                    unpack_pq2_0_sub(t->ptr, wo_npu, wo_k, wo_k, wi8, sc);
+                } else {
+                    char wnm[64];
+                    snprintf(wnm, sizeof(wnm), "%s", t->name);
+                    const int8_t *ps_w = (is_explicit_post && gguf_hdmd_has_weight(g, wnm)) ? post_signs_wo : NULL;
+                    unpack_tq1_0_sub(t->ptr, wo_npu, wo_k, wo_k, ps_w, wi8, sc);
+                }
+                for (size_t idx = 0; idx < (size_t)wo_npu * (size_t)(wo_k / 128); idx++) {
+                    float av = fabsf(sc[idx]);
+                    if (av > max_sc_seen) max_sc_seen = av;
+                    if (tscale_f16 && av >= 1.99f) sc[idx] = (sc[idx] > 0.0f) ? 1.99f : -1.99f;
+                }
+                got = pack_tern_from_arrays(wi8, sc, wo_npu, wo_k, tscale_f16, st_buf);
+                free(wi8); free(sc);
+            } else {
+                float *wf = (float *)malloc((size_t)wo_npu * (size_t)wo_k * sizeof(float));
+                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, row_ids, wo_npu, wo_k, wf);
+                uint8_t  *u  = (uint8_t  *)malloc((size_t)wo_npu * (size_t)wo_k);
+                uint16_t *sc = (uint16_t *)malloc((size_t)wo_npu * (size_t)(wo_k / 128) * sizeof(uint16_t));
+                quant_f32_to_q4t(wf, wo_npu, wo_k, true, tscale_f16 ? 0.495f : 65500.0f, u, sc, &max_sc_seen);
+                got = pack_q4t_from_arrays(u, sc, wo_npu, wo_k, tscale_f16, st_buf);
+                free(wf); free(u); free(sc);
+            }
+            char outp[1024];
+            snprintf(outp, sizeof(outp), "%s/L%d_wo.bin", out_dir, l);
+            if (got != S_wo || write_file_atomic(outp, st_buf, got) != 0) {
+                free(st_buf); free(row_ids); free(signs_ff); return 1;
+            }
+            tripi_gguf_fadvise_tensor(g, t, 4);
+        }
+
+        if (l == l_start || l == l_end || ((l - l_start) % 8 == 0)) {
+            fprintf(stderr, "[tripi-pack-npu:%s] L%02d/%02d done in %.2fs\n",
+                    is_tern ? "dense-tern" : "dense-q4t", l, l_end, mono_sec() - tl0);
+        }
+    }
+
+    char model_fp[TRIPI_SHA256_HEX];
+    if (tripi_hash_gguf_model(g, 0, model_fp) != 0) model_fp[0] = '\0';
+    uint64_t layer_b = 2ULL * (uint64_t)S_gu + (uint64_t)S_dn + (uint64_t)S_ap + (uint64_t)S_wo;
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1536);
+    tripi_jb_puts(&jb, "{\n  \"gguf\": ");
+    tripi_jb_cstr(&jb, gguf_path);
+    tripi_jb_puts(&jb, ",\n  \"arch\": ");
+    tripi_jb_cstr(&jb, arch);
+    tripi_jb_printf(&jb,
+        ",\n  \"nl\": %d,\n  \"H\": %d,\n  \"FF\": %d,\n  \"ff_npu\": %d,\n  \"attn_npu\": %d,\n  \"wo_npu\": %d,\n  \"wo_k\": %d,"
+        "\n  \"fmt\": \"%s\",\n  \"tscale\": \"%s\","
+        "\n  \"ng_gu\": %d,\n  \"ng_dn\": %d,\n  \"ng_ap\": %d,\n  \"ng_wo\": %d,"
+        "\n  \"npad_gu\": %d,\n  \"npad_dn\": %d,"
+        "\n  \"S_gu\": %zu,\n  \"S_dn\": %zu,\n  \"S_ap\": %zu,\n  \"S_wo\": %zu,"
+        "\n  \"layer_bytes\": %llu,\n  \"total_bytes\": %llu,\n  \"max_scale_seen\": %.6f,"
+        "\n  \"hadamard_bs\": %d,\n  \"down_hadamard\": %s,\n  \"model_fingerprint\": ",
+        nl, H, FF, ff_npu, attn_npu, wo_npu, wo_k,
+        is_tern ? "tern" : "q4t", tscale_f16 ? "f16" : "f32",
+        ng_gu, ng_dn, ng_ap, ng_wo, ng_gu * 48, ng_dn * 48,
+        S_gu, S_dn, S_ap, S_wo,
+        (unsigned long long)layer_b, (unsigned long long)((uint64_t)nl * layer_b),
+        max_sc_seen, hdmd_bs, (hdmd_bs > 1 && gguf_hdmd_has_weight(g, "blk.0.ffn_down.weight")) ? "true" : "false");
+    tripi_jb_cstr(&jb, model_fp);
+    tripi_jb_puts(&jb, "\n}\n");
+    char mp[1024];
+    snprintf(mp, sizeof(mp), "%s/meta.json", out_dir);
+    write_file_atomic(mp, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", is_tern ? "dense-tern" : "dense-q4t", mono_sec() - t0);
+    free(st_buf); free(row_ids); free(signs_ff);
+    free(post_signs_h); free(post_signs_ff); free(post_signs_wo);
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Modes: gemma4-q4t, gemma4-rco, gemma4-q8
+ * ============================================================================ */
+static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names, int n_names,
+                                    const char *fmt, bool gsq_clip, size_t *out_sz, int *out_npad, int *out_K) {
+    int total_N = 0, K = 0;
+    bool all_q8 = true;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, names[i]);
+        if (!t) return NULL;
+        if (i == 0) K = (int)t->dims[0];
+        total_N += (int)t->dims[1];
+        if (t->ggml_type != TRIPI_GGML_Q8_0) all_q8 = false;
+    }
+    int ng = (total_N + 47) / 48;
+    *out_npad = ng * 48;
+    *out_K    = K;
+
+    if (strcmp(fmt, "q8") == 0) {
+        size_t sz = (size_t)ng * (size_t)(K / 32) * 1632u;
+        uint8_t *out = (uint8_t *)malloc(sz);
+        int8_t  *q   = (int8_t  *)malloc((size_t)total_N * (size_t)K);
+        float   *d   = (float   *)malloc((size_t)total_N * (size_t)(K / 32) * sizeof(float));
+        int off_r = 0;
+        for (int i = 0; i < n_names; i++) {
+            const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, names[i]);
+            int nr = (int)t->dims[1];
+            if (all_q8) {
+                unpack_q8_0_rows(t->ptr, 0, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
+            } else {
+                int32_t *rids = (int32_t *)malloc((size_t)nr * sizeof(int32_t));
+                float   *wf   = (float   *)malloc((size_t)nr * (size_t)K * sizeof(float));
+                for (int r = 0; r < nr; r++) rids[r] = r;
+                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, rids, nr, K, wf);
+                quant_f32_to_q8_0(wf, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
+                free(wf); free(rids);
+            }
+            off_r += nr;
+        }
+        *out_sz = pack_q8_from_arrays(q, d, total_N, K, out);
+        free(q); free(d);
+        return out;
+    }
+
+    float *w = (float *)malloc((size_t)total_N * (size_t)K * sizeof(float));
+    int off_r = 0;
+    for (int i = 0; i < n_names; i++) {
+        const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, names[i]);
+        int nr = (int)t->dims[1];
+        int32_t *rids = (int32_t *)malloc((size_t)nr * sizeof(int32_t));
+        for (int r = 0; r < nr; r++) rids[r] = r;
+        tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, rids, nr, K, w + (size_t)off_r * (size_t)K);
+        free(rids);
+        off_r += nr;
+    }
+
+    uint8_t *out = NULL;
+    if (strcmp(fmt, "q4m") == 0) {
+        size_t sz = (size_t)ng * (size_t)(K / 128) * 3840u;
+        out = (uint8_t *)malloc(sz);
+        *out_sz = pack_q4m_matrix(w, total_N, K, out);
+    } else if (strcmp(fmt, "tern") == 0) {
+        size_t sz = (size_t)ng * (size_t)(K / 128) * 1632u;
+        out = (uint8_t *)malloc(sz);
+        int8_t *wi8 = (int8_t *)malloc((size_t)total_N * (size_t)K);
+        float  *sc  = (float  *)malloc((size_t)total_N * (size_t)(K / 128) * sizeof(float));
+        quant_f32_to_tern(w, total_N, K, wi8, sc);
+        *out_sz = pack_tern_from_arrays(wi8, sc, total_N, K, true, out);
+        free(wi8); free(sc);
+    } else {
+        /* q4t */
+        size_t sz = (size_t)ng * (size_t)(K / 128) * 3168u;
+        out = (uint8_t *)malloc(sz);
+        uint8_t  *u  = (uint8_t  *)malloc((size_t)total_N * (size_t)K);
+        uint16_t *sc = (uint16_t *)malloc((size_t)total_N * (size_t)(K / 128) * sizeof(uint16_t));
+        quant_f32_to_q4t(w, total_N, K, gsq_clip, 0.495f, u, sc, NULL);
+        *out_sz = pack_q4t_from_arrays(u, sc, total_N, K, true, out);
+        free(u); free(sc);
+    }
+    free(w);
+    return out;
+}
+
+static const char *gemma4_pick_fmt(const char *mode, const TriPiJson *recipe, int l, const char *lin_k) {
+    if (strcmp(mode, "gemma4-q8") == 0)  return "q8";
+    if (strcmp(mode, "gemma4-q4t") == 0) return "q4t";
+    /* gemma4-rco: check recipe JSON overrides -> by_linear -> default, else built-in balanced RCO */
+    if (recipe) {
+        char okey[32];
+        snprintf(okey, sizeof(okey), "L%d_%s", l, lin_k);
+        const TriPiJson *ov = tripi_json_get(recipe, "overrides");
+        if (ov) {
+            const char *f = tripi_json_get_str(ov, okey, NULL);
+            if (f && f[0]) return f;
+        }
+        const TriPiJson *bl = tripi_json_get(recipe, "by_linear");
+        if (bl) {
+            const char *f = tripi_json_get_str(bl, lin_k, NULL);
+            if (f && f[0]) return f;
+        }
+        const char *df = tripi_json_get_str(recipe, "default", NULL);
+        if (df && df[0]) return df;
+    }
+    /* Built-in balanced RCO: early/late sensitive layers & projections in q4m/q8, bulk FFN in q4t */
+    if (l <= 1 || l >= 33) return "q4m";
+    if (strcmp(lin_k, "pg") == 0 || strcmp(lin_k, "pp") == 0) return "q4m";
+    return "q4t";
+}
+
+static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
+                      const char *mode, const char *recipe_path, bool gsq_clip,
+                      int max_layers, bool pack_head) {
+    int nl   = (int)tripi_gguf_arch_i64(g, "block_count", 35);
+    int H    = (int)tripi_gguf_arch_i64(g, "embedding_length", 1536);
+    int PLE  = (int)tripi_gguf_arch_i64(g, "embedding_length_per_layer_input", 256);
+    int kv_sh = (int)tripi_gguf_arch_i64(g, "attention.shared_kv_layers", 20);
+    int own_lim = nl - kv_sh;
+    const TriPiGgufTensor *temb = tripi_gguf_find_tensor(g, "token_embd.weight");
+    if (!temb) { fprintf(stderr, "error: missing token_embd.weight\n"); return 1; }
+    int vocab = (int)temb->dims[1];
+
+    TriPiJson *recipe = (recipe_path && recipe_path[0]) ? tripi_json_parse_file(recipe_path) : NULL;
+    const char *def_fmt  = (strcmp(mode, "gemma4-q8") == 0) ? "q8" : ((strcmp(mode, "gemma4-rco") == 0) ? "q4m" : "q4t");
+    const char *head_fmt = (recipe && tripi_json_get_str(recipe, "head", NULL)) ? tripi_json_get_str(recipe, "head", def_fmt)
+                         : ((strcmp(mode, "gemma4-q8") == 0) ? "q8" : "q4t");
+    const char *ple_fmt  = (recipe && tripi_json_get_str(recipe, "ple", NULL)) ? tripi_json_get_str(recipe, "ple", "q8") : "q8";
+
+    int nl_run = (max_layers > 0 && max_layers < nl) ? max_layers : nl;
+    double t0 = mono_sec();
+    fprintf(stderr, "[tripi-pack-npu:%s] %dL (run %d) H=%d PLE=%d vocab=%d head=%s ple=%s\n",
+            mode, nl, nl_run, H, PLE, vocab, head_fmt, ple_fmt);
+
+    for (int l = 0; l < nl_run; l++) {
+        bool own   = (l < own_lim);
+        bool vsame = (tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_v.weight", l) == NULL);
+        char n0[64], n1[64], n2[64], outp[1024];
+
+        /* 1. qkv (own) or q (shared) */
+        const char *qkey = own ? "qkv" : "q";
+        const char *qfmt = gemma4_pick_fmt(mode, recipe, l, qkey);
+        if (own) {
+            snprintf(n0, sizeof(n0), "blk.%d.attn_q.weight", l);
+            snprintf(n1, sizeof(n1), "blk.%d.attn_k.weight", l);
+            snprintf(n2, sizeof(n2), "blk.%d.attn_v.weight", l);
+            const char *p0[1] = { n0 };
+            const char *p1[2] = { n1, n2 };
+            size_t sz0 = 0, sz1 = 0; int np0 = 0, np1 = 0, K0 = 0, K1 = 0;
+            uint8_t *b0 = pack_gemma4_subpart(g, p0, 1, qfmt, gsq_clip, &sz0, &np0, &K0);
+            uint8_t *b1 = pack_gemma4_subpart(g, p1, vsame ? 1 : 2, qfmt, gsq_clip, &sz1, &np1, &K1);
+            if (!b0 || !b1) { free(b0); free(b1); tripi_json_free(recipe); return 1; }
+            uint8_t *cat = (uint8_t *)malloc(sz0 + sz1);
+            memcpy(cat, b0, sz0); memcpy(cat + sz0, b1, sz1);
+            snprintf(outp, sizeof(outp), "%s/L%d_qkv.bin", out_dir, l);
+            int wrc = write_file_atomic(outp, cat, sz0 + sz1);
+            free(cat); free(b0); free(b1);
+            if (wrc != 0) { tripi_json_free(recipe); return 1; }
+        } else {
+            snprintf(n0, sizeof(n0), "blk.%d.attn_q.weight", l);
+            const char *p0[1] = { n0 };
+            size_t sz0 = 0; int np0 = 0, K0 = 0;
+            uint8_t *b0 = pack_gemma4_subpart(g, p0, 1, qfmt, gsq_clip, &sz0, &np0, &K0);
+            if (!b0) { tripi_json_free(recipe); return 1; }
+            snprintf(outp, sizeof(outp), "%s/L%d_q.bin", out_dir, l);
+            int wrc = write_file_atomic(outp, b0, sz0);
+            free(b0);
+            if (wrc != 0) { tripi_json_free(recipe); return 1; }
+        }
+
+        /* 2. o, gu, dn, pg, pp */
+        struct { const char *key; const char *t0; const char *t1; } lins[5] = {
+            { "o",  "attn_output", NULL     },
+            { "gu", "ffn_gate",    "ffn_up" },
+            { "dn", "ffn_down",    NULL     },
+            { "pg", "inp_gate",    NULL     },
+            { "pp", "proj",        NULL     },
+        };
+        int n_lin = (PLE > 0) ? 5 : 3;
+        for (int li = 0; li < n_lin; li++) {
+            snprintf(n0, sizeof(n0), "blk.%d.%s.weight", l, lins[li].t0);
+            const char *pts[2] = { n0, NULL };
+            int npts = 1;
+            if (lins[li].t1) {
+                snprintf(n1, sizeof(n1), "blk.%d.%s.weight", l, lins[li].t1);
+                pts[1] = n1;
+                npts = 2;
+            }
+            const char *lfmt = gemma4_pick_fmt(mode, recipe, l, lins[li].key);
+            size_t sz = 0; int np = 0, K = 0;
+            uint8_t *buf = pack_gemma4_subpart(g, pts, npts, lfmt, gsq_clip, &sz, &np, &K);
+            if (!buf) { tripi_json_free(recipe); return 1; }
+            snprintf(outp, sizeof(outp), "%s/L%d_%s.bin", out_dir, l, lins[li].key);
+            int wrc = write_file_atomic(outp, buf, sz);
+            free(buf);
+            if (wrc != 0) { tripi_json_free(recipe); return 1; }
+        }
+        if (l == nl_run - 1 || (l % 7 == 6)) {
+            fprintf(stderr, "[tripi-pack-npu:%s] packed through L%02d in %.2fs\n", mode, l, mono_sec() - t0);
+        }
+    }
+
+    if (PLE > 0 && tripi_gguf_find_tensor(g, "per_layer_model_proj.weight")) {
+        const char *pn[1] = { "per_layer_model_proj.weight" };
+        size_t psz = 0; int pnp = 0, pK = 0;
+        uint8_t *pb = pack_gemma4_subpart(g, pn, 1, ple_fmt, gsq_clip, &psz, &pnp, &pK);
+        if (pb) {
+            char outp[1024];
+            snprintf(outp, sizeof(outp), "%s/ple_proj_q8.bin", out_dir);
+            write_file_atomic(outp, pb, psz);
+            free(pb);
+        }
+    }
+
+    /* Stream-pack 262K vocab head in bounded 12288-row chunks (avoids 1.6 GB peak allocation!) */
+    if (pack_head) {
+        char hpath[1024], htmp[1032];
+        snprintf(hpath, sizeof(hpath), "%s/head_q8.bin", out_dir);
+        snprintf(htmp,  sizeof(htmp),  "%s.tmp", hpath);
+        FILE *fh = fopen(htmp, "wb");
+        if (!fh) { tripi_json_free(recipe); return 1; }
+        const int chunk_g = 256; /* 256 * 48 = 12288 rows per chunk */
+        const int ng_tot  = (vocab + 47) / 48;
+        int32_t *rids = (int32_t *)malloc((size_t)(chunk_g * 48) * sizeof(int32_t));
+        for (int g0 = 0; g0 < ng_tot; g0 += chunk_g) {
+            int g1 = (g0 + chunk_g < ng_tot) ? (g0 + chunk_g) : ng_tot;
+            int r0 = g0 * 48;
+            int r1 = (g1 * 48 < vocab) ? (g1 * 48) : vocab;
+            int nr = r1 - r0;
+            size_t got = 0;
+            uint8_t *out = NULL;
+            if (strcmp(head_fmt, "q8") == 0) {
+                size_t sz = (size_t)(g1 - g0) * (size_t)(H / 32) * 1632u;
+                out = (uint8_t *)malloc(sz);
+                int8_t *q = (int8_t *)malloc((size_t)nr * (size_t)H);
+                float  *d = (float  *)malloc((size_t)nr * (size_t)(H / 32) * sizeof(float));
+                if (temb->ggml_type == TRIPI_GGML_Q8_0) {
+                    unpack_q8_0_rows(temb->ptr, r0, nr, H, q, d);
+                } else {
+                    float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
+                    for (int i = 0; i < nr; i++) rids[i] = r0 + i;
+                    tripi_v2_dequant_rows_f32(temb->ptr, temb->ggml_type, rids, nr, H, wf);
+                    quant_f32_to_q8_0(wf, nr, H, q, d);
+                    free(wf);
+                }
+                got = pack_q8_from_arrays(q, d, nr, H, out);
+                free(q); free(d);
+            } else {
+                float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
+                for (int i = 0; i < nr; i++) rids[i] = r0 + i;
+                tripi_v2_dequant_rows_f32(temb->ptr, temb->ggml_type, rids, nr, H, wf);
+                if (strcmp(head_fmt, "q4m") == 0) {
+                    size_t sz = (size_t)(g1 - g0) * (size_t)(H / 128) * 3840u;
+                    out = (uint8_t *)malloc(sz);
+                    got = pack_q4m_matrix(wf, nr, H, out);
+                } else {
+                    size_t sz = (size_t)(g1 - g0) * (size_t)(H / 128) * 3168u;
+                    out = (uint8_t *)malloc(sz);
+                    uint8_t  *u  = (uint8_t  *)malloc((size_t)nr * (size_t)H);
+                    uint16_t *sc = (uint16_t *)malloc((size_t)nr * (size_t)(H / 128) * sizeof(uint16_t));
+                    quant_f32_to_q4t(wf, nr, H, gsq_clip, 0.495f, u, sc, NULL);
+                    got = pack_q4t_from_arrays(u, sc, nr, H, true, out);
+                    free(u); free(sc);
+                }
+                free(wf);
+            }
+            if (fwrite(out, 1, got, fh) != got) { free(out); free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
+            free(out);
+        }
+        free(rids);
+        fclose(fh);
+        rename(htmp, hpath);
+    }
+
+    /* Emit gemma4.json */
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 8192);
+    tripi_jb_puts(&jb, "{\n  \"gguf\": ");
+    tripi_jb_cstr(&jb, gguf_path);
+    tripi_jb_puts(&jb, ",\n  \"embed_gguf\": ");
+    tripi_jb_cstr(&jb, gguf_path);
+    tripi_jb_printf(&jb,
+        ",\n  \"NL\": %d,\n  \"H\": %d,\n  \"PLE\": %d,\n  \"vocab\": %d,"
+        "\n  \"packer\": \"tripi-pack-npu %s mode=%s gsq_clip=%s\",\n  \"gsq_clip\": %s,"
+        "\n  \"fmts\": {\n    \"default\": \"%s\",\n    \"head\": \"%s\",\n    \"ple\": \"%s\",\n    \"layers\": {",
+        nl, H, PLE, vocab, TRIPI_VERSION, mode, gsq_clip ? "true" : "false", gsq_clip ? "true" : "false",
+        def_fmt, head_fmt, ple_fmt);
+    for (int l = 0; l < nl; l++) {
+        bool own = (l < own_lim);
+        const char *qk = own ? "qkv" : "q";
+        tripi_jb_printf(&jb, "%s\n      \"%d\": {\"%s\":\"%s\",\"o\":\"%s\",\"gu\":\"%s\",\"dn\":\"%s\"",
+            (l > 0) ? "," : "", l,
+            qk,   gemma4_pick_fmt(mode, recipe, l, qk),
+            gemma4_pick_fmt(mode, recipe, l, "o"),
+            gemma4_pick_fmt(mode, recipe, l, "gu"),
+            gemma4_pick_fmt(mode, recipe, l, "dn"));
+        if (PLE > 0) {
+            tripi_jb_printf(&jb, ",\"pg\":\"%s\",\"pp\":\"%s\"",
+                gemma4_pick_fmt(mode, recipe, l, "pg"),
+                gemma4_pick_fmt(mode, recipe, l, "pp"));
+        }
+        tripi_jb_putc(&jb, '}');
+    }
+    tripi_jb_puts(&jb, "\n    }\n  }\n}\n");
+    char jp[1024];
+    snprintf(jp, sizeof(jp), "%s/gemma4.json", out_dir);
+    write_file_atomic(jp, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    tripi_json_free(recipe);
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", mode, mono_sec() - t0);
+    return 0;
+}
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s -m <model.gguf> -o <npu_out_dir> [options]\n"
+        "  --mode <moe-q4m|dense-q4t|dense-tern|gemma4-q4t|gemma4-rco|gemma4-q8> (default: moe-q4m)\n"
+        "  --split-e <n>              MoE experts [0..split_e) for moe-q4m (default: 128)\n"
+        "  --ff-npu <n>               Dense-27B NPU FFN shard width (default: 9984 q4t / 8192 tern)\n"
+        "  --attn-npu <n>             Dense-27B NPU attention/gate projection rows (default: 0)\n"
+        "  --wo-npu <n>               Dense-27B NPU output projection rows (default: 0)\n"
+        "  --tscale <f16|f32>         Dense-27B scale table format (default: f16)\n"
+        "  --recipe <json>            Optional JSON mixed-precision recipe for gemma4-rco\n"
+        "  --gsq-clip                 Enable MSE-optimal scale clipping for gemma4-q4t/rco\n"
+        "  --no-head                  Skip packing 262K vocab head in gemma4 modes (fast layer test)\n"
+        "  --max-layers <n>           Limit packed layer count (for testing)\n"
+        "  --layers <lo-hi>           Inclusive layer range for dense modes\n"
+        "  --threads <n>              Worker threads (default: 8)\n",
+        prog);
+}
+
+int main(int argc, char **argv) {
+    const char *gguf_path   = NULL;
+    const char *out_dir     = NULL;
+    const char *mode        = "moe-q4m";
+    const char *recipe_path = NULL;
+    int split_e             = 128;
+    int ff_npu              = 0;
+    int attn_npu            = 0;
+    int wo_npu              = 0;
+    bool tscale_f16         = true;
+    bool gsq_clip           = false;
+    bool pack_head          = true;
+    int max_layers          = 0;
+    int l_start = 0, l_end  = -1;
+    int n_threads           = 8;
+
+    for (int i = 1; i < argc; i++) {
+        if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) gguf_path = argv[++i];
+        else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) out_dir = argv[++i];
+        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
+        else if (strcmp(argv[i], "--split-e") == 0 && i + 1 < argc) split_e = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ff-npu") == 0 && i + 1 < argc) ff_npu = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--attn-npu") == 0 && i + 1 < argc) attn_npu = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--wo-npu") == 0 && i + 1 < argc) wo_npu = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tscale") == 0 && i + 1 < argc) tscale_f16 = (strcmp(argv[++i], "f32") != 0);
+        else if (strcmp(argv[i], "--recipe") == 0 && i + 1 < argc) recipe_path = argv[++i];
+        else if (strcmp(argv[i], "--gsq-clip") == 0) gsq_clip = true;
+        else if (strcmp(argv[i], "--no-head") == 0) pack_head = false;
+        else if (strcmp(argv[i], "--max-layers") == 0 && i + 1 < argc) max_layers = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) {
+            const char *ls = argv[++i];
+            const char *dash = strchr(ls, '-');
+            if (dash) { l_start = atoi(ls); l_end = atoi(dash + 1); }
+            else      { l_start = l_end = atoi(ls); }
+        }
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("tripi-pack-npu %s (Pure-C11)\n", TRIPI_VERSION);
+            return 0;
+        }
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
+        else { fprintf(stderr, "error: unknown arg %s\n", argv[i]); print_usage(argv[0]); return 2; }
+    }
+    if (!gguf_path || !out_dir) { print_usage(argv[0]); return 2; }
+    if (max_layers > 0 && l_end < 0) l_end = l_start + max_layers - 1;
+
+    mkdir(out_dir, 0755);
+    static const int CIX_CPUS[8] = { 9, 10, 11, 5, 6, 7, 8, 0 };
+    tripi_v2_init_pool(n_threads > 8 ? 8 : n_threads, CIX_CPUS);
+
+    TriPiGguf *g = tripi_gguf_open(gguf_path);
+    if (!g) { fprintf(stderr, "error: failed to open %s\n", gguf_path); return 1; }
+
+    int rc = 0;
+    if (strcmp(mode, "moe-q4m") == 0) {
+        rc = run_moe_q4m(g, out_dir, split_e, max_layers);
+    } else if (strcmp(mode, "dense-q4t") == 0 || strcmp(mode, "dense-tern") == 0) {
+        rc = run_dense_27b(g, gguf_path, out_dir, strcmp(mode, "dense-tern") == 0,
+                           ff_npu, attn_npu, wo_npu, tscale_f16, l_start, l_end);
+    } else if (strcmp(mode, "gemma4-q4t") == 0 || strcmp(mode, "gemma4-rco") == 0 || strcmp(mode, "gemma4-q8") == 0) {
+        rc = run_gemma4(g, gguf_path, out_dir, mode, recipe_path, gsq_clip, max_layers, pack_head);
+    } else {
+        fprintf(stderr, "error: unknown mode '%s'\n", mode);
+        rc = 2;
+    }
+
+    tripi_gguf_close(g);
+    return rc;
+}

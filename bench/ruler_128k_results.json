@@ -1,0 +1,370 @@
+{
+  "model": "Gemma-4-E2B-fast",
+  "mongreldb_version": "0.69.1",
+  "ctx_len": 131072,
+  "global_kv_window": 2048,
+  "global_kv_sinks": 64,
+  "resident_kv_mib": 19.12,
+  "tasks": {
+    "niah_single_1": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 286.59,
+      "prefill_tps": 457.4,
+      "n_rebases": 3,
+      "rebase_s": 0.385,
+      "kv_snap_ms": 12.4,
+      "a520_ingest_wall_s": 286.86,
+      "a520_query_ms": 4.73,
+      "a520_hops": 1,
+      "a520_chunks": 2,
+      "expected": [
+        "8492715"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 9.48,
+        "answer": "1"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 1,
+        "total": 1,
+        "decode_tps": 58.87,
+        "answer": "8492715"
+      },
+      "rss_gb": 4.23,
+      "hwm_gb": 4.25
+    },
+    "niah_single_2_d20": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 287.04,
+      "prefill_tps": 456.6,
+      "n_rebases": 3,
+      "rebase_s": 0.388,
+      "kv_snap_ms": 12.4,
+      "a520_ingest_wall_s": 287.41,
+      "a520_query_ms": 7.37,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "3917462"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 9.27,
+        "answer": "1"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 1,
+        "total": 1,
+        "decode_tps": 60.76,
+        "answer": "3917462"
+      },
+      "rss_gb": 4.32,
+      "hwm_gb": 4.38
+    },
+    "niah_single_2_d50": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 287.15,
+      "prefill_tps": 456.5,
+      "n_rebases": 3,
+      "rebase_s": 0.447,
+      "kv_snap_ms": 12.1,
+      "a520_ingest_wall_s": 287.52,
+      "a520_query_ms": 7.07,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "6182940"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 8.9,
+        "answer": "0"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 1,
+        "total": 1,
+        "decode_tps": 42.67,
+        "answer": "6182940"
+      },
+      "rss_gb": 4.35,
+      "hwm_gb": 4.4
+    },
+    "niah_single_2_d80": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 287.36,
+      "prefill_tps": 456.1,
+      "n_rebases": 3,
+      "rebase_s": 0.425,
+      "kv_snap_ms": 12.2,
+      "a520_ingest_wall_s": 287.73,
+      "a520_query_ms": 7.12,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "5274018"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 9.46,
+        "answer": "0"
+      },
+      "a520_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 36.81,
+        "answer": "5274"
+      },
+      "rss_gb": 4.35,
+      "hwm_gb": 4.41
+    },
+    "niah_multikey_2": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 286.68,
+      "prefill_tps": 457.2,
+      "n_rebases": 3,
+      "rebase_s": 0.384,
+      "kv_snap_ms": 12.1,
+      "a520_ingest_wall_s": 287.05,
+      "a520_query_ms": 10.32,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "9048321"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 9.08,
+        "answer": "0"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 1,
+        "total": 1,
+        "decode_tps": 43.37,
+        "answer": "9048321"
+      },
+      "rss_gb": 4.32,
+      "hwm_gb": 4.41
+    },
+    "niah_multivalue": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 287.02,
+      "prefill_tps": 456.7,
+      "n_rebases": 3,
+      "rebase_s": 0.386,
+      "kv_snap_ms": 12.3,
+      "a520_ingest_wall_s": 287.39,
+      "a520_query_ms": 7.95,
+      "a520_hops": 1,
+      "a520_chunks": 10,
+      "expected": [
+        "1748293",
+        "4920185",
+        "6381947",
+        "8259401"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 4,
+        "decode_tps": 40.9,
+        "answer": "I have reviewed the text you provided. However, the text you provided is a long passage discussing software architecture principles related to separating policy from mechanism, and"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 4,
+        "total": 4,
+        "decode_tps": 64.18,
+        "answer": "The special magic numbers for obsidian-ridge mentioned in the provided text are:\n\n1. **1748293**\n2. **4920185**\n3. **6381947**\n4. **8259401**"
+      },
+      "rss_gb": 4.35,
+      "hwm_gb": 4.42
+    },
+    "niah_multiquery": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "prefill_s": 286.64,
+      "prefill_tps": 457.3,
+      "n_rebases": 3,
+      "rebase_s": 0.386,
+      "kv_snap_ms": 12.7,
+      "a520_ingest_wall_s": 287.02,
+      "a520_query_ms": 13.66,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "2841930",
+        "5193042",
+        "7639128",
+        "9412875"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 4,
+        "decode_tps": 47.12,
+        "answer": "I have reviewed the text you provided, but **none of the special magic numbers for emerald-spire, quartz-valley, granite-beacon, and velvet-canyon were mentioned.**\n\nThe text provi"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 4,
+        "total": 4,
+        "decode_tps": 53.0,
+        "answer": "The special magic numbers mentioned for the specified entities are:\n\n* **emerald-spire:** 2841930\n* **quartz-valley:** 5193042\n* **granite-beacon:** 7639128\n* **velvet-canyon:** 94"
+      },
+      "rss_gb": 4.34,
+      "hwm_gb": 4.42
+    },
+    "vt_multihop": {
+      "category": "multihop_tracing",
+      "tokens": 131072,
+      "prefill_s": 287.31,
+      "prefill_tps": 456.2,
+      "n_rebases": 3,
+      "rebase_s": 0.387,
+      "kv_snap_ms": 12.3,
+      "a520_ingest_wall_s": 287.55,
+      "a520_query_ms": 9.76,
+      "a520_hops": 1,
+      "a520_chunks": 8,
+      "expected": [
+        "KXP",
+        "MQR",
+        "TZV",
+        "BWN"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 4,
+        "decode_tps": 42.52,
+        "answer": "I have analyzed the text you provided.\n\nThe text consists entirely of descriptive sentences about the weather (\"The grass is green. The sky is blue. The sun is yellow.\") and repeat"
+      },
+      "a520_recall": {
+        "score": 0.25,
+        "hits": 1,
+        "total": 4,
+        "decode_tps": 43.48,
+        "answer": "The variable assigned the value 74921 is:\n\n* **KXP**"
+      },
+      "rss_gb": 4.37,
+      "hwm_gb": 4.44
+    },
+    "cwe_aggregation": {
+      "category": "aggregation",
+      "tokens": 131072,
+      "prefill_s": 286.77,
+      "prefill_tps": 457.1,
+      "n_rebases": 3,
+      "rebase_s": 0.388,
+      "kv_snap_ms": 12.9,
+      "a520_ingest_wall_s": 287.06,
+      "a520_query_ms": 8.21,
+      "a520_hops": 1,
+      "a520_chunks": 10,
+      "expected": [
+        "albatross",
+        "beryllium",
+        "catamaran",
+        "dandelion",
+        "equinox",
+        "flamingos",
+        "gondolier",
+        "harmonica",
+        "iguanodon",
+        "jackknife"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 10,
+        "decode_tps": 47.27,
+        "answer": "Based on the provided list, the \"words\" are the strings themselves. Since the list is a sequence of these strings, the most frequent items are the individual strings that appear mo"
+      },
+      "a520_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 10,
+        "decode_tps": 50.83,
+        "answer": "Based on the provided context, here are the 10 most common words (based on their frequency in the provided list):\n\n1. **rareword09934** (Appears first)\n2. **rareword25391**\n3. **ra"
+      },
+      "rss_gb": 4.37,
+      "hwm_gb": 4.47
+    },
+    "qa_multihop": {
+      "category": "qa",
+      "tokens": 131072,
+      "prefill_s": 286.64,
+      "prefill_tps": 457.3,
+      "n_rebases": 3,
+      "rebase_s": 0.385,
+      "kv_snap_ms": 17.2,
+      "a520_ingest_wall_s": 287.0,
+      "a520_query_ms": 17.21,
+      "a520_hops": 2,
+      "a520_chunks": 10,
+      "expected": [
+        "Aurelia Fjord"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "total": 1,
+        "decode_tps": 12.98,
+        "answer": "Kepler Fjord"
+      },
+      "a520_recall": {
+        "score": 1.0,
+        "hits": 1,
+        "total": 1,
+        "decode_tps": 15.72,
+        "answer": "Aurelia Fjord"
+      },
+      "rss_gb": 4.37,
+      "hwm_gb": 4.49
+    }
+  },
+  "summary": {
+    "by_category": {
+      "retrieval": {
+        "no_recall_pct": 0.0,
+        "a520_recall_pct": 85.7
+      },
+      "multihop_tracing": {
+        "no_recall_pct": 0.0,
+        "a520_recall_pct": 25.0
+      },
+      "aggregation": {
+        "no_recall_pct": 0.0,
+        "a520_recall_pct": 0.0
+      },
+      "qa": {
+        "no_recall_pct": 0.0,
+        "a520_recall_pct": 100.0
+      }
+    },
+    "overall_no_recall_pct": 0.0,
+    "overall_a520_recall_pct": 72.5
+  }
+}

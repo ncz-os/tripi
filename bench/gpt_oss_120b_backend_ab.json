@@ -1,0 +1,22 @@
+{
+  "io_uring_direct": {
+    "pp512_tps": 30.617,
+    "pp512_std": 0.54,
+    "decode_geomean_tps": 4.965,
+    "decode_geomean_std": 0.015,
+    "expert_cache_hit_rate": 0.5967,
+    "io_stall_pct": 69.39,
+    "nvme_gb_per_token": 1.1064,
+    "peak_rss_gib": 18.947
+  },
+  "mmap_madvise": {
+    "pp512_tps": 3.256,
+    "pp512_std": 0.639,
+    "decode_geomean_tps": 0.62,
+    "decode_geomean_std": 0.029,
+    "expert_cache_hit_rate": 0.0,
+    "io_stall_pct": 0.0,
+    "nvme_gb_per_token": 0.0,
+    "peak_rss_gib": 27.756
+  }
+}

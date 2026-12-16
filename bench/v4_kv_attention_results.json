@@ -1,0 +1,98 @@
+{
+  "attention_sweep_ms": {
+    "f16_f16": {
+      "bytes_per_tok": 2048,
+      "contexts": {
+        "512": 0.592,
+        "2048": 1.318,
+        "8192": 2.462,
+        "16384": 5.256,
+        "32768": 11.198
+      }
+    },
+    "q8_f16": {
+      "bytes_per_tok": 1568,
+      "contexts": {
+        "512": 0.18,
+        "2048": 0.648,
+        "8192": 2.551,
+        "16384": 5.958,
+        "32768": 12.448
+      }
+    },
+    "q8_q8": {
+      "bytes_per_tok": 1088,
+      "contexts": {
+        "512": 0.204,
+        "2048": 0.696,
+        "8192": 2.711,
+        "16384": 5.442,
+        "32768": 10.881
+      }
+    },
+    "q8_q4": {
+      "bytes_per_tok": 832,
+      "contexts": {
+        "512": 0.187,
+        "2048": 0.727,
+        "8192": 2.848,
+        "16384": 5.676,
+        "32768": 11.371
+      }
+    },
+    "q4_q4": {
+      "bytes_per_tok": 576,
+      "contexts": {
+        "512": 0.193,
+        "2048": 0.761,
+        "8192": 2.979,
+        "16384": 5.926,
+        "32768": 11.889
+      }
+    }
+  },
+  "quality_eval": {
+    "model": "ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+    "n_tokens": 96,
+    "ref_f16_ppl": 17.1811,
+    "ref_seq_bytes": 9441280,
+    "modes": {
+      "q8_f16": {
+        "ppl": 17.0658,
+        "ppl_delta_pct": -0.6708,
+        "mean_kl": 0.005732,
+        "top1_match_rate": 0.9688,
+        "seq_bytes": 7229440,
+        "payload_reduction_pct": 23.43,
+        "parity_class": "FAIL"
+      },
+      "q8_q8": {
+        "ppl": 17.348,
+        "ppl_delta_pct": 0.9715,
+        "mean_kl": 0.006308,
+        "top1_match_rate": 0.9583,
+        "seq_bytes": 5017600,
+        "payload_reduction_pct": 46.85,
+        "parity_class": "FAIL"
+      },
+      "q8_q4": {
+        "ppl": 17.3788,
+        "ppl_delta_pct": 1.1512,
+        "mean_kl": 0.030692,
+        "top1_match_rate": 0.9479,
+        "seq_bytes": 3837952,
+        "payload_reduction_pct": 59.35,
+        "parity_class": "FAIL"
+      },
+      "q4_q4": {
+        "ppl": 26.0436,
+        "ppl_delta_pct": 51.5832,
+        "mean_kl": 0.503372,
+        "top1_match_rate": 0.6146,
+        "seq_bytes": 2658304,
+        "payload_reduction_pct": 71.84,
+        "parity_class": "FAIL"
+      }
+    }
+  }
+}

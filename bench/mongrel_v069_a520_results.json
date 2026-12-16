@@ -1,0 +1,172 @@
+{
+  "timestamp": "2026-12-14T04:15:00Z",
+  "board": "Orange Pi 6 Plus (orange-pi-6-plus, CIX P1 / CD8180, Cortex-A520 cpu2..4 pinned)",
+  "mongreldb_version": "0.69.0",
+  "library": "build/libtripi_recall.so (dlopen libmongreldb.so v0.69.0, Global Index v8 lazy Sparse/FM, LZ4 .sr checkpoint, single-retriever fast path)",
+  "scales": {
+    "32k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 0.143,
+        "ingest_with_checkpoint_ch_s": 9571.1,
+        "query_p50_ms": 0.739,
+        "query_p95_ms": 0.811,
+        "cold_reopen_first_query_ms": 41.69,
+        "disk_mb": 0.42,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_sparse_list",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 0.151,
+        "ingest_with_checkpoint_ch_s": 9040.3,
+        "query_p50_ms": 0.738,
+        "query_p95_ms": 0.912,
+        "cold_reopen_first_query_ms": 41.67,
+        "disk_mb": 0.42,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 0.249,
+        "ingest_with_checkpoint_ch_s": 5485.7,
+        "query_p50_ms": 0.984,
+        "query_p95_ms": 1.066,
+        "cold_reopen_first_query_ms": 87.48,
+        "disk_mb": 0.6,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_hybrid_ann",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 1.177,
+        "ingest_with_checkpoint_ch_s": 1160.1,
+        "query_p50_ms": 1.425,
+        "query_p95_ms": 1.508,
+        "cold_reopen_first_query_ms": 92.04,
+        "disk_mb": 1.15,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ],
+    "128k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 0.557,
+        "ingest_with_checkpoint_ch_s": 9798.3,
+        "query_p50_ms": 1.093,
+        "query_p95_ms": 1.187,
+        "cold_reopen_first_query_ms": 103.1,
+        "disk_mb": 1.59,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_sparse_list",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 0.591,
+        "ingest_with_checkpoint_ch_s": 9232.8,
+        "query_p50_ms": 1.082,
+        "query_p95_ms": 1.211,
+        "cold_reopen_first_query_ms": 104.44,
+        "disk_mb": 1.59,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 1.023,
+        "ingest_with_checkpoint_ch_s": 5335.7,
+        "query_p50_ms": 0.673,
+        "query_p95_ms": 0.749,
+        "cold_reopen_first_query_ms": 294.98,
+        "disk_mb": 2.33,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_hybrid_ann",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 5.673,
+        "ingest_with_checkpoint_ch_s": 962.4,
+        "query_p50_ms": 1.703,
+        "query_p95_ms": 1.855,
+        "cold_reopen_first_query_ms": 294.25,
+        "disk_mb": 4.52,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ],
+    "512k": [
+      {
+        "backend": "mongreldb_c_sparse_flat",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 2.356,
+        "ingest_with_checkpoint_ch_s": 9270.4,
+        "query_p50_ms": 0.761,
+        "query_p95_ms": 0.817,
+        "cold_reopen_first_query_ms": 358.62,
+        "disk_mb": 6.23,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_sparse_list",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 2.528,
+        "ingest_with_checkpoint_ch_s": 8641.6,
+        "query_p50_ms": 0.736,
+        "query_p95_ms": 0.959,
+        "cold_reopen_first_query_ms": 361.55,
+        "disk_mb": 6.23,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      },
+      {
+        "backend": "mongreldb_c_fm_sparse",
+        "a520_affinity": [2, 3, 4],
+        "ingest_with_checkpoint_s": 4.803,
+        "ingest_with_checkpoint_ch_s": 4548.1,
+        "query_p50_ms": 0.671,
+        "query_p95_ms": 0.713,
+        "cold_reopen_first_query_ms": 1239.86,
+        "disk_mb": 9.25,
+        "wal_bytes": 62,
+        "recall_at_2": "6/6"
+      }
+    ]
+  },
+  "semantic_paraphrase": {
+    "mongrel_hybrid_semantic_recall": "2/3",
+    "mongrel_hybrid_avg_ms": 1.935
+  },
+  "live_gemma4_32k_bounded_kv_recall": {
+    "cache": "gemma4-e2b-npu-q4t-hgsq0",
+    "global_kv_window": 2048,
+    "global_kv_sinks": 64,
+    "logical_tmax": 1048576,
+    "resident_kv_1m_mib": 19.12,
+    "cold_ttft_s": 73.76,
+    "cold_prefill_tps": 444.6,
+    "cold_prefill_needles_tps": 449.1,
+    "warm_ttft_s": 0.214,
+    "warm_prefix_hit": 32853,
+    "plain_m1_tps": 27.1,
+    "spec_code_tps": 48.94,
+    "spec_prose_tps": 37.52,
+    "spec_gmean_tps": 42.85,
+    "rope_rebase_ms": 128.98,
+    "a520_avg_ingest_chunk_ms": 0.061,
+    "a520_avg_query_ms": 1.988,
+    "needle_32k_bounded_no_recall": "0/3",
+    "needle_32k_a520_prompt_recall": "3/3",
+    "needle_32k_a520_kv_recall": "3/3"
+  }
+}

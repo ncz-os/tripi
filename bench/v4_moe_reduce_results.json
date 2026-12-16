@@ -1,0 +1,83 @@
+[
+  {
+    "model": "LFM2-8B-A1B-Q4_K_M.gguf",
+    "layer_small_m": {
+      "det_0": {
+        "unique_hashes": 1000,
+        "median_ms": 2.3289,
+        "p90_ms": 2.3741
+      },
+      "det_1": {
+        "unique_hashes": 1,
+        "median_ms": 2.3302,
+        "p90_ms": 2.3683
+      }
+    },
+    "e2e_verify_m5": {
+      "det_0": {
+        "median_ms": 61.246,
+        "verify_tok_s": 81.64,
+        "unique_argmax_hashes": 7
+      },
+      "det_1": {
+        "median_ms": 60.63,
+        "verify_tok_s": 82.47,
+        "unique_argmax_hashes": 1
+      }
+    }
+  },
+  {
+    "model": "SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf",
+    "layer_small_m": {
+      "det_0": {
+        "unique_hashes": 1000,
+        "median_ms": 1.8624,
+        "p90_ms": 1.883
+      },
+      "det_1": {
+        "unique_hashes": 1,
+        "median_ms": 1.8329,
+        "p90_ms": 1.8576
+      }
+    },
+    "e2e_verify_m5": {
+      "det_0": {
+        "median_ms": 129.919,
+        "verify_tok_s": 38.49,
+        "unique_argmax_hashes": 2
+      },
+      "det_1": {
+        "median_ms": 129.458,
+        "verify_tok_s": 38.62,
+        "unique_argmax_hashes": 1
+      }
+    }
+  },
+  {
+    "model": "Qwen3-30B-A3B-Q4_K_M.gguf",
+    "layer_small_m": {
+      "det_0": {
+        "unique_hashes": 1000,
+        "median_ms": 2.1848,
+        "p90_ms": 2.219
+      },
+      "det_1": {
+        "unique_hashes": 1,
+        "median_ms": 2.1868,
+        "p90_ms": 2.2136
+      }
+    },
+    "e2e_verify_m5": {
+      "det_0": {
+        "median_ms": 99.924,
+        "verify_tok_s": 50.04,
+        "unique_argmax_hashes": 2
+      },
+      "det_1": {
+        "median_ms": 97.297,
+        "verify_tok_s": 51.39,
+        "unique_argmax_hashes": 1
+      }
+    }
+  }
+]

@@ -1,0 +1,21 @@
+# Build artifacts & compiled binaries
+build/
+dist/
+*.o
+*.so
+*.spv
+
+# Optional local vendor binaries & model caches
+vendor/
+tripi_packed/
+*.gguf
+*.npz
+*.bin
+*.tnpu
+*.tstream
+
+# Logs, local env & OS metadata
+*.log
+.env
+.env.*
+.DS_Store

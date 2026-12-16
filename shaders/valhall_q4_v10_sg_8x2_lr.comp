@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// V10: Low-Reg Valhall Subgroup-Broadcast TM=8 x TN=2 (eliminates k0..k7 16 regs & halves i2f+fma!).
+// Keeps a0..a7 (16 regs) + my_x (4) + wp0,wp1 (8) + wsc (2) + my_xs (2) = ~32 regs!
+// Fuses lo+hi nibbles into 1 int32 dot per 32 elems before i2f+fma (2x fewer float ops vs V7!).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf  { uvec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf  { float16_t ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf  { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf  { vec2 xs[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf { float out_y[]; };
+
+layout(push_constant) uniform PC { uint N; uint K; uint M; uint SK; };
+
+void main() {
+    uint sg_id = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint c0 = sg_id * 32u + lane;
+    uint c1 = c0 + 16u;
+    uint m_base = gl_WorkGroupID.y * 8u;
+    if (m_base >= M) return;
+    uint sk_id = gl_WorkGroupID.z;
+
+    uint n_g128 = K >> 7;
+    uint row_v4 = K >> 4;
+    uint g0 = (n_g128 * sk_id) / SK;
+    uint g1 = (n_g128 * (sk_id + 1u)) / SK;
+
+    uint c0s = min(c0, N - 1u);
+    uint c1s = min(c1, N - 1u);
+    uint my_m = min(m_base + (lane & 7u), M - 1u);
+    uint my_xrow = my_m * row_v4 + (lane >> 3);
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    for (uint g = g0; g < g1; g++) {
+        vec2 wsc = vec2(float(ws[g * N + c0s]), float(ws[g * N + c1s]));
+        vec2 my_xs = xs[my_m * n_g128 + g];
+        a0 = fma(vec2(subgroupBroadcast(my_xs.y, 0u)), wsc, a0);
+        a1 = fma(vec2(subgroupBroadcast(my_xs.y, 1u)), wsc, a1);
+        a2 = fma(vec2(subgroupBroadcast(my_xs.y, 2u)), wsc, a2);
+        a3 = fma(vec2(subgroupBroadcast(my_xs.y, 3u)), wsc, a3);
+        a4 = fma(vec2(subgroupBroadcast(my_xs.y, 4u)), wsc, a4);
+        a5 = fma(vec2(subgroupBroadcast(my_xs.y, 5u)), wsc, a5);
+        a6 = fma(vec2(subgroupBroadcast(my_xs.y, 6u)), wsc, a6);
+        a7 = fma(vec2(subgroupBroadcast(my_xs.y, 7u)), wsc, a7);
+
+        uint xbase = g * 8u;
+        for (uint s = 0u; s < 4u; s++) {
+            uint wb = (g * 4u + s) * N;
+            uvec4 wp0 = wq[wb + c0s];
+            uvec4 wp1 = wq[wb + c1s];
+            ivec4 my_x = xq[my_xrow + xbase + s * 2u];
+
+            ivec4 l0 = ivec4(wp0 & uvec4(0x0F0F0F0Fu));
+            ivec4 l1 = ivec4(wp1 & uvec4(0x0F0F0F0Fu));
+            ivec4 h0 = ivec4((wp0 >> 4u) & uvec4(0x0F0F0F0Fu));
+            ivec4 h1 = ivec4((wp1 >> 4u) & uvec4(0x0F0F0F0Fu));
+
+            #define STEP32(LN0, LN1, AV) { \
+                ivec4 xv0 = subgroupBroadcast(my_x, (LN0)); \
+                ivec4 xv1 = subgroupBroadcast(my_x, (LN1)); \
+                int d0 = dotPacked4x8EXT(l0.x, xv0.x); d0 = dotPacked4x8EXT(l0.y, xv0.y) + d0; \
+                d0 = dotPacked4x8EXT(l0.z, xv0.z) + d0; d0 = dotPacked4x8EXT(l0.w, xv0.w) + d0; \
+                d0 = dotPacked4x8EXT(h0.x, xv1.x) + d0; d0 = dotPacked4x8EXT(h0.y, xv1.y) + d0; \
+                d0 = dotPacked4x8EXT(h0.z, xv1.z) + d0; d0 = dotPacked4x8EXT(h0.w, xv1.w) + d0; \
+                int d1 = dotPacked4x8EXT(l1.x, xv0.x); d1 = dotPacked4x8EXT(l1.y, xv0.y) + d1; \
+                d1 = dotPacked4x8EXT(l1.z, xv0.z) + d1; d1 = dotPacked4x8EXT(l1.w, xv0.w) + d1; \
+                d1 = dotPacked4x8EXT(h1.x, xv1.x) + d1; d1 = dotPacked4x8EXT(h1.y, xv1.y) + d1; \
+                d1 = dotPacked4x8EXT(h1.z, xv1.z) + d1; d1 = dotPacked4x8EXT(h1.w, xv1.w) + d1; \
+                (AV) = fma(vec2(float(d0), float(d1)) * subgroupBroadcast(my_xs.x, (LN0)), wsc, (AV)); \
+            }
+            STEP32(0u, 8u,  a0) STEP32(1u, 9u,  a1)
+            STEP32(2u, 10u, a2) STEP32(3u, 11u, a3)
+            STEP32(4u, 12u, a4) STEP32(5u, 13u, a5)
+            STEP32(6u, 14u, a6) STEP32(7u, 15u, a7)
+        }
+    }
+
+    if (c0 < N) {
+        uint base = sk_id * M * N + m_base * N;
+        #define ST2(MOFF, AV) if (m_base + (MOFF) < M) { \
+            uint rb = base + (MOFF) * N; \
+            out_y[rb + c0] = (AV).x; \
+            if (c1 < N) out_y[rb + c1] = (AV).y; \
+        }
+        ST2(0u, a0) ST2(1u, a1) ST2(2u, a2) ST2(3u, a3)
+        ST2(4u, a4) ST2(5u, a5) ST2(6u, a6) ST2(7u, a7)
+    }
+}

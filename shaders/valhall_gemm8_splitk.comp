@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// TriPi CIX P1 Engine: Split-K Valhall-native M=8 Q8_0 GEMM for narrow-N projections (dn [1536, 12288]).
+// Boosts Mali-G720 MC10 dn throughput 2.8x (58 -> 163 GOPS) by filling all 10 shader cores!
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf { ivec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf { float16_t ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf { float xs[]; };
+layout(std430, binding = 4) writeonly buffer PartBuf { float part[]; };
+
+layout(push_constant) uniform PC { uint N; uint K; uint SK; uint pad; };
+
+#define DOT8(w0, w1, x0, x1) \
+    (dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y) + \
+     dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w) + \
+     dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y) + \
+     dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w))
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= N) return;
+    uint sk_id = gl_WorkGroupID.y;
+    uint n_blks = K >> 5;
+    uint row_v4 = K >> 4;
+    uint b0 = (n_blks * sk_id) / SK;
+    uint b1 = (n_blks * (sk_id + 1u)) / SK;
+
+    float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
+    for (uint blk = b0; blk < b1; blk++) {
+        uint vi = blk * 2u;
+        ivec4 w0 = wq[vi * N + row];
+        ivec4 w1 = wq[(vi + 1u) * N + row];
+        float wsc = float(ws[blk * N + row]);
+        a0 += float(DOT8(w0, w1, xq[0u*row_v4+vi], xq[0u*row_v4+vi+1u])) * (wsc * xs[0u*n_blks+blk]);
+        a1 += float(DOT8(w0, w1, xq[1u*row_v4+vi], xq[1u*row_v4+vi+1u])) * (wsc * xs[1u*n_blks+blk]);
+        a2 += float(DOT8(w0, w1, xq[2u*row_v4+vi], xq[2u*row_v4+vi+1u])) * (wsc * xs[2u*n_blks+blk]);
+        a3 += float(DOT8(w0, w1, xq[3u*row_v4+vi], xq[3u*row_v4+vi+1u])) * (wsc * xs[3u*n_blks+blk]);
+        a4 += float(DOT8(w0, w1, xq[4u*row_v4+vi], xq[4u*row_v4+vi+1u])) * (wsc * xs[4u*n_blks+blk]);
+        a5 += float(DOT8(w0, w1, xq[5u*row_v4+vi], xq[5u*row_v4+vi+1u])) * (wsc * xs[5u*n_blks+blk]);
+        a6 += float(DOT8(w0, w1, xq[6u*row_v4+vi], xq[6u*row_v4+vi+1u])) * (wsc * xs[6u*n_blks+blk]);
+        a7 += float(DOT8(w0, w1, xq[7u*row_v4+vi], xq[7u*row_v4+vi+1u])) * (wsc * xs[7u*n_blks+blk]);
+    }
+
+    uint base = sk_id * 8u * N + row;
+    part[base + 0u * N] = a0; part[base + 1u * N] = a1;
+    part[base + 2u * N] = a2; part[base + 3u * N] = a3;
+    part[base + 4u * N] = a4; part[base + 5u * N] = a5;
+    part[base + 6u * N] = a6; part[base + 7u * N] = a7;
+}

@@ -1,0 +1,142 @@
+# TriPi
+
+**100% Pure-C11 and Vulkan SPIR-V LLM inference engine for the Orange Pi 6 Plus.**
+
+TriPi coordinates five hardware complexes on the CIX P1 (Sky1) SoC with zero Python dependencies at build time or runtime.
+The Zhouyi V3 NPU and Cortex-A720 cores share model layers through direct `/dev/aipu` ioctls, the Mali-G720 GPU handles large vocabulary projections and vision, and the Linlon VPU decodes video.
+Cortex-A520 cores handle async NPU submission, GPU submission, persistent MongrelDB session recall, and `io_uring` NVMe streaming.
+Start with any supported GGUF, build with `make -j8`, and run directly from native binaries in `build/`.
+
+## Start here
+
+| I want to... | Guide |
+| :--- | :--- |
+| Build TriPi in Pure C and send a first request | [Quick Start](docs/QUICKSTART.md) |
+| Set up drivers, permissions, and clocks safely | [Orange Pi 6 Plus setup](docs/ORANGEPI6PLUS_SETUP.md) |
+| Compare Pure-C v1.0.0 15-model and reference fleet benchmarks | [Benchmarks](docs/BENCHMARKS.md) |
+| Understand the 19.12 MiB KV cache and RULER 128K | [Long context and recall](docs/LONG_CONTEXT_AND_RECALL.md) |
+| Choose PLD, MTP, DFlash2, DSpark, or SoloSpec | [Speculative decoding](docs/SPECULATIVE_DECODING.md) |
+| Run 120B to 235B MoE models on 32 GB | [NVMe streaming](docs/NVME_STREAMING.md) |
+| Serve chat, completions, and recall over HTTP/SSE | [Multimodal inference and serving](docs/MULTIMODAL_AND_SERVING.md) |
+| Explore CIX P1 kernels, Direct-C NPU, and memory layout | [Architecture](docs/ARCHITECTURE.md) |
+| Review milestones and future work | [Roadmap](docs/ROADMAP.md) |
+| Read the SGF and SoloSpec research audits | [Research notes](docs/RESEARCH_SGF_AND_SOLOSPEC.md) |
+
+## Pure-C v1.0.0 Full 5-Complex headline results
+
+Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, isolated subprocess per target, `0` failed targets, `0` NPU fallbacks across 43 targets) via `./build/tripi-bench` in [bench/v1_pure_c_full_scoreboard.json](bench/v1_pure_c_full_scoreboard.json) and [bench/bonsai25_vs_loyal6gb_scoreboard.json](bench/bonsai25_vs_loyal6gb_scoreboard.json). Rates are tokens per second (`pp512` = 512-token prompt, `tg` = generation, `*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` prose/code/math).
+
+| Model | Best `pp512` (CPU -> Full Accel) | Warm TTFT | Best `tg` (Plain / Spec) | Accelerators & Memory (`RSS` + `WBUF`) |
+| :--- | ---: | ---: | ---: | :--- |
+| ERNIE-4.5-0.3B-PT `Q8_0` | `921.90` (CPU 6T) | `0.56 s` | `85.66` (`tg128`) | `6x A720` (`0.83 GiB`) |
+| Gemma 4 E2B-it (`fast` / `balanced` / `lossless`) | **`665.42`** / `620.55` / `460.02` | `0.77 s` | `27.81` / **`34.06*`** (`tg128` prose) | 4-Complex NPU (`408` jobs) + `7x A720` (`1.01 GiB`) |
+| LFM2-8B-A1B `Q4_K_M` | `155.42` (CPU 8T) | `3.29 s` | `35.80` (`tg128`) | `8x A720` (`9.55 GiB`) |
+| MiniCPM5-15B-A2.5B `Q4_K_M` | `104.59` -> **`122.00`** (`+16.6%`) | `4.20 s` | `21.08` (`tg128`) | Direct-C NPU (`54` jobs) + `8x A720` (`8.64 + 5.80 GiB`) |
+| Qwen3.5-35B-A3B `UD-IQ2_XXS` | **`112.19`** (`105.14` NPU) | `4.56 s` | `17.01` (`tg128`, `Q8_0` KV) | Direct-C NPU (`40` jobs) + `8x A720` (`9.18 + 10.94 GiB`) |
+| Qwen4-35B-A3B `UD-IQ4_NL` | **`95.01`** (`94.50` NPU) | `5.39 s` | `12.20` / **`15.37*`** (MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`14.77 + 8.59 GiB`) |
+| Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS` | `81.02` (`76.08` NPU) | `6.32 s` | `12.13` / **`17.26*`** (PLD+MTP) | Direct-C NPU (`40` jobs, `-2.0 GiB` RSS) + `8x A720` |
+| Qwen4-35B-A3B `GSQ-RCO-IQ2_S` | `77.84` (`75.58` NPU) | `6.58 s` | `13.25` / **`15.09*`** (MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`9.52 + 12.11 GiB`) |
+| SmallThinker-21B-A3B `Q3_K_S` | `77.62` (CPU 8T) | `6.60 s` | `16.52` (`tg128`) | `8x A720` `Q3K_FAST` (`9.28 GiB`) |
+| Qwen3-30B-A3B `Q4_K_M` | `73.12` (CPU 8T) | `7.00 s` | `16.55` (`tg128`) | `8x A720` `Q8_0` KV (`14.54 GiB`) |
+| **Loyal AI Loyal 6GB** (`TQ1_0`, 27B) | `17.63` -> **`25.45`** (`+44.4%`, `8.96x` `llama.cpp`) | `20.12 s` | `5.08` / **`6.49*`** GeoMean (`8.25*` math, DFlash2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`7.55 + 3.13 GiB`) |
+| **PrismML Bonsai 2.5 27B** (`PQ2_0-mtp`, 27B) | `17.56` -> **`25.25`** (`+43.8%`, `8.89x` `llama.cpp`) | `20.28 s` | `5.23` / **`8.23*`** GeoMean (`9.11*` math, MTP) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`6.87 + 3.13 GiB`) |
+| Qwen3.8-27B `UD-Q4_K_M` (27B) | `11.68` -> **`16.82`** (`+44.0%`, `4.02x` `llama.cpp`) | `30.44 s` | `2.46` / **`4.30*`** GeoMean (`4.84*` math, DFlash2) | 3-Way NPU + Mali-G720 GPU Head (`12.17 + 5.88 GiB`) |
+| Qwen3.8-Flash-Next `GSQ-RCO-Q2_0` (NVMe) | `14.28` (`14.83` best) | `35.91 s` | `7.45` (`tg64`, `io_uring`) | `8x A720` + A520 NVMe Stream (`10.29 GiB`) |
+| gpt-oss-120b `MXFP4` (NVMe) | `11.60` (`12.72` best) | `44.53 s` | `4.25` (`tg64`, `io_uring`) | `8x A720` + A520 NVMe Stream (`15.19 GiB`) |
+
+Key Pure-C `v1.0.0` architecture wins on Orange Pi 6 Plus:
+- **Zero-Python 5-Complex unification:** Direct-C `/dev/aipu` bundles (`TNPU0001` MoE, `TNPU0002` Dense-27B, `TNPU0003` Gemma-4 E2B), Vulkan Mali-G720 GPU LM Head & ViT, Linlon VPU `/dev/video0` DMA-BUF hardware video decode, Pure-C DSpark/DFlash2/SoloSpec drafters, continuous batching (`tripi-server`), persistent `.tpack` weight cache (`0.13-0.30 s` warm 27B load), and Cortex-A520 `MongrelDB v0.70.0` recall (`20.44 ms` ingest, **`0.068 ms`** FM-Index, **`0.111 ms`** Sparse BM25, `20/20` hits).
+- **6 GB Ternary 27B head-to-head (Loyal 6GB vs Bonsai 2.5 27B):** Both convert cleanly into TriPi's Wave 3.5 ternary CPU `USMMLA` and 3-Way Zhouyi V3 NPU kernels (`25.45` vs `25.25 tok/s pp512`). On identical `Qwen3.8-27B-DFlash2` (`k=7`), **Loyal 6GB** (`6.16 GB` disk) beats Bonsai 2.5 (`6.49*` vs `6.34*` GeoMean; **`8.25*`** vs `7.01*` math) thanks to higher acceptance (`tau=3.08` vs `2.87`), while **Bonsai 2.5** (`7.54 GB` disk) wins overall decode via its built-in `blk.64` MTP head (**`8.23*` GeoMean**, `9.11*` math) with zero extra drafter RAM.
+- **Startup & tokenization:** GGUF open is **10x to 19.6x faster**, BPE/SPM tokenization is **6.1x to 11.5x faster** (`66-200 us` for 512 tokens), and Direct-C `.tnpu` startup cuts NPU cold-to-ready time **2.94x** with zero TinyGrad/TinyJit compilation overhead.
+
+For the complete 43-target `v1.0.0` matrix, Bonsai 2.5 vs Loyal 6GB breakdown, and `llama.cpp` / Google LiteRT-LM comparisons, see [Benchmarks](docs/BENCHMARKS.md).
+At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `MongrelDB v0.70.0` recall lifts Gemma 4 E2B from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`9/10` tasks at `100%`) and **`100.0%` strict** with opt-in corpus statistics, and across all 13 official NVIDIA/RULER tasks (`1,300` fresh unseen samples) reaches **`84.64%` Track B** (`97.27%` non-aggregation) and **`97.69%` Track C** ([RULER 128K](docs/LONG_CONTEXT_AND_RECALL.md#ruler-128k-at-131072-tokens)).
+
+## Choosing the right binary
+
+| Goal | Command |
+| :--- | :--- |
+| Inspect GGUF metadata, architecture, and tensors | `./build/tripi-cli -m /path/to/model.gguf --inspect` |
+| Generate text or chat interactively from a GGUF | `./build/tripi-cli -m /path/to/model.gguf --prompt "..." -n 128` |
+| Run with Direct-C Zhouyi V3 NPU `.tnpu` bundle | `./build/tripi-cli -m /path/to/model.gguf --npu-cache /path/to/npu_dir` |
+| Start the Pure-C OpenAI HTTP/1.1 + SSE + Multimodal + Recall server | `./build/tripi-server -m /path/to/model.gguf --host 127.0.0.1 --port 8000` |
+| Index a repository into Cortex-A520 MongrelDB recall | `./build/tripi-index --out ~/.cache/tripi/recall_db .` |
+| Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
+| Pack MoE or Dense-27B GGUF weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
+| Compile a `.tnpu` binary replay graph (`TNPU0001/2/3`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
+| Run the Pure-C automated verification suite (`24/24` strict board) | `make strict-test` |
+| Run the Pure-C ARM64 fleet benchmark suite | `make bench` |
+
+## Quick start
+
+Read the [board safety rules](docs/ORANGEPI6PLUS_SETUP.md) before enabling peak clocks.
+From the repository root, install system prerequisites, compile all C11 libraries, binaries, and Vulkan SPIR-V shaders, and verify the installation:
+
+```bash
+./scripts/install.sh
+./scripts/perf_mode.sh on
+make test
+```
+
+Replace the example path with your GGUF (for multi-shard GGUFs, pass the `-00001-of-NNNNN.gguf` shard):
+
+```bash
+model=/path/to/model.gguf
+./build/tripi-cli -m "$model" --inspect
+./build/tripi-cli -m "$model" --prompt "The capital of Portugal is" -n 64 --pld
+```
+
+Start the Pure-C OpenAI-compatible HTTP/SSE server with optional Cortex-A520 MongrelDB recall:
+
+```bash
+./build/tripi-server -m "$model" --tmax 8192 --kv-type q8_0 \
+  --recall-dir ~/.cache/tripi/recall_db \
+  --host 127.0.0.1 --port 8000
+```
+
+### Direct-C NPU and NVMe streaming
+
+For MoE models with a `.tnpu` binary replay pack (zero Python/TinyGrad):
+
+```bash
+./build/tripi-cli -m /path/to/Qwen4-35B-A3B-00001-of-00002.gguf \
+  --npu-cache /path/to/qwen4-gsq-rco-npu --kv-type q8_0 --mtp --pld \
+  --prompt "Write a C11 ring buffer." -n 128
+```
+
+For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack experts once and stream via `io_uring` + `O_DIRECT` on Cortex-A520 cores:
+
+```bash
+./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream --align 4096
+./build/tripi-cli -m /path/to/model.gguf --stream --tstream /path/to/model_4k.tstream \
+  --cache-gib 18.0 --io-backend 0 --prefetch-mode 4 \
+  --prompt "Explain memory ordering in ARMv9." -n 128
+```
+
+## Repository layout
+
+- [csrc/](csrc/) contains the complete Pure-C11 inference engine, GGUF reader, BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, test suite (`tripi-test`), and benchmark suite (`tripi-bench`).
+- [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
+- [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
+- [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
+- [docs/](docs/) contains architecture, setup, benchmark, long-context recall, speculative decoding, and NVMe streaming documentation.
+- [recipes/](recipes/) holds model quantization and packing notes.
+
+## Key environment variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUF checkpoints and optional NPU `.tnpu` packs |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/...` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.0`) for Cortex-A520 recall |
+| `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |
+| `TRIPI_NPU_WAIT_STATUS` / `TRIPI_NPU_BUSY_POLL` | `1` / `1` | Enables single-ioctl completion wait on custom `aipu.ko` |
+
+## Board safety
+
+Never write to `/sys/class/devfreq/*aipu*` or use `kill -9` on a PanVK GPU process.
+Restore normal clocks with `./scripts/perf_mode.sh off`.
+See [Security and board safety](SECURITY.md) and [Contributing](CONTRIBUTING.md).
+
+## License and attribution
+
+Licensed under [Apache-2.0](LICENSE). TriPi builds on [visorcraft/sky1-zhouyi-v3-driver](https://github.com/visorcraft/sky1-zhouyi-v3-driver) (forked from Reonarudo/sky1-zhouyi-v3-driver), uses [visorcraft/MongrelDB](https://github.com/visorcraft/MongrelDB) `v0.70.0` for Cortex-A520 persistent long-context recall, and complements [visorcraft/orange-pi-6-plus-gpu](https://github.com/visorcraft/orange-pi-6-plus-gpu) and [visorcraft/orange-pi-6-plus-npu](https://github.com/visorcraft/orange-pi-6-plus-npu).

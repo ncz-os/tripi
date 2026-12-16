@@ -1,0 +1,10 @@
+{
+  "name": "rco_v1_pgpp",
+  "default": "q4t",
+  "head": "q4t",
+  "ple": "q8",
+  "by_linear": {
+    "pg": "q8",
+    "pp": "q8"
+  }
+}

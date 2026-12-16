@@ -1,0 +1,55 @@
+{
+  "embed_model": "ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+  "fingerprint": "gguf-embed:e71c3c748051413d:d256:prms_mean",
+  "embed_dim": 256,
+  "load_s": 0.328,
+  "ingest_5docs_ms": 2420.6,
+  "sparse_hits": "3/4",
+  "hybrid_hits": "4/4",
+  "cases": [
+    {
+      "query": "How do we keep the silicon from getting too hot?",
+      "kind": "paraphrase",
+      "expected": "adjust_fan_rpm",
+      "sparse_hit": false,
+      "hybrid_hit": true,
+      "sparse_top1": "[file: nvme_quarantine.c:L1-L14]",
+      "hybrid_top1": "[file: nvme_quarantine.c:L1-L14]",
+      "sparse_ms": 8.11,
+      "hybrid_ms": 100.06
+    },
+    {
+      "query": "How are incoming API credentials checked for validity?",
+      "kind": "paraphrase",
+      "expected": "verify_bearer_token",
+      "sparse_hit": true,
+      "hybrid_hit": true,
+      "sparse_top1": "[file: auth_jwt.py:L1-L12]",
+      "hybrid_top1": "[file: auth_jwt.py:L1-L12]",
+      "sparse_ms": 8.97,
+      "hybrid_ms": 120.46
+    },
+    {
+      "query": "Where is v2_kv_phys_pos implemented?",
+      "kind": "exact_symbol",
+      "expected": "v2_kv_phys_pos",
+      "sparse_hit": true,
+      "hybrid_hit": true,
+      "sparse_top1": "[file: kv_ring.c:L1-L14]",
+      "hybrid_top1": "[file: kv_ring.c:L1-L14]",
+      "sparse_ms": 1.97,
+      "hybrid_ms": 83.83
+    },
+    {
+      "query": "Where is pick_victim_slot_locked defined?",
+      "kind": "exact_symbol",
+      "expected": "pick_victim_slot_locked",
+      "sparse_hit": true,
+      "hybrid_hit": true,
+      "sparse_top1": "[file: nvme_quarantine.c:L1-L14]",
+      "hybrid_top1": "[file: nvme_quarantine.c:L1-L14]",
+      "sparse_ms": 2.13,
+      "hybrid_ms": 91.43
+    }
+  ]
+}

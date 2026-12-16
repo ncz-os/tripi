@@ -1,0 +1,206 @@
+{
+  "model": "Qwen3.8-27B-UD-Q4_K_M",
+  "quant": "UD-Q4_K_M (16.56 GB, 4.125 bpw q4t NPU shard)",
+  "hardware": "Orange Pi 6 Plus (CIX P1 / Sky1 CD8180, 32 GB)",
+  "tripi_3way_hetero_ngen64": {
+    "model": "qwen38",
+    "mode": "hetero",
+    "rss_gb": [
+      1.03,
+      1.03
+    ],
+    "sanity": {
+      "ids": [
+        760,
+        6511,
+        314,
+        32208,
+        369,
+        77916,
+        13,
+        248046
+      ],
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 2.44
+    },
+    "hetero_parity": {
+      "tok_cpu": 760,
+      "tok_het": 760,
+      "match": true,
+      "cos": 0.931575
+    },
+    "pp512": {
+      "tok_s": 17.18,
+      "sec": 29.806,
+      "all_s": [
+        29.828,
+        29.806
+      ],
+      "prof": {
+        "n": 8,
+        "m_geom": 8,
+        "attn_gdn_s": 0.2601,
+        "npu_attn_s": 0.0652,
+        "npu_ffn_s": 0.2438,
+        "cpu_ffn_s": 0.245,
+        "both_wall_s": 0.2718,
+        "merge_s": 0.0042
+      }
+    },
+    "verify_ms": {
+      "1": 440.6,
+      "2": 445.1,
+      "3": 474.1,
+      "4": 471.5,
+      "6": 521.4,
+      "8": 612.1
+    },
+    "plain": {
+      "per_prompt_tps": {
+        "code": 2.45,
+        "prose": 2.46,
+        "math": 2.45
+      },
+      "geomean_tps": 2.46
+    },
+    "mtp": {
+      "k1": {
+        "geomean_tps": 3.98,
+        "mean_tau": 1.91,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 4.1,
+          "prose": 3.85,
+          "math": 3.98
+        }
+      },
+      "k2": {
+        "geomean_tps": 4.88,
+        "mean_tau": 2.67,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 5.21,
+          "prose": 4.6,
+          "math": 4.84
+        }
+      },
+      "k3": {
+        "geomean_tps": 5.55,
+        "mean_tau": 3.23,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 6.07,
+          "prose": 4.93,
+          "math": 5.7
+        }
+      }
+    },
+    "dflash2": {
+      "k3": {
+        "geomean_tps": 6.12,
+        "mean_tau": 3.17,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 6.79,
+          "prose": 5.56,
+          "math": 6.06
+        }
+      },
+      "k5": {
+        "geomean_tps": 6.77,
+        "mean_tau": 3.8,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 7.56,
+          "prose": 6.21,
+          "math": 6.61
+        }
+      },
+      "k7": {
+        "geomean_tps": 7.17,
+        "mean_tau": 4.39,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 8.77,
+          "prose": 6.1,
+          "math": 6.9
+        }
+      }
+    },
+    "vision": {
+      "n_vis_tokens": 49,
+      "vit_gpu_active": true,
+      "vit_encode_ms": 347.9,
+      "prefill_mm_ms": 6963.7,
+      "vpu": {
+        "device": "/dev/video0 (amvx Linlon VPU)",
+        "pixfmt": "RGBM",
+        "cold_decode_ms": 23.79,
+        "prep_ms": 1.27,
+        "vit_vpu_encode_ms": 585.2,
+        "n_vis_tokens": 49
+      },
+      "answer": "The image features a yellow circle on a blue background, with a green rectangle at the bottom.<|im_end|>"
+    },
+    "rss_gb_end": [
+      14.48,
+      15.67
+    ]
+  },
+  "tripi_cpu_only_8t": {
+    "model": "qwen38",
+    "mode": "cpu",
+    "rss_gb": [
+      0.29,
+      0.29
+    ],
+    "sanity": {
+      "ids": [
+        760,
+        6511,
+        314,
+        32208,
+        369,
+        77916,
+        13,
+        248046
+      ],
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 1.22
+    },
+    "pp512": {
+      "tok_s": 11.41,
+      "sec": 44.874,
+      "all_s": [
+        44.976,
+        44.874
+      ]
+    },
+    "verify_ms": {
+      "1": 428.8,
+      "2": 496.1,
+      "3": 577.0,
+      "4": 570.1,
+      "6": 661.7,
+      "8": 787.4
+    },
+    "plain": {
+      "per_prompt_tps": {
+        "code": 2.46,
+        "prose": 2.44,
+        "math": 2.45
+      },
+      "geomean_tps": 2.45
+    },
+    "rss_gb_end": [
+      15.08,
+      15.08
+    ]
+  },
+  "llama_cpp_baseline_8t": {
+    "note": "Stock llama-bench (-t 8 -dev none -ngl 0 --repack 0 -p 512 -n 64 -r 2)",
+    "pp512_tok_s": 4.18,
+    "pp512_sec": 122.37,
+    "tg64_tok_s": 2.41
+  }
+}

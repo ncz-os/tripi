@@ -1,0 +1,134 @@
+{
+  "qwen4_gsq_ladder0": {
+    "model": "qwen4_gsq",
+    "slot_ladder": "0",
+    "pp512_tok_s": 72.29,
+    "pp512_s": 7.083,
+    "all_tok_s": [
+      60.51,
+      72.29,
+      77.13
+    ],
+    "last_tok": 17,
+    "parity": {},
+    "prof": {
+      "hc_gdn_qsa_prep_s": 3.917,
+      "npu_exp_s": 2.299,
+      "cpu_exp_sh_s": 2.331,
+      "both_wall_s": 2.418,
+      "merge_s": 0.291,
+      "s_miss": 0,
+      "max_s": 160,
+      "avg_s_run": 192.0
+    }
+  },
+  "qwen4_gsq_ladder1": {
+    "model": "qwen4_gsq",
+    "slot_ladder": "1",
+    "pp512_tok_s": 81.34,
+    "pp512_s": 6.294,
+    "all_tok_s": [
+      81.34,
+      81.34,
+      81.53
+    ],
+    "last_tok": 17,
+    "parity": {
+      "tok_cpu": 29491,
+      "tok_het": 29491,
+      "argmax_match": true,
+      "cos": 0.946014,
+      "max_abs": 7.36477
+    },
+    "prof": {
+      "hc_gdn_qsa_prep_s": 3.878,
+      "npu_exp_s": 1.883,
+      "cpu_exp_sh_s": 2.089,
+      "both_wall_s": 2.099,
+      "merge_s": 0.291,
+      "s_miss": 0,
+      "max_s": 160,
+      "avg_s_run": 150.4
+    }
+  },
+  "qwen35_ladder0": {
+    "model": "qwen35",
+    "slot_ladder": "0",
+    "pp512_tok_s": 97.46,
+    "pp512_s": 5.253,
+    "all_tok_s": [
+      97.46,
+      97.37,
+      97.97
+    ],
+    "last_tok": 1987,
+    "parity": {},
+    "prof": {
+      "attn_gdn_s": 2.245,
+      "npu_exp_s": 2.668,
+      "cpu_exp_sh_s": 1.998,
+      "both_wall_s": 2.686,
+      "merge_s": 0.288,
+      "s_miss": 0,
+      "max_s": 192,
+      "avg_s_run": 224.0
+    }
+  },
+  "qwen35_ladder1": {
+    "model": "qwen35",
+    "slot_ladder": "1",
+    "pp512_tok_s": 108.73,
+    "pp512_s": 4.709,
+    "all_tok_s": [
+      108.09,
+      108.73,
+      108.78
+    ],
+    "last_tok": 17,
+    "parity": {
+      "tok_cpu": 29491,
+      "tok_het": 29491,
+      "argmax_match": true,
+      "cos": 0.984055,
+      "max_abs": 2.85161
+    },
+    "prof": {
+      "attn_gdn_s": 2.209,
+      "npu_exp_s": 2.166,
+      "cpu_exp_sh_s": 1.915,
+      "both_wall_s": 2.195,
+      "merge_s": 0.295,
+      "s_miss": 0,
+      "max_s": 192,
+      "avg_s_run": 178.4
+    }
+  },
+  "qwen3_d5": {
+    "model": "qwen3",
+    "slot_ladder": "1",
+    "pp512_tok_s": 77.15,
+    "pp512_s": 6.636,
+    "all_tok_s": [
+      77.09,
+      77.15,
+      77.58
+    ],
+    "last_tok": 17,
+    "parity": {
+      "tok_cpu": 30486,
+      "tok_het": 30486,
+      "argmax_match": true,
+      "cos": 0.994598,
+      "max_abs": 2.24026
+    },
+    "prof": {
+      "attn_prep_s": 2.4233320990060747,
+      "npu_exp_s": 3.5061519580121967,
+      "cpu_exp_s": 3.767864414017822,
+      "both_wall_s": 3.863480427997274,
+      "merge_s": 0.3052998220009613,
+      "s_miss": 0,
+      "max_s_need": 144
+    }
+  }
+}

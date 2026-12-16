@@ -1,0 +1,89 @@
+{
+  "base_url": "http://127.0.0.1:8196",
+  "server": "gemma4",
+  "health": {
+    "status": "ok",
+    "profile": "fast",
+    "mode": "full",
+    "drafter": "dspark",
+    "tree": true,
+    "pld": 4,
+    "prefix_cache": true,
+    "prefix_cache_tokens": 0,
+    "kv_mode": "fp16",
+    "tmax": 2048,
+    "max_batch": 4,
+    "batch_window_ms": 8.0,
+    "neon_stochastic_verify": true,
+    "batch_stats": {
+      "total_requests": 0,
+      "b1_fast_path_requests": 0,
+      "batched_requests": 0,
+      "stochastic_requests": 0,
+      "batch_decode_steps": 0,
+      "avg_decode_batch": 0.0,
+      "max_active_seen": 0,
+      "shared_prefix_hits": 0,
+      "kv_slots": {
+        "supports_kv_checkpoint": true,
+        "saves": 0,
+        "restores": 0,
+        "skipped_switches": 0,
+        "copied_mb": 0.0,
+        "cached_prefix_tokens": 0
+      },
+      "verifier": {
+        "neon_enabled": true,
+        "neon_calls": 0,
+        "numpy_calls": 0,
+        "total_rows_verified": 0,
+        "avg_verify_ms": 0.0
+      }
+    },
+    "vision": true,
+    "vpu": true,
+    "mmproj": "~/ai_models/gemma-4/mmproj-gemma-4-E2B-it-BF16.gguf",
+    "vision_gpu_active": true
+  },
+  "model_name": "gemma4-e2b-tripi",
+  "image_vqa": {
+    "text": "The image features a solid red square.",
+    "prompt_tokens": 51,
+    "completion_tokens": 9,
+    "n_vis_tokens": 25,
+    "vpu_ms": 0.0,
+    "vision_ms": 175.04,
+    "used_vpu": false,
+    "vpu_pixfmt": null,
+    "prefill_tok_s": 359.59,
+    "decode_tok_s": 30.53,
+    "wall_s": 0.641
+  },
+  "video_h264_vqa": {
+    "text": "The video frame displays a vibrant blue background with a bright yellow circle.",
+    "prompt_tokens": 53,
+    "completion_tokens": 15,
+    "n_vis_tokens": 25,
+    "vpu_ms": 16.3,
+    "vision_ms": 146.98,
+    "used_vpu": true,
+    "vpu_pixfmt": "RGBM",
+    "prefill_tok_s": 427.04,
+    "decode_tok_s": 30.34,
+    "wall_s": 0.814,
+    "h264_bytes": 2335
+  },
+  "image_vqa_sse": {
+    "text": "The image features a solid red square.",
+    "prompt_tokens": 51,
+    "completion_tokens": 9,
+    "n_vis_tokens": 25,
+    "vpu_ms": 0.0,
+    "vision_ms": 140.47,
+    "used_vpu": false,
+    "vpu_pixfmt": null,
+    "prefill_tok_s": 414.65,
+    "decode_tok_s": 30.89,
+    "wall_s": 0.583
+  }
+}

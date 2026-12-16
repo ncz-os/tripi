@@ -1,0 +1,687 @@
+/*
+ * tripi_cli.c - Standalone Pure-C Inference CLI for TriPi (Zero Python!).
+ *
+ * Supports:
+ *   - Instant GGUF inspection (--inspect) and tokenizer testing (--tokenize)
+ *   - Full Pure-C inference across Dense GQA, MoE, ShortConv, GDN, Qwen4, gpt-oss
+ *   - Native C speculative decoding (Qwen4 Hybrid PLD+MTP, MoE MTP, PLD, Eagle3)
+ *   - Bounded Q8_0 KV cache, Mali-G720 GPU LM head, and NVMe expert streaming
+ *   - Optional direct C Zhouyi V3 NPU runner (--npu-cache, Phase 2)
+ *   - Clean JSON benchmark output (--bench, --ids-json)
+ */
+#define _GNU_SOURCE
+
+#include <ctype.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "tripi_engine_c.h"
+#include "tripi_gguf.h"
+#include "tripi_json.h"
+#include "tripi_mm.h"
+#include "tripi_tokenizer.h"
+#include "tripi_version.h"
+
+static volatile sig_atomic_t g_interrupted = 0;
+
+static void handle_sigint(int sig) {
+    (void)sig;
+    g_interrupted = 1;
+}
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static char *read_entire_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+typedef struct {
+    bool   quiet;
+    FILE  *stream;
+} CliStreamCtx;
+
+static int cli_token_cb(int32_t token_id, const char *piece, size_t len, void *user) {
+    (void)token_id;
+    if (g_interrupted) return 1;
+    CliStreamCtx *ctx = (CliStreamCtx *)user;
+    if (!ctx->quiet && len > 0) {
+        fwrite(piece, 1, len, ctx->stream);
+        fflush(ctx->stream);
+    }
+    return 0;
+}
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s -m <model.gguf> [options]\n"
+        "\n"
+        "Model & Runtime Options:\n"
+        "  -m, --model <path>         Path to GGUF file (or shard 1 of split GGUF)\n"
+        "  --eagle3 <path>            Optional Eagle3 draft GGUF (for gpt-oss)\n"
+        "  --mtp-gguf <path>          Optional standalone MTP draft GGUF\n"
+        "  --drafter <path>           Optional DSpark/DFlash/DFlash2 drafter dir or GGUF\n"
+        "  --drafter-k <n>            External drafter block draft length (0 = auto)\n"
+        "  --drafter-vocab <n>        External drafter hot vocab size (0 = auto)\n"
+        "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
+        "  --mmproj <path>            Optional multimodal mmproj GGUF (vision/video)\n"
+        "  --image <path>             Optional still image path (PNG/JPG/BMP/PPM)\n"
+        "  --video <path>             Optional video path (H264/HEVC/IVF/MP4 via Linlon VPU)\n"
+        "  --max-frames <n>           Max video frames to sample (default: 4)\n"
+        "  --vpu / --no-vpu           Enable/disable Linlon VPU hardware decode\n"
+        "  --vision-size <n>          Aligned vision target size (default: projector native)\n"
+        "  --tstream <path>           Optional .tstream NVMe expert pack\n"
+        "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack dir\n"
+        "  --spv-dir <dir>            SPIR-V shader dir for Mali-G720 GPU head (default: build)\n"
+        "  --threads <n>              Worker threads (default: 0 = planner auto)\n"
+        "  --tmax <n>                 Max sequence length (default: 4096)\n"
+        "  --kv-type <f16|q8_0>       KV cache dtype (default: planner auto)\n"
+        "  --kv-window <n>            Bounded KV ring window (0 = unbounded)\n"
+        "  --kv-sinks <n>             Attention sink tokens for bounded KV (default: 64)\n"
+        "  --long-context-policy <exact|bounded>  Explicit long-context KV policy\n"
+        "  --gpu-head-frac <f>        Mali-G720 Valhall LM head fraction (0.0 = CPU)\n"
+        "  --split-e <n>              NPU expert split count (0 = auto)\n"
+        "  --cpu-only                 Disable NPU and GPU accelerators\n"
+        "  --no-npu                   Disable Zhouyi V3 NPU\n"
+        "  --no-gpu                   Disable Mali-G720 GPU LM head\n"
+        "  --no-spec                  Disable all speculative decoding\n"
+        "  --npu-force                Force NPU policy ON\n"
+        "  --eager-npu                Initialize NPU eagerly at startup (default: lazy)\n"
+        "  --log-plan                 Print resolved planner summary to stderr\n"
+        "  --stream                   Enable Tiered NVMe expert streaming\n"
+        "  --cache-gib <f>            NVMe Tier-B cache budget in GiB (default: 16.0)\n"
+        "  --io-backend <0..3>        0=io_uring_direct, 1=pread_direct, 2=pread_buf, 3=mmap\n"
+        "  --prefetch-mode <0|1|2|4>  NVMe prefetch mode (default: 0)\n"
+        "  --ple-cache-mb <n>         PLE row cache size in MiB (default: 0)\n"
+        "\n"
+        "Prompt & Generation Options:\n"
+        "  -p, --prompt <text>        Prompt text\n"
+        "  --prompt-file <path>       Read prompt text from file\n"
+        "  --chat                     Wrap prompt using model chat template\n"
+        "  --system <text>            Optional system message (with --chat)\n"
+        "  --template <name>          Override chat template (chatml, qwen4, gemma, llama3, ernie4_5, plain)\n"
+        "  --thinking                 Enable thinking mode in chat template\n"
+        "  --add-bos <auto|0|1>       BOS insertion override (default: auto)\n"
+        "  -n, --n-new <n>            Max tokens to generate (default: 128)\n"
+        "  --temp <f>                 Sampling temperature (0.0 = greedy, default: 0.0)\n"
+        "  --top-k <n>                Top-K sampling (default: 40)\n"
+        "  --top-p <f>                Top-P nucleus sampling (default: 0.95)\n"
+        "  --repeat-penalty <f>       Repetition penalty (default: 1.0)\n"
+        "  --seed <u64>               PRNG seed (default: 42)\n"
+        "  --mtp                      Enable native MTP speculative decoding\n"
+        "  --mtp-k <n>                MTP draft length (default: 3)\n"
+        "  --pld                      Enable Two-Level L1+L2 PLD speculative decoding\n"
+        "  --pld-k <n>                PLD max draft length (default: 6)\n"
+        "  --eagle3-spec              Enable Eagle3 speculative decoding on gpt-oss\n"
+        "  --eagle3-k <n>             Eagle3 draft length (default: 4)\n"
+        "  --draft-vocab <n>          MTP/Eagle3 hot draft vocab slice (default: 65536, 0=full)\n"
+        "\n"
+        "Inspection & Benchmark Modes:\n"
+        "  --inspect                  Print GGUF + tokenizer JSON summary and exit\n"
+        "  --tokenize <text>          Encode text, print JSON ids/timing/decode, and exit\n"
+        "  --tokenize-file <path>     Encode file contents, print JSON ids/timing, and exit\n"
+        "  --bench                    Emit JSON benchmark telemetry to stdout\n"
+        "  --ids-json                 Include prompt_ids and token_ids in --bench JSON\n"
+        "  --quiet                    Suppress streaming token output\n",
+        prog);
+}
+
+static int run_inspect(const char *model_path) {
+    double t0 = mono_sec();
+    TriPiGguf *g = tripi_gguf_open(model_path);
+    if (!g) {
+        fprintf(stderr, "error: failed to open GGUF: %s\n", model_path);
+        return 1;
+    }
+    TriPiTokenizer *tok = tripi_tok_from_gguf(g);
+    double dt_ms = (mono_sec() - t0) * 1e3;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512);
+    tripi_jb_puts(&jb, "{\"arch\":");
+    tripi_jb_cstr(&jb, tripi_gguf_arch(g));
+    tripi_jb_printf(&jb, ",\"shards\":%d,\"tensors\":%llu,\"open_ms\":%.3f",
+                    tripi_gguf_num_shards(g),
+                    (unsigned long long)tripi_gguf_num_tensors(g),
+                    dt_ms);
+    if (tok) {
+        const char *mstr = (tripi_tok_mode(tok) == TRIPI_TOK_MODE_BPE) ? "bpe" :
+                           (tripi_tok_mode(tok) == TRIPI_TOK_MODE_SPM_BPE) ? "spm_bpe" : "spm";
+        tripi_jb_printf(&jb, ",\"vocab_size\":%d,\"tok_mode\":", tripi_tok_vocab_size(tok));
+        tripi_jb_cstr(&jb, mstr);
+        tripi_jb_printf(&jb, ",\"bos_id\":%d,\"eos_id\":%d,\"add_bos\":%s",
+                        tripi_tok_bos_id(tok),
+                        tripi_tok_eos_id(tok),
+                        tripi_tok_add_bos_default(tok) ? "true" : "false");
+    }
+    tripi_jb_puts(&jb, "}\n");
+    fwrite(jb.buf, 1, jb.len, stdout);
+    tripi_jb_free(&jb);
+    if (tok) tripi_tok_free(tok);
+    tripi_gguf_close(g);
+    return 0;
+}
+
+static int run_tokenize(const char *model_path, const char *text, size_t text_len, int add_bos) {
+    double t_open0 = mono_sec();
+    TriPiGguf *g = tripi_gguf_open(model_path);
+    if (!g) {
+        fprintf(stderr, "error: failed to open GGUF: %s\n", model_path);
+        return 1;
+    }
+    TriPiTokenizer *tok = tripi_tok_from_gguf(g);
+    double open_ms = (mono_sec() - t_open0) * 1e3;
+    if (!tok) {
+        fprintf(stderr, "error: failed to build tokenizer from GGUF\n");
+        tripi_gguf_close(g);
+        return 1;
+    }
+
+    int32_t *ids = NULL;
+    double t0 = mono_sec();
+    int32_t n = tripi_tok_encode(tok, text, text_len, add_bos, true, &ids);
+    double enc_us = (mono_sec() - t0) * 1e6;
+    if (n < 0) {
+        fprintf(stderr, "error: encode failed\n");
+        tripi_tok_free(tok);
+        tripi_gguf_close(g);
+        return 1;
+    }
+    size_t dec_len = 0;
+    double td0 = mono_sec();
+    char *decoded = tripi_tok_decode(tok, ids, n, false, &dec_len);
+    double dec_us = (mono_sec() - td0) * 1e6;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024);
+    tripi_jb_printf(&jb, "{\"open_ms\":%.3f,\"encode_us\":%.3f,\"decode_us\":%.3f,\"n\":%d,\"ids\":[",
+                    open_ms, enc_us, dec_us, n);
+    for (int32_t i = 0; i < n; i++) {
+        tripi_jb_printf(&jb, "%s%d", (i > 0) ? "," : "", ids[i]);
+    }
+    tripi_jb_puts(&jb, "],\"decoded\":");
+    tripi_jb_str(&jb, decoded ? decoded : "", dec_len);
+    tripi_jb_puts(&jb, "}\n");
+    fwrite(jb.buf, 1, jb.len, stdout);
+
+    tripi_jb_free(&jb);
+    free(decoded);
+    free(ids);
+    tripi_tok_free(tok);
+    tripi_gguf_close(g);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    signal(SIGINT, handle_sigint);
+    signal(SIGTERM, handle_sigint);
+
+    TriPiEngineConfig cfg;
+    TriPiGenParams gp;
+    tripi_engine_config_default(&cfg);
+    tripi_gen_params_default(&gp);
+
+    const char *prompt        = NULL;
+    const char *prompt_file   = NULL;
+    const char *system_prompt = NULL;
+    const char *tmpl_override = NULL;
+    const char *tok_text      = NULL;
+    const char *tok_file      = NULL;
+    const char *mmproj_path   = NULL;
+    const char *image_path    = NULL;
+    const char *video_path    = NULL;
+    int  max_frames     = 4;
+    int  use_vpu        = -1;
+    int  vis_size       = 0;
+    bool use_chat       = false;
+    bool enable_think   = false;
+    bool do_inspect     = false;
+    bool do_bench       = false;
+    bool do_ids_json    = false;
+    bool quiet          = false;
+    int  add_bos        = -1;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if ((strcmp(a, "-m") == 0 || strcmp(a, "--model") == 0) && i + 1 < argc) {
+            cfg.gguf_path = argv[++i];
+        } else if (strcmp(a, "--eagle3") == 0 && i + 1 < argc) {
+            cfg.eagle3_path = argv[++i];
+        } else if (strcmp(a, "--mtp-gguf") == 0 && i + 1 < argc) {
+            cfg.mtp_gguf_path = argv[++i];
+        } else if (strcmp(a, "--drafter") == 0 && i + 1 < argc) {
+            cfg.drafter_path = argv[++i];
+            gp.use_drafter = true;
+            gp.drafter_policy = TRIPI_POLICY_ON;
+        } else if (strcmp(a, "--drafter-k") == 0 && i + 1 < argc) {
+            gp.drafter_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--drafter-vocab") == 0 && i + 1 < argc) {
+            cfg.drafter_head_vocab = atoi(argv[++i]);
+        } else if (strcmp(a, "--solospec") == 0 && i + 1 < argc) {
+            cfg.solospec_dir = argv[++i];
+        } else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) {
+            mmproj_path = argv[++i];
+        } else if (strcmp(a, "--image") == 0 && i + 1 < argc) {
+            image_path = argv[++i];
+            use_chat = true;
+        } else if (strcmp(a, "--video") == 0 && i + 1 < argc) {
+            video_path = argv[++i];
+            use_chat = true;
+        } else if (strcmp(a, "--max-frames") == 0 && i + 1 < argc) {
+            max_frames = atoi(argv[++i]);
+        } else if (strcmp(a, "--vpu") == 0) {
+            use_vpu = 1;
+        } else if (strcmp(a, "--no-vpu") == 0) {
+            use_vpu = 0;
+        } else if (strcmp(a, "--vision-size") == 0 && i + 1 < argc) {
+            vis_size = atoi(argv[++i]);
+        } else if (strcmp(a, "--tstream") == 0 && i + 1 < argc) {
+            cfg.tstream_path = argv[++i];
+            cfg.stream_experts = 1;
+        } else if (strcmp(a, "--npu-cache") == 0 && i + 1 < argc) {
+            cfg.npu_cache_dir = argv[++i];
+        } else if (strcmp(a, "--spv-dir") == 0 && i + 1 < argc) {
+            cfg.spv_dir = argv[++i];
+        } else if (strcmp(a, "--threads") == 0 && i + 1 < argc) {
+            cfg.n_threads = atoi(argv[++i]);
+        } else if (strcmp(a, "--tmax") == 0 && i + 1 < argc) {
+            cfg.tmax = atoi(argv[++i]);
+        } else if (strcmp(a, "--kv-type") == 0 && i + 1 < argc) {
+            const char *kt = argv[++i];
+            cfg.kv_type = (strcmp(kt, "q8_0") == 0 || strcmp(kt, "q8") == 0 || strcmp(kt, "1") == 0) ? 1 : 0;
+        } else if (strcmp(a, "--kv-window") == 0 && i + 1 < argc) {
+            cfg.kv_window = atoi(argv[++i]);
+        } else if (strcmp(a, "--kv-sinks") == 0 && i + 1 < argc) {
+            cfg.kv_sinks = atoi(argv[++i]);
+        } else if (strcmp(a, "--gpu-head-frac") == 0 && i + 1 < argc) {
+            cfg.gpu_head_frac = strtof(argv[++i], NULL);
+            cfg.gpu_head_policy = (cfg.gpu_head_frac > 0.0f) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+        } else if (strcmp(a, "--split-e") == 0 && i + 1 < argc) {
+            cfg.split_e = atoi(argv[++i]);
+        } else if (strcmp(a, "--cpu-only") == 0) {
+            cfg.npu_policy = TRIPI_POLICY_OFF;
+            cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+            cfg.gpu_head_frac = 0.0f;
+            cfg.npu_cache_dir = NULL;
+        } else if (strcmp(a, "--no-npu") == 0) {
+            cfg.npu_policy = TRIPI_POLICY_OFF;
+            cfg.npu_cache_dir = NULL;
+        } else if (strcmp(a, "--no-gpu") == 0) {
+            cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+            cfg.gpu_head_frac = 0.0f;
+        } else if (strcmp(a, "--no-spec") == 0) {
+            gp.use_mtp = gp.use_pld = gp.use_eagle3 = gp.use_drafter = false;
+            gp.mtp_policy = gp.pld_policy = gp.eagle3_policy = gp.drafter_policy = TRIPI_POLICY_OFF;
+        } else if (strcmp(a, "--npu-force") == 0) {
+            cfg.npu_policy = TRIPI_POLICY_ON;
+        } else if (strcmp(a, "--eager-npu") == 0) {
+            cfg.eager_npu = 1;
+        } else if (strcmp(a, "--lazy-npu") == 0) {
+            cfg.eager_npu = 0;
+        } else if (strcmp(a, "--long-context-policy") == 0 && i + 1 < argc) {
+            const char *lcp = argv[++i];
+            if (strcmp(lcp, "bounded") == 0) cfg.bounded_kv_policy = TRIPI_POLICY_ON;
+            else cfg.bounded_kv_policy = TRIPI_POLICY_OFF;
+        } else if (strcmp(a, "--log-plan") == 0) {
+            cfg.log_plan = 1;
+        } else if (strcmp(a, "--stream") == 0) {
+            cfg.stream_experts = 1;
+        } else if (strcmp(a, "--cache-gib") == 0 && i + 1 < argc) {
+            cfg.cache_gib = strtod(argv[++i], NULL);
+        } else if (strcmp(a, "--io-backend") == 0 && i + 1 < argc) {
+            cfg.io_backend = atoi(argv[++i]);
+        } else if (strcmp(a, "--prefetch-mode") == 0 && i + 1 < argc) {
+            cfg.prefetch_mode = atoi(argv[++i]);
+        } else if (strcmp(a, "--ple-cache-mb") == 0 && i + 1 < argc) {
+            cfg.ple_cache_mib = atoi(argv[++i]);
+        } else if ((strcmp(a, "-p") == 0 || strcmp(a, "--prompt") == 0) && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(a, "--prompt-file") == 0 && i + 1 < argc) {
+            prompt_file = argv[++i];
+        } else if (strcmp(a, "--chat") == 0) {
+            use_chat = true;
+        } else if (strcmp(a, "--system") == 0 && i + 1 < argc) {
+            system_prompt = argv[++i];
+        } else if (strcmp(a, "--template") == 0 && i + 1 < argc) {
+            tmpl_override = argv[++i];
+        } else if (strcmp(a, "--thinking") == 0) {
+            enable_think = true;
+        } else if (strcmp(a, "--add-bos") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0) add_bos = 0;
+            else if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0) add_bos = 1;
+            else add_bos = -1;
+        } else if ((strcmp(a, "-n") == 0 || strcmp(a, "--n-new") == 0) && i + 1 < argc) {
+            gp.max_new = atoi(argv[++i]);
+        } else if (strcmp(a, "--temp") == 0 && i + 1 < argc) {
+            gp.temperature = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--top-k") == 0 && i + 1 < argc) {
+            gp.top_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--top-p") == 0 && i + 1 < argc) {
+            gp.top_p = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
+            gp.repeat_penalty = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--seed") == 0 && i + 1 < argc) {
+            gp.seed = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(a, "--mtp") == 0) {
+            gp.use_mtp = true;
+        } else if (strcmp(a, "--mtp-k") == 0 && i + 1 < argc) {
+            gp.mtp_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--pld") == 0) {
+            gp.use_pld = true;
+        } else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) {
+            gp.pld_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--eagle3-spec") == 0) {
+            gp.use_eagle3 = true;
+        } else if (strcmp(a, "--eagle3-k") == 0 && i + 1 < argc) {
+            gp.eagle3_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--draft-vocab") == 0 && i + 1 < argc) {
+            gp.draft_vocab = atoi(argv[++i]);
+        } else if (strcmp(a, "--inspect") == 0) {
+            do_inspect = true;
+        } else if (strcmp(a, "--tokenize") == 0 && i + 1 < argc) {
+            tok_text = argv[++i];
+        } else if (strcmp(a, "--tokenize-file") == 0 && i + 1 < argc) {
+            tok_file = argv[++i];
+        } else if (strcmp(a, "--bench") == 0) {
+            do_bench = true;
+        } else if (strcmp(a, "--ids-json") == 0) {
+            do_ids_json = true;
+        } else if (strcmp(a, "--quiet") == 0) {
+            quiet = true;
+        } else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+            printf("tripi-cli %s (Pure-C11, MongrelDB %s ABI)\n", TRIPI_VERSION, TRIPI_MONGRELDB_VERSION);
+            return 0;
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "error: unknown argument: %s\n", a);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!cfg.gguf_path) {
+        fprintf(stderr, "error: -m/--model is required\n");
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    if (do_inspect) return run_inspect(cfg.gguf_path);
+
+    if (tok_text || tok_file) {
+        char *owned = NULL;
+        size_t tlen = 0;
+        const char *txt = tok_text;
+        if (tok_file) {
+            owned = read_entire_file(tok_file, &tlen);
+            if (!owned) {
+                fprintf(stderr, "error: cannot read %s: %s\n", tok_file, strerror(errno));
+                return 1;
+            }
+            txt = owned;
+        } else {
+            tlen = strlen(tok_text);
+        }
+        int rc = run_tokenize(cfg.gguf_path, txt, tlen, add_bos);
+        free(owned);
+        return rc;
+    }
+
+    char *prompt_owned = NULL;
+    size_t prompt_len = 0;
+    if (prompt_file) {
+        prompt_owned = read_entire_file(prompt_file, &prompt_len);
+        if (!prompt_owned) {
+            fprintf(stderr, "error: cannot read prompt file %s: %s\n", prompt_file, strerror(errno));
+            return 1;
+        }
+        prompt = prompt_owned;
+    } else if (!prompt) {
+        prompt = "Explain why cache locality matters on ARM CPUs in two sentences.";
+        prompt_len = strlen(prompt);
+    } else {
+        prompt_len = strlen(prompt);
+    }
+
+    double t_total0 = mono_sec();
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    if (!eng) {
+        fprintf(stderr, "error: tripi_engine_create failed for %s\n", cfg.gguf_path);
+        free(prompt_owned);
+        return 1;
+    }
+
+    TriPiEngineInfo info;
+    tripi_engine_info(eng, &info);
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+
+    char *rendered = NULL;
+    const char *final_prompt = prompt;
+    size_t final_len = prompt_len;
+    TriPiMmContext *mm = NULL;
+    TriPiMmPrepared mprep;
+    memset(&mprep, 0, sizeof(mprep));
+    float *prompt_embeds = NULL;
+    int32_t *prompt_ids = NULL;
+    int32_t n_prompt = 0;
+    double t_tok0 = mono_sec();
+
+    if (image_path || video_path) {
+        if (!mmproj_path) {
+            fprintf(stderr, "error: --image/--video requires --mmproj <path>\n");
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 2;
+        }
+        char merr[256] = {0};
+        mm = tripi_mm_open(mmproj_path, "build", cfg.spv_dir ? cfg.spv_dir : "build",
+                           use_vpu, "/dev/video0", cfg.n_threads > 0 ? cfg.n_threads : 8,
+                           0.24f, 1, vis_size, merr, sizeof(merr));
+        if (!mm) {
+            fprintf(stderr, "error: tripi_mm_open failed: %s\n", merr);
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+        TriPiJsonBuf mb;
+        tripi_jb_init(&mb, 512);
+        tripi_jb_puts(&mb, "[");
+        if (system_prompt && system_prompt[0]) {
+            tripi_jb_puts(&mb, "{\"role\":\"system\",\"content\":");
+            tripi_jb_cstr(&mb, system_prompt);
+            tripi_jb_puts(&mb, "},");
+        }
+        tripi_jb_puts(&mb, "{\"role\":\"user\",\"content\":[");
+        if (image_path) {
+            tripi_jb_puts(&mb, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+            tripi_jb_cstr(&mb, image_path);
+            tripi_jb_puts(&mb, "}},");
+        }
+        if (video_path) {
+            tripi_jb_printf(&mb, "{\"type\":\"video_url\",\"max_frames\":%d,\"video_url\":{\"url\":", max_frames);
+            tripi_jb_cstr(&mb, video_path);
+            tripi_jb_puts(&mb, "}},");
+        }
+        tripi_jb_puts(&mb, "{\"type\":\"text\",\"text\":");
+        tripi_jb_str(&mb, prompt, prompt_len);
+        tripi_jb_puts(&mb, "}]}]");
+        TriPiJson *jmsgs = tripi_json_parse(mb.buf, mb.len);
+        tripi_jb_free(&mb);
+        int mrc = jmsgs ? tripi_mm_prepare_messages(mm, jmsgs, info.H, &mprep, merr, sizeof(merr)) : -1;
+        tripi_json_free(jmsgs);
+        if (mrc != 0) {
+            fprintf(stderr, "error: multimodal prepare failed: %s\n", merr);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+        rendered = tripi_chat_render(info.arch, tmpl_override, mprep.text_msgs, mprep.n_messages,
+                                     enable_think, &final_len);
+        if (rendered) final_prompt = rendered;
+        const char *const *stops = tripi_chat_stop_strings(info.arch, tmpl_override);
+        if (stops) {
+            int ns = 0;
+            while (stops[ns]) ns++;
+            gp.stop_strings   = stops;
+            gp.n_stop_strings = ns;
+        }
+        if (tripi_mm_splice_prompt(info.arch, tripi_engine_gguf(eng), tok,
+                                   final_prompt, final_len, &mprep, info.H, info.tmax,
+                                   &prompt_ids, &prompt_embeds, &n_prompt, merr, sizeof(merr)) != 0) {
+            fprintf(stderr, "error: multimodal splice failed: %s\n", merr);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            free(rendered);
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+    } else {
+        if (use_chat) {
+            TriPiChatMessage msgs[2];
+            int n_msgs = 0;
+            if (system_prompt && system_prompt[0]) {
+                msgs[n_msgs].role    = "system";
+                msgs[n_msgs].content = system_prompt;
+                n_msgs++;
+            }
+            msgs[n_msgs].role    = "user";
+            msgs[n_msgs].content = prompt;
+            n_msgs++;
+            rendered = tripi_chat_render(info.arch, tmpl_override, msgs, n_msgs, enable_think, &final_len);
+            if (rendered) final_prompt = rendered;
+            const char *const *stops = tripi_chat_stop_strings(info.arch, tmpl_override);
+            if (stops) {
+                int ns = 0;
+                while (stops[ns]) ns++;
+                gp.stop_strings   = stops;
+                gp.n_stop_strings = ns;
+            }
+        }
+        n_prompt = tripi_tok_encode(tok, final_prompt, final_len, add_bos, true, &prompt_ids);
+    }
+    double tok_us = (mono_sec() - t_tok0) * 1e6;
+    if (n_prompt <= 0) {
+        fprintf(stderr, "error: prompt tokenization produced %d tokens\n", n_prompt);
+        free(prompt_embeds);
+        tripi_mm_prepared_free(&mprep);
+        tripi_mm_close(mm);
+        free(rendered);
+        free(prompt_owned);
+        tripi_engine_destroy(eng);
+        return 1;
+    }
+
+    CliStreamCtx sctx;
+    sctx.quiet  = quiet || do_bench;
+    sctx.stream = stdout;
+
+    int32_t *gen_ids = NULL;
+    int n_gen = 0;
+    TriPiGenStats st;
+    int rc = tripi_engine_generate_embeds(eng, prompt_ids, prompt_embeds, n_prompt, &gp, cli_token_cb, &sctx,
+                                          &gen_ids, &n_gen, &st);
+    double total_s = mono_sec() - t_total0;
+    double rss_mib = 0.0, hwm_mib = 0.0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+
+    if (rc != 0) {
+        fprintf(stderr, "error: tripi_engine_generate_ids returned %d\n", rc);
+    } else if (do_bench) {
+        size_t out_text_len = 0;
+        char *out_text = tripi_tok_decode(tok, gen_ids, n_gen, true, &out_text_len);
+
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 2048);
+        tripi_jb_puts(&jb, "{\"arch\":");
+        tripi_jb_cstr(&jb, info.arch);
+        tripi_jb_printf(&jb,
+            ",\"family\":%d,\"load_ms\":%.3f,\"tok_us\":%.3f"
+            ",\"prompt_tokens\":%d,\"generated_tokens\":%d"
+            ",\"prefill_s\":%.6f,\"decode_s\":%.6f,\"total_s\":%.6f"
+            ",\"pp_tps\":%.3f,\"decode_tps\":%.3f,\"ttft_ms\":%.3f"
+            ",\"itl_p50_ms\":%.3f,\"itl_p95_ms\":%.3f,\"itl_p99_ms\":%.3f"
+            ",\"passes\":%d,\"drafted\":%d,\"accepted\":%d"
+            ",\"pld_l1_accepted\":%d,\"pld_l2_accepted\":%d,\"mtp_accepted\":%d"
+            ",\"toks_per_pass\":%.4f,\"est_mb_per_tok\":%.2f"
+            ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_wait_ms\":%.2f,\"gpu_head_dispatches\":%llu"
+            ",\"kv_mib\":%.3f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f,\"npu_wbuf_mib\":%.2f,\"npu_dma_mib\":%.2f"
+            ",\"has_mtp\":%s,\"has_gpu_head\":%s,\"has_npu\":%s,\"finish_reason\":",
+            (int)info.family, info.load_s * 1e3, tok_us,
+            st.prompt_tokens, st.generated_tokens,
+            st.prefill_s, st.decode_s, total_s,
+            st.pp_tps, st.decode_tps, st.ttft_ms,
+            st.itl_p50_ms, st.itl_p95_ms, st.itl_p99_ms,
+            st.passes, st.drafted, st.accepted,
+            st.pld_l1_accepted, st.pld_l2_accepted, st.mtp_accepted,
+            st.toks_per_pass, st.est_active_bytes_per_tok / (1024.0 * 1024.0),
+            (unsigned long long)st.npu_jobs_completed, (unsigned long long)st.npu_fallback_layers,
+            st.npu_exec_s * 1e3, st.npu_exposed_wait_s * 1e3, (unsigned long long)st.gpu_head_dispatches,
+            (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
+            (double)st.npu_wbuf_bytes / (1024.0 * 1024.0), (double)st.npu_dma_bytes / (1024.0 * 1024.0),
+            info.has_mtp ? "true" : "false",
+            info.has_gpu_head ? "true" : "false",
+            info.has_npu ? "true" : "false");
+        tripi_jb_cstr(&jb, st.finish_reason);
+        tripi_jb_puts(&jb, ",\"text\":");
+        tripi_jb_str(&jb, out_text ? out_text : "", out_text_len);
+        if (do_ids_json) {
+            tripi_jb_puts(&jb, ",\"prompt_ids\":[");
+            for (int i = 0; i < n_prompt; i++) {
+                tripi_jb_printf(&jb, "%s%d", (i > 0) ? "," : "", prompt_ids[i]);
+            }
+            tripi_jb_puts(&jb, "],\"token_ids\":[");
+            for (int i = 0; i < n_gen; i++) {
+                tripi_jb_printf(&jb, "%s%d", (i > 0) ? "," : "", gen_ids[i]);
+            }
+            tripi_jb_puts(&jb, "]");
+        }
+        tripi_jb_puts(&jb, "}\n");
+        fwrite(jb.buf, 1, jb.len, stdout);
+        tripi_jb_free(&jb);
+        free(out_text);
+    } else if (!quiet) {
+        fprintf(stdout, "\n");
+        fprintf(stderr,
+                "[tripi-cli] arch=%s load=%.1fms tok=%.0fus pp=%.2f tok/s (n=%d, ttft=%.1fms) "
+                "dec=%.2f tok/s (n=%d, tau=%.2f) kv=%.1f MiB rss=%.1f MiB\n",
+                info.arch, info.load_s * 1e3, tok_us, st.pp_tps, st.prompt_tokens, st.ttft_ms,
+                st.decode_tps, st.generated_tokens, st.toks_per_pass,
+                (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib);
+    }
+
+    free(gen_ids);
+    free(prompt_ids);
+    free(prompt_embeds);
+    tripi_mm_prepared_free(&mprep);
+    tripi_mm_close(mm);
+    free(rendered);
+    free(prompt_owned);
+    tripi_engine_destroy(eng);
+    return (rc == 0) ? 0 : 1;
+}

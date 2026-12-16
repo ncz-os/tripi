@@ -1,0 +1,875 @@
+{
+  "model": "Gemma-4-E2B-fast",
+  "mongreldb_version": "0.69.1",
+  "ctx_len": 131072,
+  "global_kv_window": 2048,
+  "global_kv_sinks": 64,
+  "resident_kv_mib": 19.12,
+  "max_recall_tokens": 768,
+  "neighbor_tokens": 48,
+  "thinking_enabled": false,
+  "tracks": [
+    "no_recall",
+    "a520_retrieval",
+    "a520_retrieval_plus_stats"
+  ],
+  "tasks": {
+    "niah_single_1": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        65551
+      ],
+      "prefill_s": 286.92,
+      "prefill_tps": 456.8,
+      "n_rebases": 3,
+      "rebase_s": 0.387,
+      "kv_snap_ms": 12.4,
+      "a520_ingest_prep_ms": 72.7,
+      "a520_exposed_flush_ms": 157.6,
+      "expected": [
+        "8492715"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 9.34,
+        "suffix_prefill_s": 3.217,
+        "prefix_hit": 131072,
+        "answer": "1"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 38.96,
+        "suffix_prefill_s": 3.507,
+        "prefix_hit": 131072,
+        "answer": "8492715",
+        "query_ms": 8.15,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 1,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "8492715"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 38.96,
+        "suffix_prefill_s": 3.507,
+        "prefix_hit": 131072,
+        "answer": "8492715",
+        "query_ms": 8.15,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 1,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "8492715"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.22,
+      "hwm_gb": 4.24
+    },
+    "niah_single_2_d20": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        26238
+      ],
+      "prefill_s": 287.04,
+      "prefill_tps": 456.6,
+      "n_rebases": 3,
+      "rebase_s": 0.545,
+      "kv_snap_ms": 12.5,
+      "a520_ingest_prep_ms": 70.0,
+      "a520_exposed_flush_ms": 267.0,
+      "expected": [
+        "3917462"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 9.27,
+        "suffix_prefill_s": 0.263,
+        "prefix_hit": 131072,
+        "answer": "1"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 43.54,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "3917462",
+        "query_ms": 12.74,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "3917462"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 43.54,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "3917462",
+        "query_ms": 12.74,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "3917462"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.29,
+      "hwm_gb": 4.35
+    },
+    "niah_single_2_d50": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        65555
+      ],
+      "prefill_s": 287.07,
+      "prefill_tps": 456.6,
+      "n_rebases": 3,
+      "rebase_s": 0.56,
+      "kv_snap_ms": 12.4,
+      "a520_ingest_prep_ms": 66.9,
+      "a520_exposed_flush_ms": 263.7,
+      "expected": [
+        "6182940"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 9.31,
+        "suffix_prefill_s": 0.254,
+        "prefix_hit": 131072,
+        "answer": "0"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 44.92,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "6182940",
+        "query_ms": 13.05,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "6182940"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 44.92,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "6182940",
+        "query_ms": 13.05,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 46,
+        "bridge_terms_searched": [
+          "6182940"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.3,
+      "hwm_gb": 4.39
+    },
+    "niah_single_2_d80": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        104877
+      ],
+      "prefill_s": 287.06,
+      "prefill_tps": 456.6,
+      "n_rebases": 3,
+      "rebase_s": 0.584,
+      "kv_snap_ms": 12.6,
+      "a520_ingest_prep_ms": 71.5,
+      "a520_exposed_flush_ms": 265.4,
+      "expected": [
+        "5274018"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 8.98,
+        "suffix_prefill_s": 0.254,
+        "prefix_hit": 131072,
+        "answer": "0"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 39.15,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "5274018",
+        "query_ms": 13.1,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 49,
+        "bridge_terms_searched": [
+          "5274018"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 39.15,
+        "suffix_prefill_s": 0.574,
+        "prefix_hit": 131072,
+        "answer": "5274018",
+        "query_ms": 13.1,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 2,
+        "unique_regions": 10,
+        "rendered_spans": 1,
+        "rendered_tokens": 49,
+        "bridge_terms_searched": [
+          "5274018"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.31,
+      "hwm_gb": 4.4
+    },
+    "niah_multikey_2": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        66621
+      ],
+      "prefill_s": 287.06,
+      "prefill_tps": 456.6,
+      "n_rebases": 3,
+      "rebase_s": 0.52,
+      "kv_snap_ms": 12.2,
+      "a520_ingest_prep_ms": 68.1,
+      "a520_exposed_flush_ms": 261.5,
+      "expected": [
+        "9048321"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 9.35,
+        "suffix_prefill_s": 0.254,
+        "prefix_hit": 131072,
+        "answer": "0"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 43.65,
+        "suffix_prefill_s": 4.585,
+        "prefix_hit": 131072,
+        "answer": "9048321",
+        "query_ms": 29.55,
+        "rounds_attempted": 3,
+        "rounds_with_new_evidence": 2,
+        "search_calls": 5,
+        "unique_regions": 16,
+        "rendered_spans": 16,
+        "rendered_tokens": 647,
+        "bridge_terms_searched": [
+          "3702248",
+          "4719445",
+          "decoy-key-01",
+          "decoy-key-06"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 43.65,
+        "suffix_prefill_s": 4.585,
+        "prefix_hit": 131072,
+        "answer": "9048321",
+        "query_ms": 29.55,
+        "rounds_attempted": 3,
+        "rounds_with_new_evidence": 2,
+        "search_calls": 5,
+        "unique_regions": 16,
+        "rendered_spans": 16,
+        "rendered_tokens": 647,
+        "bridge_terms_searched": [
+          "3702248",
+          "4719445",
+          "decoy-key-01",
+          "decoy-key-06"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.32,
+      "hwm_gb": 4.4
+    },
+    "niah_multivalue": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        19683,
+        52453,
+        85200,
+        111426
+      ],
+      "prefill_s": 287.79,
+      "prefill_tps": 455.4,
+      "n_rebases": 3,
+      "rebase_s": 0.422,
+      "kv_snap_ms": 12.6,
+      "a520_ingest_prep_ms": 69.7,
+      "a520_exposed_flush_ms": 262.3,
+      "expected": [
+        "1748293",
+        "4920185",
+        "6381947",
+        "8259401"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 4,
+        "decode_tps": 41.13,
+        "suffix_prefill_s": 0.253,
+        "prefix_hit": 131072,
+        "answer": "I have reviewed the text you provided. However, the text you provided is a long passage discussing software architecture principles related to separating policy from mechanism, and it **does not contain any specific \"magic numbers\" for \"obsidian-ridge.\"**\n\nTherefore, I cannot list the four numbers you are asking for based on the text provided."
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 52.14,
+        "suffix_prefill_s": 1.303,
+        "prefix_hit": 131072,
+        "answer": "The special magic numbers for obsidian-ridge mentioned in the provided text are:\n\n1. **1748293**\n2. **4920185**\n3. **6381947**\n4. **8259401**",
+        "query_ms": 21.78,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 11,
+        "rendered_spans": 4,
+        "rendered_tokens": 159,
+        "bridge_terms_searched": [
+          "1748293",
+          "4920185",
+          "6381947"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 52.14,
+        "suffix_prefill_s": 1.303,
+        "prefix_hit": 131072,
+        "answer": "The special magic numbers for obsidian-ridge mentioned in the provided text are:\n\n1. **1748293**\n2. **4920185**\n3. **6381947**\n4. **8259401**",
+        "query_ms": 21.78,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 11,
+        "rendered_spans": 4,
+        "rendered_tokens": 159,
+        "bridge_terms_searched": [
+          "1748293",
+          "4920185",
+          "6381947"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.33,
+      "hwm_gb": 4.41
+    },
+    "niah_multiquery": {
+      "category": "retrieval",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        18380,
+        49821,
+        81272,
+        110131
+      ],
+      "prefill_s": 288.78,
+      "prefill_tps": 453.9,
+      "n_rebases": 3,
+      "rebase_s": 0.52,
+      "kv_snap_ms": 12.6,
+      "a520_ingest_prep_ms": 67.6,
+      "a520_exposed_flush_ms": 263.0,
+      "expected": [
+        "2841930",
+        "5193042",
+        "7639128",
+        "9412875"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 4,
+        "decode_tps": 47.37,
+        "suffix_prefill_s": 0.338,
+        "prefix_hit": 131072,
+        "answer": "I have reviewed the text you provided, but **none of the special magic numbers for emerald-spire, quartz-valley, granite-beacon, and velvet-canyon were mentioned.**\n\nThe text provided is a series of architectural design principles and references, not a list of specific magic numbers for those named locations."
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 56.54,
+        "suffix_prefill_s": 1.469,
+        "prefix_hit": 131072,
+        "answer": "The special magic numbers mentioned in the provided text are:\n\n* **Emerald-spire:** 2841930\n* **Quartz-valley:** 5193042\n* **Granite-beacon:** 7639128\n* **Velvet-canyon:** 9412875",
+        "query_ms": 20.37,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 7,
+        "unique_regions": 4,
+        "rendered_spans": 4,
+        "rendered_tokens": 161,
+        "bridge_terms_searched": [
+          "2841930",
+          "5193042",
+          "7639128"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 56.54,
+        "suffix_prefill_s": 1.469,
+        "prefix_hit": 131072,
+        "answer": "The special magic numbers mentioned in the provided text are:\n\n* **Emerald-spire:** 2841930\n* **Quartz-valley:** 5193042\n* **Granite-beacon:** 7639128\n* **Velvet-canyon:** 9412875",
+        "query_ms": 20.37,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 7,
+        "unique_regions": 4,
+        "rendered_spans": 4,
+        "rendered_tokens": 161,
+        "bridge_terms_searched": [
+          "2841930",
+          "5193042",
+          "7639128"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.34,
+      "hwm_gb": 4.43
+    },
+    "vt_multihop": {
+      "category": "multihop_tracing",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        19676,
+        55072,
+        86508,
+        110121
+      ],
+      "prefill_s": 288.83,
+      "prefill_tps": 453.8,
+      "n_rebases": 3,
+      "rebase_s": 0.381,
+      "kv_snap_ms": 11.9,
+      "a520_ingest_prep_ms": 66.0,
+      "a520_exposed_flush_ms": 159.3,
+      "expected": [
+        "KXP",
+        "MQR",
+        "TZV",
+        "BWN"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 4,
+        "decode_tps": 48.61,
+        "suffix_prefill_s": 0.334,
+        "prefix_hit": 131072,
+        "answer": "Please provide the code or context you are referring to. I need the code snippet or the sequence of variable assignments to trace the chain and identify variables that end up with the value 74921.\n\n**Once you provide the code, I will perform the following steps:**\n\n1. **Analyze the code:** I will read through the code line by line, tracking how variables are assigned.\n2. **Trace Assignments:** I will follow the flow of data through the assignments.\n3. **Identify Target Value:** I will look for any assignmen"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 52.71,
+        "suffix_prefill_s": 1.216,
+        "prefix_hit": 131072,
+        "answer": "Based on the provided context, here is the trace of the variable assignments to find which variables end up with the value 74921:\n\n1. **VAR KXP = 74921.**\n   * **KXP** has the value 74921.\n\n2. **VAR MQR = KXP.**\n   * Since KXP is 74921, **MQR** has the value 74921.\n\n3. **VAR TZV = MQR.**\n   * Since MQR is 74921, **TZV** has the value 74921.\n\n4. **VAR BWN = TZV.**\n   * Since TZV is 7",
+        "query_ms": 13.74,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 4,
+        "rendered_spans": 4,
+        "rendered_tokens": 129,
+        "bridge_terms_searched": [
+          "BWN",
+          "KXP",
+          "MQR"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 4,
+        "strict_score": 1.0,
+        "strict_hits": 4,
+        "total": 4,
+        "decode_tps": 52.71,
+        "suffix_prefill_s": 1.216,
+        "prefix_hit": 131072,
+        "answer": "Based on the provided context, here is the trace of the variable assignments to find which variables end up with the value 74921:\n\n1. **VAR KXP = 74921.**\n   * **KXP** has the value 74921.\n\n2. **VAR MQR = KXP.**\n   * Since KXP is 74921, **MQR** has the value 74921.\n\n3. **VAR TZV = MQR.**\n   * Since MQR is 74921, **TZV** has the value 74921.\n\n4. **VAR BWN = TZV.**\n   * Since TZV is 7",
+        "query_ms": 13.74,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 4,
+        "rendered_spans": 4,
+        "rendered_tokens": 129,
+        "bridge_terms_searched": [
+          "BWN",
+          "KXP",
+          "MQR"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "4/4",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.36,
+      "hwm_gb": 4.44
+    },
+    "cwe_aggregation": {
+      "category": "aggregation",
+      "tokens": 131072,
+      "actual_needle_positions": [],
+      "prefill_s": 288.12,
+      "prefill_tps": 454.9,
+      "n_rebases": 3,
+      "rebase_s": 0.381,
+      "kv_snap_ms": 12.3,
+      "a520_ingest_prep_ms": 48.9,
+      "a520_exposed_flush_ms": 197.4,
+      "expected": [
+        "catamaran",
+        "gondolier",
+        "iguanodon",
+        "beryllium",
+        "dandelion",
+        "flamingos",
+        "equinox",
+        "harmonica",
+        "jackknife",
+        "albatross"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 10,
+        "decode_tps": 50.55,
+        "suffix_prefill_s": 0.259,
+        "prefix_hit": 131072,
+        "answer": "Based on the provided list, the \"words\" are the strings themselves. Since the list is a sequence of these strings, the most frequent items are the individual strings that appear most often.\n\nLet's count the occurrences of each unique string in the list:\n\n1. **rareword09934**: Appears 1 time (at position 1)\n2. **rareword25391**: Appears 1 time (at position 2)\n3. **rareword08365**: Appears 1 time (at position 3)\n4. **rareword02758**: Appears 1 time (at position 4)\n5. **rareword1**: Appears 1 time (at position"
+      },
+      "a520_retrieval": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 10,
+        "decode_tps": 42.65,
+        "suffix_prefill_s": 1.301,
+        "prefix_hit": 131072,
+        "answer": "Based on the provided context, I can only analyze the list you just provided. Since you asked for the 10 most common words in the **numbered list above**, I will analyze that list.\n\nHowever, the list you provided is a very long sequence of numbered items (10101 through 10200, plus the context at the beginning). To determine the \"most common\" words, I need to count the frequency of each unique word within that list.\n\nSince the list is long and contains many variations, I will focus on identifying the most fr",
+        "query_ms": 27.73,
+        "rounds_attempted": 4,
+        "rounds_with_new_evidence": 4,
+        "search_calls": 10,
+        "unique_regions": 16,
+        "rendered_spans": 2,
+        "rendered_tokens": 152,
+        "bridge_terms_searched": [
+          "10023",
+          "10055",
+          "10087",
+          "10011",
+          "10012",
+          "10013",
+          "10002",
+          "10003",
+          "10004"
+        ],
+        "stop_reason": "completed",
+        "evidence_coverage": "0/10"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 10,
+        "strict_score": 1.0,
+        "strict_hits": 10,
+        "total": 10,
+        "decode_tps": 58.96,
+        "suffix_prefill_s": 1.152,
+        "prefix_hit": 131072,
+        "answer": "Based on the provided corpus frequency counts, here are the 10 most common words in descending frequency order:\n\n1. **catamaran** (16)\n2. **gondolier** (15)\n3. **iguanodon** (15)\n4. **beryllium** (13)\n5. **dandelion** (13)\n6. **flamingos** (13)\n7. **equinox** (12)\n8. **harmonica** (11)\n9. **jackknife** (10)\n10. **albatross** (8)",
+        "corpus_stats_used": true,
+        "query_ms": 20.12,
+        "rendered_tokens": 136,
+        "stop_reason": "corpus_stats_exact",
+        "evidence_coverage": "10/10",
+        "corpus_total_terms": 20417,
+        "corpus_distinct_terms": 20300
+      },
+      "rss_gb": 4.38,
+      "hwm_gb": 4.46
+    },
+    "qa_multihop": {
+      "category": "qa",
+      "tokens": 131072,
+      "actual_needle_positions": [
+        32769,
+        91757
+      ],
+      "prefill_s": 287.97,
+      "prefill_tps": 455.2,
+      "n_rebases": 3,
+      "rebase_s": 0.401,
+      "kv_snap_ms": 12.6,
+      "a520_ingest_prep_ms": 65.4,
+      "a520_exposed_flush_ms": 242.6,
+      "expected": [
+        "Aurelia Fjord"
+      ],
+      "no_recall": {
+        "score": 0.0,
+        "hits": 0,
+        "strict_score": 0.0,
+        "strict_hits": 0,
+        "total": 1,
+        "decode_tps": 13.05,
+        "suffix_prefill_s": 0.285,
+        "prefix_hit": 131072,
+        "answer": "Kepler Fjord"
+      },
+      "a520_retrieval": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 19.28,
+        "suffix_prefill_s": 0.981,
+        "prefix_hit": 131072,
+        "answer": "Aurelia Fjord",
+        "query_ms": 15.56,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 2,
+        "rendered_spans": 2,
+        "rendered_tokens": 110,
+        "bridge_terms_searched": [
+          "Annual Astrolabe",
+          "Aurelia Fjord",
+          "Kepler Tidal"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1"
+      },
+      "a520_retrieval_plus_stats": {
+        "score": 1.0,
+        "hits": 1,
+        "strict_score": 1.0,
+        "strict_hits": 1,
+        "total": 1,
+        "decode_tps": 19.28,
+        "suffix_prefill_s": 0.981,
+        "prefix_hit": 131072,
+        "answer": "Aurelia Fjord",
+        "query_ms": 15.56,
+        "rounds_attempted": 2,
+        "rounds_with_new_evidence": 1,
+        "search_calls": 4,
+        "unique_regions": 2,
+        "rendered_spans": 2,
+        "rendered_tokens": 110,
+        "bridge_terms_searched": [
+          "Annual Astrolabe",
+          "Aurelia Fjord",
+          "Kepler Tidal"
+        ],
+        "stop_reason": "no_new_evidence",
+        "evidence_coverage": "1/1",
+        "corpus_stats_used": false
+      },
+      "rss_gb": 4.4,
+      "hwm_gb": 4.49
+    }
+  },
+  "summary": {
+    "by_category": {
+      "retrieval": {
+        "no_recall_pct": 0.0,
+        "a520_retrieval_pct": 100.0,
+        "a520_retrieval_strict_pct": 100.0,
+        "a520_retrieval_plus_stats_pct": 100.0,
+        "a520_retrieval_plus_stats_strict_pct": 100.0
+      },
+      "multihop_tracing": {
+        "no_recall_pct": 0.0,
+        "a520_retrieval_pct": 100.0,
+        "a520_retrieval_strict_pct": 100.0,
+        "a520_retrieval_plus_stats_pct": 100.0,
+        "a520_retrieval_plus_stats_strict_pct": 100.0
+      },
+      "aggregation": {
+        "no_recall_pct": 0.0,
+        "a520_retrieval_pct": 0.0,
+        "a520_retrieval_strict_pct": 0.0,
+        "a520_retrieval_plus_stats_pct": 100.0,
+        "a520_retrieval_plus_stats_strict_pct": 100.0
+      },
+      "qa": {
+        "no_recall_pct": 0.0,
+        "a520_retrieval_pct": 100.0,
+        "a520_retrieval_strict_pct": 100.0,
+        "a520_retrieval_plus_stats_pct": 100.0,
+        "a520_retrieval_plus_stats_strict_pct": 100.0
+      }
+    },
+    "overall_no_recall_pct": 0.0,
+    "overall_a520_retrieval_pct": 90.0,
+    "overall_a520_retrieval_strict_pct": 90.0,
+    "overall_a520_retrieval_plus_stats_pct": 100.0,
+    "overall_a520_retrieval_plus_stats_strict_pct": 100.0
+  }
+}

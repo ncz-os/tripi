@@ -1,0 +1,61 @@
+{
+  "git_rev": "1467d97",
+  "timestamp": "2026-12-14T20:54:36Z",
+  "models": {
+    "gemma4": {
+      "pp512_tps": 743.42,
+      "ttft_512_s": 0.6887,
+      "dspark_geomean_tps": 99.62,
+      "dspark_per_prompt": {
+        "fib": 102.29,
+        "code": 97.02
+      },
+      "rss_gb": 3.08,
+      "hwm_gb": 3.08,
+      "wall_s": 64.1
+    },
+    "bonsai": {
+      "pp512_tps": 25.46,
+      "ttft_512_s": 20.108,
+      "mtp_k3_geomean_tps": 10.58,
+      "mtp_k3_per_prompt": {
+        "code": 11.46,
+        "math": 11.97,
+        "prose": 8.64
+      },
+      "all_exact_parity": true,
+      "rss_gb": 5.65,
+      "hwm_gb": 5.65,
+      "wall_s": 130.3
+    },
+    "qwen4": {
+      "pp512_tps": 87.05,
+      "ttft_512_s": 5.882,
+      "mtp_k3_geomean_tps": 17.01,
+      "mtp_k3_per_prompt": {
+        "code": 14.61,
+        "prose": 16.6,
+        "math": 20.31
+      },
+      "all_exact_parity": false,
+      "rss_gb": 12.0,
+      "hwm_gb": 12.0,
+      "wall_s": 74.4
+    },
+    "qwen35": {
+      "pp512_tps": 110.53,
+      "ttft_512_s": 4.632,
+      "plain_geomean_tps": 14.6,
+      "dspark_k5_geomean_tps": 18.87,
+      "dspark_k5_per_prompt": {
+        "code": 19.07,
+        "prose": 18.16,
+        "math": 19.39
+      },
+      "all_exact_parity": false,
+      "rss_gb": 11.11,
+      "hwm_gb": 11.34,
+      "wall_s": 64.1
+    }
+  }
+}

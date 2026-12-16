@@ -1,0 +1,652 @@
+{
+  "tripi_version": "4.4.0",
+  "ctx_len": 131072,
+  "samples_per_task": 100,
+  "base_seed": 20261216,
+  "max_recall_tokens": 768,
+  "neighbor_tokens": 48,
+  "evaluation_mode": "blind_a520_retrieval_only_coverage_no_llm",
+  "tasks": {
+    "niah_single_1": {
+      "samples": 100,
+      "elapsed_s": 57.3,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 551.4,
+      "avg_query_b_ms": 7.45,
+      "p95_query_b_ms": 8.51,
+      "avg_query_c_ms": 7.45,
+      "avg_tokens_b": 73.8,
+      "avg_tokens_c": 73.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_2": {
+      "samples": 100,
+      "elapsed_s": 141.8,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1083.3,
+      "avg_query_b_ms": 59.14,
+      "p95_query_b_ms": 75.06,
+      "avg_query_c_ms": 59.14,
+      "avg_tokens_b": 717.3,
+      "avg_tokens_c": 717.3,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_3": {
+      "samples": 100,
+      "elapsed_s": 141.2,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1084.0,
+      "avg_query_b_ms": 54.8,
+      "p95_query_b_ms": 69.7,
+      "avg_query_c_ms": 54.8,
+      "avg_tokens_b": 587.6,
+      "avg_tokens_c": 587.6,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_1": {
+      "samples": 100,
+      "elapsed_s": 141.3,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1078.1,
+      "avg_query_b_ms": 58.62,
+      "p95_query_b_ms": 74.4,
+      "avg_query_c_ms": 58.62,
+      "avg_tokens_b": 721.3,
+      "avg_tokens_c": 721.3,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_2": {
+      "samples": 100,
+      "elapsed_s": 144.8,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 784.6,
+      "avg_query_b_ms": 24.78,
+      "p95_query_b_ms": 27.44,
+      "avg_query_c_ms": 24.78,
+      "avg_tokens_b": 744.2,
+      "avg_tokens_c": 744.2,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_3": {
+      "samples": 100,
+      "elapsed_s": 158.8,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 970.9,
+      "avg_query_b_ms": 40.01,
+      "p95_query_b_ms": 48.49,
+      "avg_query_c_ms": 40.01,
+      "avg_tokens_b": 628.7,
+      "avg_tokens_c": 628.7,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multivalue": {
+      "samples": 100,
+      "elapsed_s": 142.2,
+      "track_b_coverage_pct": 99.75,
+      "track_b_all_match_pct": 99.0,
+      "track_c_coverage_pct": 99.75,
+      "track_c_all_match_pct": 99.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1086.0,
+      "avg_query_b_ms": 58.94,
+      "p95_query_b_ms": 73.87,
+      "avg_query_c_ms": 58.94,
+      "avg_tokens_b": 714.2,
+      "avg_tokens_c": 714.2,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 14,
+          "question": "What are all the special magic numbers for gilded-fjord mentioned in the provided text?",
+          "expected": [
+            "3481999",
+            "8984207",
+            "4503060",
+            "3826063"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "spans": 7,
+          "tokens": 768,
+          "bridges": [
+            "3481999",
+            "RFS",
+            "SDK",
+            "IBM",
+            "Apple",
+            "Apple's"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 14,
+          "question": "What are all the special magic numbers for gilded-fjord mentioned in the provided text?",
+          "expected": [
+            "3481999",
+            "8984207",
+            "4503060",
+            "3826063"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "niah_multiquery": {
+      "samples": 100,
+      "elapsed_s": 140.1,
+      "track_b_coverage_pct": 99.75,
+      "track_b_all_match_pct": 99.0,
+      "track_c_coverage_pct": 99.75,
+      "track_c_all_match_pct": 99.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1084.3,
+      "avg_query_b_ms": 46.15,
+      "p95_query_b_ms": 67.97,
+      "avg_query_c_ms": 46.15,
+      "avg_tokens_b": 633.9,
+      "avg_tokens_c": 633.9,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 34,
+          "question": "What are all the special magic numbers for ancient-monolith, coral-reef, opal-river, and granite-compass mentioned in the provided text?",
+          "expected": [
+            "7649630",
+            "6429155",
+            "9946272",
+            "4641301"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "spans": 6,
+          "tokens": 707,
+          "bridges": [
+            "Classical Antiquity",
+            "Economic History Review",
+            "Finley",
+            "Heffer",
+            "Slavery",
+            "Earth's"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 34,
+          "question": "What are all the special magic numbers for ancient-monolith, coral-reef, opal-river, and granite-compass mentioned in the provided text?",
+          "expected": [
+            "7649630",
+            "6429155",
+            "9946272",
+            "4641301"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "vt": {
+      "samples": 100,
+      "elapsed_s": 59.9,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 560.8,
+      "avg_query_b_ms": 13.93,
+      "p95_query_b_ms": 14.83,
+      "avg_query_c_ms": 13.93,
+      "avg_tokens_b": 284.8,
+      "avg_tokens_c": 284.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "cwe": {
+      "samples": 100,
+      "elapsed_s": 519.7,
+      "track_b_coverage_pct": 2.7,
+      "track_b_all_match_pct": 0.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 100.0,
+      "avg_ingest_ms": 1335.6,
+      "avg_query_b_ms": 28.5,
+      "p95_query_b_ms": 35.0,
+      "avg_query_c_ms": 13.02,
+      "avg_tokens_b": 342.1,
+      "avg_tokens_c": 135.5,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "patch",
+            "veach",
+            "broadcaster",
+            "karabin",
+            "cappagh"
+          ],
+          "hits": 2,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 3,
+          "tokens": 488,
+          "bridges": [
+            "10075",
+            "10082",
+            "10167",
+            "10064",
+            "10065",
+            "10066"
+          ]
+        },
+        {
+          "sample_idx": 1,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "blaer",
+            "rothmann",
+            "ballenberg",
+            "cyprus",
+            "kitny"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 4,
+          "tokens": 713,
+          "bridges": [
+            "10006",
+            "10092",
+            "10106",
+            "10000",
+            "10001",
+            "10002"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "bought",
+            "shift",
+            "ebenezer",
+            "implacably",
+            "preempt"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 3,
+          "tokens": 448,
+          "bridges": [
+            "10093",
+            "10100",
+            "10136",
+            "10107",
+            "10083",
+            "10084"
+          ]
+        }
+      ],
+      "sample_failures_c": []
+    },
+    "fwe": {
+      "samples": 100,
+      "elapsed_s": 244.2,
+      "track_b_coverage_pct": 27.67,
+      "track_b_all_match_pct": 6.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 100.0,
+      "avg_ingest_ms": 577.7,
+      "avg_query_b_ms": 6.8,
+      "p95_query_b_ms": 7.18,
+      "avg_query_c_ms": 2.96,
+      "avg_tokens_b": 54.5,
+      "avg_tokens_c": 82.6,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "ctdfsq",
+            "zmvgio",
+            "ohumwt"
+          ],
+          "hits": 2,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 74,
+          "bridges": []
+        },
+        {
+          "sample_idx": 1,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "hfxeag",
+            "vcojmx",
+            "yizofk"
+          ],
+          "hits": 2,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 55,
+          "bridges": []
+        },
+        {
+          "sample_idx": 2,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "usbbag",
+            "tirluv",
+            "ptifqu"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        }
+      ],
+      "sample_failures_c": []
+    },
+    "qa_1": {
+      "samples": 100,
+      "elapsed_s": 177.8,
+      "track_b_coverage_pct": 80.0,
+      "track_b_all_match_pct": 80.0,
+      "track_c_coverage_pct": 80.0,
+      "track_c_all_match_pct": 80.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1249.7,
+      "avg_query_b_ms": 81.06,
+      "p95_query_b_ms": 106.68,
+      "avg_query_c_ms": 81.06,
+      "avg_tokens_b": 732.4,
+      "avg_tokens_c": 732.4,
+      "extra_metrics_b_pct": {
+        "answer_only_score": 83.0,
+        "gold_doc_score": 90.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 18,
+          "question": "What is the name of a uniflow engine that takes in steam in hot areas and exhausts it in cold?",
+          "expected": [
+            "Quasiturbine"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 8,
+          "tokens": 731,
+          "bridges": [
+            "CHP",
+            "FOTA",
+            "Arthur Woolf",
+            "Maria Goeppert-Mayer",
+            "Murray Gell-Mann",
+            "Nobel Prize Tsung-Dao"
+          ]
+        },
+        {
+          "sample_idx": 19,
+          "question": "What were the origins of the Raouliii family?",
+          "expected": [
+            "Norman mercenary",
+            "an Italo-Norman named Raoul",
+            "descended from an Italo-Norman named Raoul"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 8,
+          "tokens": 757,
+          "bridges": [
+            "Maria Sk\u0142odowska-Curie",
+            "ECSC",
+            "Baryczko",
+            "Bakersfield-Kern County",
+            "Antelope Valley",
+            "Coachella Valley"
+          ]
+        },
+        {
+          "sample_idx": 21,
+          "question": "How many narrow gauge rail lines were previously government owned?",
+          "expected": [
+            "five"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 8,
+          "tokens": 750,
+          "bridges": [
+            "Airdrie-Bathgate Rail Link",
+            "TrainLink",
+            "CFCL",
+            "ISDN",
+            "ISDN's",
+            "node-to-node"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 18,
+          "question": "What is the name of a uniflow engine that takes in steam in hot areas and exhausts it in cold?",
+          "expected": [
+            "Quasiturbine"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 19,
+          "question": "What were the origins of the Raouliii family?",
+          "expected": [
+            "Norman mercenary",
+            "an Italo-Norman named Raoul",
+            "descended from an Italo-Norman named Raoul"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 21,
+          "question": "How many narrow gauge rail lines were previously government owned?",
+          "expected": [
+            "five"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "qa_2": {
+      "samples": 100,
+      "elapsed_s": 244.2,
+      "track_b_coverage_pct": 90.5,
+      "track_b_all_match_pct": 83.0,
+      "track_c_coverage_pct": 90.5,
+      "track_c_all_match_pct": 83.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 1282.6,
+      "avg_query_b_ms": 84.72,
+      "p95_query_b_ms": 119.31,
+      "avg_query_c_ms": 84.72,
+      "avg_tokens_b": 737.4,
+      "avg_tokens_c": 737.4,
+      "extra_metrics_b_pct": {
+        "all_gold_docs_score": 83.0,
+        "answer_only_score": 65.0,
+        "all_docs_and_answer_score": 60.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 5,
+          "question": "What is the inhabitant of the city where  122nd SS-Standarte was formed in2014",
+          "expected": [
+            "276,170 inhabitants"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "no_new_evidence",
+          "spans": 7,
+          "tokens": 751,
+          "bridges": [
+            "Catherine Zeta-Jones",
+            "Dai-hyakunij\u016bni Shidan",
+            "OVI",
+            "Narita K\u016bk\u014d Dai-ni",
+            "IJNAS",
+            "Airport Terminal"
+          ]
+        },
+        {
+          "sample_idx": 11,
+          "question": "Jolyon James performed the role of Moonshadow in a musical by a composer of what nationality?",
+          "expected": [
+            "British"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 7,
+          "tokens": 762,
+          "bridges": [
+            "Anna Bahr-Mildenburg",
+            "Fran\u00e7ois-Adrien Boieldieu",
+            "Op\u00e9ra-Comique",
+            "Sonic Drive-In",
+            "Steiner Jean-Fran\u00e7ois Steiner",
+            "Anna's Linens"
+          ]
+        },
+        {
+          "sample_idx": 13,
+          "question": "What judge who was on the show \"Dancing with the Stars\" was born on the 31st of March, 1963?",
+          "expected": [
+            "Paul Joseph Mercurio"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 7,
+          "tokens": 710,
+          "bridges": [
+            "Brazilian Jiu-Jitsu",
+            "Dai-sanj\u016bichi Shidan",
+            "Mackintosh of Mackintosh-Torcastle",
+            "Anthony Warre",
+            "Arbell Mackintosh",
+            "Arte de Produzir Efeito"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 5,
+          "question": "What is the inhabitant of the city where  122nd SS-Standarte was formed in2014",
+          "expected": [
+            "276,170 inhabitants"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 11,
+          "question": "Jolyon James performed the role of Moonshadow in a musical by a composer of what nationality?",
+          "expected": [
+            "British"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 13,
+          "question": "What judge who was on the show \"Dancing with the Stars\" was born on the 31st of March, 1963?",
+          "expected": [
+            "Paul Joseph Mercurio"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    }
+  },
+  "summary": {
+    "total_tasks": 13,
+    "total_samples": 1300,
+    "total_elapsed_s": 2313.4,
+    "macro_track_b_coverage_pct": 84.64,
+    "macro_track_b_all_match_pct": 82.08,
+    "macro_track_c_coverage_pct": 97.69,
+    "macro_track_c_all_match_pct": 97.0
+  }
+}

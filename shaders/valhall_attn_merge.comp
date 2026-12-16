@@ -1,0 +1,82 @@
+#version 460
+
+// TriPi v4 Phase 9: Valhall Split-K Attention Stable Online-Softmax Merge Kernel (FP32, vec4 register-resident).
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly  buffer PMBuf  { float p_m[]; };
+layout(std430, binding = 1) readonly  buffer PLBuf  { float p_l[]; };
+layout(std430, binding = 2) readonly  buffer POBuf  { vec4  p_o_v4[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { vec4  out_v4[]; };
+
+layout(push_constant) uniform PC {
+    uint NH;
+    uint HD;
+    uint M;
+    uint n_tiles;
+    uint first_head;
+    uint head_count;
+};
+
+void main() {
+    uint lane  = gl_LocalInvocationID.x;
+    uint h_loc = gl_WorkGroupID.x;
+    uint m_idx = gl_WorkGroupID.y;
+    if (h_loc >= head_count || m_idx >= M) return;
+
+    uint base_slot = (m_idx * head_count + h_loc) * n_tiles;
+    float g_m = -1e30;
+    for (uint t = 0u; t < n_tiles; t++) {
+        float l = p_l[base_slot + t];
+        if (l > 0.0) g_m = max(g_m, p_m[base_slot + t]);
+    }
+
+    uint hd_v4 = HD >> 2;
+    uint o_base = (m_idx * NH + (first_head + h_loc)) * hd_v4;
+    float g_l = 0.0;
+
+    if (HD == 128u) {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint t = 0u; t < n_tiles; t++) {
+            float l = p_l[base_slot + t];
+            if (l <= 0.0) continue;
+            float w = exp(p_m[base_slot + t] - g_m);
+            g_l += l * w;
+            uint po = (base_slot + t) * hd_v4;
+            a0 += p_o_v4[po + lane] * w;
+            a1 += p_o_v4[po + 16u + lane] * w;
+        }
+        float inv = (g_l > 0.0) ? (1.0 / g_l) : 0.0;
+        out_v4[o_base + lane]       = a0 * inv;
+        out_v4[o_base + 16u + lane] = a1 * inv;
+    } else if (HD == 64u) {
+        vec4 a0 = vec4(0.0);
+        for (uint t = 0u; t < n_tiles; t++) {
+            float l = p_l[base_slot + t];
+            if (l <= 0.0) continue;
+            float w = exp(p_m[base_slot + t] - g_m);
+            g_l += l * w;
+            uint po = (base_slot + t) * hd_v4;
+            a0 += p_o_v4[po + lane] * w;
+        }
+        float inv = (g_l > 0.0) ? (1.0 / g_l) : 0.0;
+        out_v4[o_base + lane] = a0 * inv;
+    } else if (HD == 256u) {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        for (uint t = 0u; t < n_tiles; t++) {
+            float l = p_l[base_slot + t];
+            if (l <= 0.0) continue;
+            float w = exp(p_m[base_slot + t] - g_m);
+            g_l += l * w;
+            uint po = (base_slot + t) * hd_v4;
+            a0 += p_o_v4[po + lane] * w;
+            a1 += p_o_v4[po + 16u + lane] * w;
+            a2 += p_o_v4[po + 32u + lane] * w;
+            a3 += p_o_v4[po + 48u + lane] * w;
+        }
+        float inv = (g_l > 0.0) ? (1.0 / g_l) : 0.0;
+        out_v4[o_base + lane]       = a0 * inv;
+        out_v4[o_base + 16u + lane] = a1 * inv;
+        out_v4[o_base + 32u + lane] = a2 * inv;
+        out_v4[o_base + 48u + lane] = a3 * inv;
+    }
+}

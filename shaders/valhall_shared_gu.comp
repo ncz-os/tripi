@@ -1,0 +1,106 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// TriPi v4.3: Valhall Register-Tiled (M_TILE=8) Shared-Expert Gate + Up Q8_0 Projection.
+// Reuses every coalesced ivec4 weight load across 8 tokens (8x less LPDDR5 weight traffic at M>=8).
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly  buffer WgQBuf { ivec4     wg_q[]; };
+layout(std430, binding = 1) readonly  buffer WgSBuf { float16_t wg_s[]; };
+layout(std430, binding = 2) readonly  buffer WuQBuf { ivec4     wu_q[]; };
+layout(std430, binding = 3) readonly  buffer WuSBuf { float16_t wu_s[]; };
+layout(std430, binding = 4) readonly  buffer XQBuf  { ivec4     x_q[]; };
+layout(std430, binding = 5) readonly  buffer XSBuf  { float     x_s[]; };
+layout(std430, binding = 6) writeonly buffer OutGBuf { float    out_g[]; };
+layout(std430, binding = 7) writeonly buffer OutUBuf { float    out_u[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+    uint M;
+};
+
+int dot8(ivec4 w0, ivec4 w1, ivec4 x0, ivec4 x1) {
+    return dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y)
+         + dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w)
+         + dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y)
+         + dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint m0  = gl_WorkGroupID.y * 8u;
+    if (row >= N || m0 >= M) return;
+
+    uint n_blks = K >> 5;
+    uint x_v4_stride = K >> 4;
+
+    if (m0 + 7u < M) {
+        float ag0=0.0, ag1=0.0, ag2=0.0, ag3=0.0, ag4=0.0, ag5=0.0, ag6=0.0, ag7=0.0;
+        float au0=0.0, au1=0.0, au2=0.0, au3=0.0, au4=0.0, au5=0.0, au6=0.0, au7=0.0;
+        uint b0 = m0 * x_v4_stride, s0 = m0 * n_blks;
+
+        for (uint blk = 0u; blk < n_blks; blk++) {
+            uint vi = blk * 2u;
+            ivec4 g0 = wg_q[vi * N + row];
+            ivec4 g1 = wg_q[(vi + 1u) * N + row];
+            float gsc = float(wg_s[blk * N + row]);
+            ivec4 u0 = wu_q[vi * N + row];
+            ivec4 u1 = wu_q[(vi + 1u) * N + row];
+            float usc = float(wu_s[blk * N + row]);
+
+            ivec4 x0, x1; float xs;
+            x0 = x_q[b0 + vi]; x1 = x_q[b0 + vi + 1u]; xs = x_s[s0 + blk];
+            ag0 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au0 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + x_v4_stride + vi]; x1 = x_q[b0 + x_v4_stride + vi + 1u]; xs = x_s[s0 + n_blks + blk];
+            ag1 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au1 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 2u * x_v4_stride + vi]; x1 = x_q[b0 + 2u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 2u * n_blks + blk];
+            ag2 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au2 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 3u * x_v4_stride + vi]; x1 = x_q[b0 + 3u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 3u * n_blks + blk];
+            ag3 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au3 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 4u * x_v4_stride + vi]; x1 = x_q[b0 + 4u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 4u * n_blks + blk];
+            ag4 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au4 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 5u * x_v4_stride + vi]; x1 = x_q[b0 + 5u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 5u * n_blks + blk];
+            ag5 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au5 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 6u * x_v4_stride + vi]; x1 = x_q[b0 + 6u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 6u * n_blks + blk];
+            ag6 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au6 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+
+            x0 = x_q[b0 + 7u * x_v4_stride + vi]; x1 = x_q[b0 + 7u * x_v4_stride + vi + 1u]; xs = x_s[s0 + 7u * n_blks + blk];
+            ag7 += float(dot8(g0, g1, x0, x1)) * (gsc * xs); au7 += float(dot8(u0, u1, x0, x1)) * (usc * xs);
+        }
+        out_g[(m0 + 0u) * N + row] = ag0; out_u[(m0 + 0u) * N + row] = au0;
+        out_g[(m0 + 1u) * N + row] = ag1; out_u[(m0 + 1u) * N + row] = au1;
+        out_g[(m0 + 2u) * N + row] = ag2; out_u[(m0 + 2u) * N + row] = au2;
+        out_g[(m0 + 3u) * N + row] = ag3; out_u[(m0 + 3u) * N + row] = au3;
+        out_g[(m0 + 4u) * N + row] = ag4; out_u[(m0 + 4u) * N + row] = au4;
+        out_g[(m0 + 5u) * N + row] = ag5; out_u[(m0 + 5u) * N + row] = au5;
+        out_g[(m0 + 6u) * N + row] = ag6; out_u[(m0 + 6u) * N + row] = au6;
+        out_g[(m0 + 7u) * N + row] = ag7; out_u[(m0 + 7u) * N + row] = au7;
+    } else {
+        uint rem = M - m0;
+        for (uint dm = 0u; dm < rem; dm++) {
+            uint m = m0 + dm;
+            uint xb = m * x_v4_stride, sb = m * n_blks;
+            float ag = 0.0, au = 0.0;
+            for (uint blk = 0u; blk < n_blks; blk++) {
+                uint vi = blk * 2u;
+                ivec4 x0 = x_q[xb + vi], x1 = x_q[xb + vi + 1u];
+                float xs = x_s[sb + blk];
+                ivec4 g0 = wg_q[vi * N + row], g1 = wg_q[(vi + 1u) * N + row];
+                ag += float(dot8(g0, g1, x0, x1)) * (float(wg_s[blk * N + row]) * xs);
+                ivec4 u0 = wu_q[vi * N + row], u1 = wu_q[(vi + 1u) * N + row];
+                au += float(dot8(u0, u1, x0, x1)) * (float(wu_s[blk * N + row]) * xs);
+            }
+            out_g[m * N + row] = ag;
+            out_u[m * N + row] = au;
+        }
+    }
+}

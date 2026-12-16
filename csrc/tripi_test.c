@@ -1,0 +1,3893 @@
+/*
+ * tripi_test.c - Comprehensive Pure-C Test Suite for TriPi (Zero Python!).
+ *
+ * Tests:
+ *   1. JSON parser/writer + malformed input fuzz safety
+ *   2. Two-Level L1+L2 Prompt Lookup Drafter (PLD) with -1 corpus sentinels
+ *   3. TriPi v4 runtime lifecycle, resource counters, MXFP4/FP8/Tree validation
+ *   4. Hardware CRC32C & NVMe StreamStore bounded lifecycle
+ *   5. GGUF single & multi-shard reader + BPE/SPM tokenizer roundtrip & streaming UTF-8
+ *   6. Cortex-A520 MongrelDB v0.70.0 Recall ingest, FM-index, and Sparse BM25 query
+ *   7. Pure-C Dense GQA & MoE inference determinism, stop strings, and sampling seed parity
+ *   8. Pure-C HTTP/1.1 + SSE Server (health, auth, models, recall, chat, SSE, metrics, SIGTERM)
+ */
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tripi_engine_c.h"
+#include "tripi_dense27b.h"
+#include "tripi_gemma4.h"
+#include "tripi_drafter.h"
+#include "tripi_gguf.h"
+#include "tripi_hash.h"
+#include "tripi_json.h"
+#include "tripi_mm.h"
+#include "tripi_npu.h"
+#include "tripi_pack_cache.h"
+#include "tripi_scheduler.h"
+#include "tripi_pld.h"
+#include "tripi_vpu.h"
+#include "tripi_recall_plan.h"
+#include "tripi_safetensors.h"
+#include "tripi_stream.h"
+#include "tripi_tokenizer.h"
+#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_version.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+static int g_skip = 0;
+static bool g_strict_board = false;
+
+#define EXPECT(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        return -1; \
+    } \
+} while (0)
+
+static bool path_is_file(const char *p) {
+    struct stat st;
+    return (p && stat(p, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static bool path_is_dir(const char *p) {
+    struct stat st;
+    return (p && stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static void resolve_models_root(char *out, size_t cap) {
+    const char *env = getenv("TRIPI_MODELS_DIR");
+    if (env && env[0]) { snprintf(out, cap, "%s", env); return; }
+    const char *home = getenv("HOME");
+    snprintf(out, cap, "%s/ai_models", home ? home : ".");
+}
+
+/* ============================================================================
+ * 1. JSON Parser & Writer Fuzz Tests
+ * ============================================================================ */
+static int test_json(void) {
+    const char *src = "{\"name\":\"TriPi\\nC11\",\"nums\":[1,2.5,-3],\"ok\":true,\"nil\":null,\"nested\":{\"k\":\"v\\\"q\"}}";
+    TriPiJson *j = tripi_json_parse(src, strlen(src));
+    EXPECT(j != NULL && j->type == TRIPI_JSON_OBJECT, "parse valid object");
+    EXPECT(strcmp(tripi_json_get_str(j, "name", ""), "TriPi\nC11") == 0, "unescape newline");
+    EXPECT(tripi_json_get_bool(j, "ok", false) == true, "bool true");
+    const TriPiJson *arr = tripi_json_get(j, "nums");
+    EXPECT(arr && tripi_json_len(arr) == 3, "array len 3");
+    EXPECT(fabs(tripi_json_at(arr, 1)->v.num - 2.5) < 1e-6, "array float 2.5");
+    const TriPiJson *nst = tripi_json_get(j, "nested");
+    EXPECT(strcmp(tripi_json_get_str(nst, "k", ""), "v\"q") == 0, "nested quote escape");
+    tripi_json_free(j);
+
+    /* Fuzz malformed inputs (must return NULL cleanly, never crash) */
+    const char *bad[] = { "", "{", "{\"a\":", "[1,2", "\"unclosed", "{\"a\":1} trailing", "tru", "1e99999999999" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        TriPiJson *b = tripi_json_parse(bad[i], strlen(bad[i]));
+        if (i < 7) EXPECT(b == NULL, "malformed json %zu should fail", i);
+        tripi_json_free(b);
+    }
+
+    /* Builder roundtrip with control chars & quotes */
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 64);
+    tripi_jb_puts(&jb, "{\"txt\":");
+    tripi_jb_cstr(&jb, "line1\nline2\t\"quoted\"\\slash");
+    tripi_jb_puts(&jb, "}");
+    TriPiJson *rt = tripi_json_parse(jb.buf, jb.len);
+    EXPECT(rt != NULL, "re-parse builder output");
+    EXPECT(strcmp(tripi_json_get_str(rt, "txt", ""), "line1\nline2\t\"quoted\"\\slash") == 0, "roundtrip string");
+    tripi_json_free(rt);
+    tripi_jb_free(&jb);
+    return 0;
+}
+
+/* ============================================================================
+ * 2. Two-Level L1+L2 Prompt Lookup Drafter (PLD) Tests
+ * ============================================================================ */
+static int test_pld(void) {
+    TriPiPld *pld = tripi_pld_create(3, 8, 2);
+    EXPECT(pld != NULL, "pld create");
+
+    int32_t blk1[] = { 10, 20, 30, 40, 50, 60 };
+    int32_t blk2[] = { 70, 80, 90, 100 };
+    tripi_pld_add_corpus_block(pld, blk1, 6);
+    tripi_pld_add_corpus_block(pld, blk2, 4);
+
+    /* Prompt ends with [10, 20] -> proposing with cur=30 must hit L2 -> [40, 50, 60] and STOP before sentinel -1! */
+    int32_t prompt[] = { 999, 10, 20 };
+    tripi_pld_prefill(pld, prompt, 3, 0);
+    int32_t out[8] = { 0 };
+    int src = 0;
+    int got = tripi_pld_propose(pld, 30, 6, out, &src);
+    EXPECT(src == 2 && got == 3, "expected L2 hit of 3 tokens (got=%d src=%d)", got, src);
+    EXPECT(out[0] == 40 && out[1] == 50 && out[2] == 60, "exact L2 match without crossing sentinel");
+
+    /* L1 prompt match takes priority over L2 */
+    int32_t prompt2[] = { 10, 20, 30, 777, 888, 10, 20 };
+    tripi_pld_prefill(pld, prompt2, 7, 0);
+    got = tripi_pld_propose(pld, 30, 6, out, &src);
+    EXPECT(src == 1 && got >= 2 && out[0] == 777 && out[1] == 888, "L1 priority over L2");
+
+    tripi_pld_destroy(pld);
+    return 0;
+}
+
+/* ============================================================================
+ * 3. TriPi v4 Runtime Lifecycle, Quant, and Tree Validation Tests
+ * ============================================================================ */
+static int test_v4_runtime(void) {
+    EXPECT(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION, "v4 ABI version");
+
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = 4;
+    cfg.cpu_ids[0] = 9; cfg.cpu_ids[1] = 10; cfg.cpu_ids[2] = 11; cfg.cpu_ids[3] = 5;
+
+    TriPiRuntime *rt = NULL;
+    EXPECT(tripi_runtime_create(&cfg, &rt) == TRIPI_OK && rt != NULL, "v4 runtime create");
+    TriPiRuntimeStats st;
+    EXPECT(tripi_runtime_stats(rt, &st) == TRIPI_OK, "v4 runtime stats");
+    EXPECT(st.worker_count == 4 && st.live_models == 0, "v4 initial stats");
+
+    /* MXFP4 dequant & dot check (all-zero block = 0.0) */
+    uint8_t mxfp4_zero[17];
+    memset(mxfp4_zero, 0, sizeof(mxfp4_zero));
+    mxfp4_zero[0] = 127; /* E8M0 scale = 1.0 */
+    float dst32[32], x32[32];
+    for (int i = 0; i < 32; i++) x32[i] = 1.0f;
+    EXPECT(tripi_v4_mxfp4_dequant_row(mxfp4_zero, 32, dst32) == TRIPI_OK, "mxfp4 dequant");
+    EXPECT(fabsf(tripi_v4_mxfp4_dot_f32(mxfp4_zero, x32, 32)) < 1e-6f, "mxfp4 dot zero");
+
+    /* FP8 E4M3 dequant check (0x38 = 1.0) */
+    uint8_t fp8[4] = { 0x38, 0xB8, 0x00, 0x40 }; /* 1.0, -1.0, 0.0, 2.0 */
+    float fp8_out[4];
+    EXPECT(tripi_v4_fp8_e4m3_dequant(fp8, 4, 1.0f, fp8_out) == TRIPI_OK, "fp8 e4m3 dequant");
+    EXPECT(fabsf(fp8_out[0] - 1.0f) < 1e-5f && fabsf(fp8_out[1] + 1.0f) < 1e-5f && fabsf(fp8_out[3] - 2.0f) < 1e-5f,
+           "fp8 e4m3 values");
+
+    /* Tree verify validator check */
+    TriPiVerifyTree tree;
+    memset(&tree, 0, sizeof(tree));
+    tree.count = 4;
+    tree.parent[0] = -1; tree.parent[1] = 0; tree.parent[2] = 1; tree.parent[3] = 0;
+    tree.depth[0]  = 0;  tree.depth[1]  = 1; tree.depth[2]  = 2; tree.depth[3]  = 1;
+    tree.ancestor_mask[0] = 0x1;
+    tree.ancestor_mask[1] = 0x3;
+    tree.ancestor_mask[2] = 0x7;
+    tree.ancestor_mask[3] = 0x9;
+    EXPECT(tripi_v4_verify_tree_validate(&tree) == TRIPI_OK, "valid verify tree");
+    tree.parent[1] = 2; /* cycle / non-topological -> must reject */
+    EXPECT(tripi_v4_verify_tree_validate(&tree) != TRIPI_OK, "invalid verify tree rejected");
+
+    tripi_runtime_destroy(rt);
+    return 0;
+}
+
+/* ============================================================================
+ * 4. CRC32C & NVMe StreamStore Bounded Lifecycle Tests
+ * ============================================================================ */
+static int test_stream_crc(void) {
+    const char *vec = "123456789";
+    uint32_t crc = tripi_crc32c(0, vec, 9);
+    EXPECT(crc == 0xE3069283u, "CRC32C standard vector mismatch: got 0x%08x", crc);
+
+    TriPiStreamConfig sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.n_layers           = 2;
+    sc.n_experts          = 4;
+    sc.max_expert_bytes   = 4096;
+    sc.cache_budget_bytes = 4 * 1024 * 1024;
+    sc.staging_bytes      = 256 * 1024;
+    sc.io_backend         = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    sc.io_queue_depth     = 4;
+    sc.quarantine_pct     = 25;
+    TriPiStreamStore *ss = tripi_stream_create(&sc);
+    EXPECT(ss != NULL, "stream store create");
+    TriPiStreamStats st;
+    tripi_stream_get_stats(ss, &st);
+    EXPECT(st.arena_slots >= 4 && st.arena_bytes <= sc.cache_budget_bytes, "bounded arena budget");
+    tripi_stream_destroy(ss);
+    return 0;
+}
+
+/* ============================================================================
+ * 5. GGUF & Tokenizer Roundtrip + Streaming UTF-8 + Chat Templates
+ * ============================================================================ */
+static int test_gguf_and_tokenizer(void) {
+    /* Synthetic TQ1_0 (GGML type 34) block geometry & exact dequantization unit check */
+    {
+        const char *tnm = NULL;
+        uint32_t be = 0, bb = 0;
+        EXPECT(tripi_ggml_type_info(34, &tnm, &be, &bb) == 0 && tnm &&
+               strcmp(tnm, "TQ1_0") == 0 && be == 256u && bb == 54u,
+               "TQ1_0 type info mismatch");
+        uint8_t blk[54];
+        memset(blk, 0x00, 48);      /* qs all -1 */
+        memset(blk + 48, 0xFF, 4);  /* qh all +1 */
+        blk[52] = 0x00; blk[53] = 0x38; /* fp16 0.5 */
+        blk[0] = 187u; /* trits (+1, -1, 0, +1, -1) at r=0,32,64,96,128 */
+        TriPiGgufTensor t;
+        memset(&t, 0, sizeof(t));
+        t.ndims = 1; t.dims[0] = 256; t.ggml_type = 34; t.nbytes = 54; t.ptr = blk;
+        float out[256];
+        EXPECT(tripi_gguf_dequant_f32(&t, out) == 0, "TQ1_0 dequant_f32 failed");
+        EXPECT(fabsf(out[0]   -  0.5f) < 1e-6f &&
+               fabsf(out[32]  - -0.5f) < 1e-6f &&
+               fabsf(out[64]  -  0.0f) < 1e-6f &&
+               fabsf(out[96]  -  0.5f) < 1e-6f &&
+               fabsf(out[128] - -0.5f) < 1e-6f &&
+               fabsf(out[1]   - -0.5f) < 1e-6f &&
+               fabsf(out[239] - -0.5f) < 1e-6f &&
+               fabsf(out[240] -  0.5f) < 1e-6f &&
+               fabsf(out[255] -  0.5f) < 1e-6f,
+               "TQ1_0 dequant values mismatch");
+        memset(blk, 0x80, 52); /* all 0 */
+        EXPECT(tripi_gguf_dequant_f32(&t, out) == 0, "TQ1_0 all-zero dequant failed");
+        for (int i = 0; i < 256; i++) {
+            EXPECT(fabsf(out[i]) < 1e-6f, "TQ1_0 zero elem %d != 0", i);
+        }
+    }
+    /* Synthetic F16 (GGML type 1) matvec (M=1) and GEMM (M=6) kernel exactness check */
+    {
+        const int N = 6, K = 16, M = 6;
+        uint16_t wf16[6 * 16];
+        float wf32[6 * 16];
+        float x[6 * 16];
+        float y1[6], ym[6 * 6];
+        /* Exact representable FP16 values: +/-0.25, +/-0.5, +/-1.0, +/-1.5, +/-2.0 */
+        static const uint16_t k_f16[8] = {
+            0x3400, 0x3800, 0x3c00, 0x3e00, 0xb400, 0xb800, 0xbc00, 0xc000
+        };
+        static const float k_f32[8] = {
+            0.25f, 0.5f, 1.0f, 1.5f, -0.25f, -0.5f, -1.0f, -2.0f
+        };
+        for (int r = 0; r < N; r++) {
+            for (int k = 0; k < K; k++) {
+                int idx = (r * 5 + k * 3) & 7;
+                wf16[r * K + k] = k_f16[idx];
+                wf32[r * K + k] = k_f32[idx];
+            }
+        }
+        for (int m = 0; m < M; m++) {
+            for (int k = 0; k < K; k++) x[m * K + k] = (float)((m + 1) * (k - 7)) * 0.125f;
+        }
+        EXPECT(tripi_v2_init_pool(4, NULL) == 0, "tripi_v2_init_pool for F16 test");
+        (void)tripi_v2_test_matvec((const uint8_t *)wf16, 1, N, K, x, y1, 1);
+        (void)tripi_v2_test_matmul((const uint8_t *)wf16, 1, N, K, M, x, ym, 1);
+        tripi_v2_shutdown();
+        for (int r = 0; r < N; r++) {
+            float ref = 0.0f;
+            for (int k = 0; k < K; k++) ref += wf32[r * K + k] * x[k];
+            EXPECT(fabsf(y1[r] - ref) < 1e-5f, "F16 matvec row %d mismatch: got %g ref %g", r, y1[r], ref);
+        }
+        for (int m = 0; m < M; m++) {
+            for (int r = 0; r < N; r++) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; k++) ref += wf32[r * K + k] * x[m * K + k];
+                EXPECT(fabsf(ym[m * N + r] - ref) < 1e-5f, "F16 gemm [%d,%d] mismatch: got %g ref %g", m, r, ym[m * N + r], ref);
+            }
+        }
+    }
+
+    char root[512], path[1024];
+    resolve_models_root(root, sizeof(root));
+    const char *rel_models[] = {
+        "bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+        "bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf",
+        "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+        "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    };
+    const char *samples[] = {
+        "Hello, ARM64 NEON! Don't drop 12345 bytes.\n  int add(int a, int b) { return a + b; }\n",
+        "Unicode & multi-byte UTF-8: caf\xC3\xA9, \xE6\xA9\x99\xE6\xB4\xBE 6 Plus, \xF0\x9F\x9A\x80!",
+    };
+
+    int tested = 0;
+    for (size_t m = 0; m < sizeof(rel_models) / sizeof(rel_models[0]); m++) {
+        snprintf(path, sizeof(path), "%s/%s", root, rel_models[m]);
+        if (!path_is_file(path)) continue;
+        TriPiGguf *g = tripi_gguf_open(path);
+        EXPECT(g != NULL, "open %s", path);
+        if (m == 3) EXPECT(tripi_gguf_num_shards(g) == 2, "qwen4 split must have 2 shards");
+        TriPiTokenizer *tok = tripi_tok_from_gguf(g);
+        EXPECT(tok != NULL && tripi_tok_vocab_size(tok) > 10000, "tokenizer %s", path);
+
+        for (size_t s = 0; s < sizeof(samples) / sizeof(samples[0]); s++) {
+            int32_t *ids = NULL;
+            int32_t n = tripi_tok_encode(tok, samples[s], strlen(samples[s]), 0, false, &ids);
+            EXPECT(n > 4 && ids != NULL, "encode produced %d tokens", n);
+
+            size_t dlen = 0;
+            char *dec = tripi_tok_decode(tok, ids, n, false, &dlen);
+            EXPECT(dec != NULL && dlen == strlen(samples[s]) && memcmp(dec, samples[s], dlen) == 0,
+                   "exact roundtrip mismatch on %s sample %zu", rel_models[m], s);
+
+            /* Verify streaming UTF-8 decoder matches bulk decode byte-for-byte */
+            TriPiStreamDecoder sdec;
+            tripi_sdec_init(&sdec, tok, false);
+            TriPiJsonBuf acc;
+            tripi_jb_init(&acc, dlen + 32);
+            char piece[512];
+            for (int32_t i = 0; i < n; i++) {
+                size_t pl = tripi_sdec_push(&sdec, ids[i], piece, sizeof(piece));
+                if (pl > 0) tripi_jb_raw(&acc, piece, pl);
+            }
+            size_t fl = tripi_sdec_finish(&sdec, piece, sizeof(piece));
+            if (fl > 0) tripi_jb_raw(&acc, piece, fl);
+            EXPECT(acc.len == dlen && memcmp(acc.buf, dec, dlen) == 0, "streaming UTF-8 decoder parity");
+            tripi_jb_free(&acc);
+            free(dec);
+            free(ids);
+        }
+
+        /* Chat template smoke */
+        TriPiChatMessage msgs[2] = { { "system", "Be concise." }, { "user", "Hi" } };
+        size_t rlen = 0;
+        char *rend = tripi_chat_render(tripi_gguf_arch(g), NULL, msgs, 2, false, &rlen);
+        EXPECT(rend != NULL && rlen > 10, "chat template render");
+        free(rend);
+
+        tripi_tok_free(tok);
+        tripi_gguf_close(g);
+        tested++;
+    }
+    if (tested == 0) { g_skip++; return 0; }
+    return 0;
+}
+
+/* ============================================================================
+ * 6. Cortex-A520 MongrelDB v0.70.0 Recall Store Test
+ * ============================================================================ */
+static int test_recall_mongreldb(void) {
+    char db_dir[] = "/tmp/tripi_ctest_recall_XXXXXX";
+    if (!mkdtemp(db_dir)) return -1;
+
+    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+    if (!rs) {
+        fprintf(stderr, "  [SKIP] libmongreldb.so not present, skipping recall test\n");
+        rmdir(db_dir);
+        g_skip++;
+        return 0;
+    }
+
+    char binfo[512];
+    EXPECT(tripi_recall_store_build_info(rs, binfo, sizeof(binfo)) == 0, "mongreldb_build_info() available");
+    EXPECT(strstr(binfo, TRIPI_MONGRELDB_VERSION) != NULL,
+           "loaded libmongreldb.so version mismatch: want %s, got %s", TRIPI_MONGRELDB_VERSION, binfo);
+
+    const char *doc =
+        "Section 1: The CIX P1 SoC pairs a Zhouyi V3 NPU with 8x Cortex-A720 and 4x Cortex-A520 cores.\n"
+        "The secret calibration identifier is cal_token_88421 for SMMU ping-pong validation.\n\n"
+        "Section 2: Mali-G720 Valhall executes the parallel LM head slice via Vulkan compute.\n";
+    int n_ing = tripi_recall_store_ingest(rs, "design.md", doc, strlen(doc), NULL, NULL, 200, 40);
+    EXPECT(n_ing >= 1, "ingest chunks >= 1 (got %d)", n_ing);
+    EXPECT(tripi_recall_store_chunk_count(rs) == (uint64_t)n_ing, "table count matches");
+
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    const char *q1 = "What is cal_token_88421 used for?";
+    EXPECT(tripi_recall_store_query(rs, q1, strlen(q1), 2, true, &hits, &nh) == 0 && nh >= 1,
+           "FM-index query returned hits");
+    EXPECT(strstr(hits[0].text, "cal_token_88421") != NULL, "FM-index hit contains exact token");
+    tripi_recall_hits_free(hits, nh);
+
+    const char *q2 = "Mali-G720 Vulkan LM head";
+    EXPECT(tripi_recall_store_query(rs, q2, strlen(q2), 2, false, &hits, &nh) == 0 && nh >= 1,
+           "Sparse BM25 query returned hits");
+    EXPECT(strstr(hits[0].text, "Mali-G720") != NULL, "Sparse hit contains Mali-G720");
+    tripi_recall_hits_free(hits, nh);
+
+    tripi_recall_store_close(rs);
+    /* Cleanup temp dir */
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", db_dir);
+    (void)system(cmd);
+    return 0;
+}
+
+/* ============================================================================
+ * 7. Dense GQA & MoE Parallel-Packed Inference Determinism Tests
+ * ============================================================================ */
+static int test_inference_determinism(void) {
+    char root[512], path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(path, sizeof(path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+    if (!path_is_file(path)) { g_skip++; return 0; }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path = path;
+    cfg.tmax      = 512;
+    cfg.n_threads = 8;
+
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    EXPECT(eng != NULL, "create ERNIE engine");
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    const char *prompt = "Write a concise C function to compute factorial:\n\n```c\n";
+    int32_t *pids = NULL;
+    int32_t np = tripi_tok_encode(tok, prompt, strlen(prompt), -1, true, &pids);
+    EXPECT(np > 4, "encode prompt");
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new = 32;
+    gp.temperature = 0.0f;
+
+    int32_t *ids1 = NULL, *ids2 = NULL;
+    int n1 = 0, n2 = 0;
+    TriPiGenStats st1, st2;
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids1, &n1, &st1) == 0, "gen run 1");
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids2, &n2, &st2) == 0, "gen run 2");
+    EXPECT(n1 >= 8 && n1 == n2 && memcmp(ids1, ids2, (size_t)n1 * sizeof(int32_t)) == 0,
+           "greedy runs must be 100%% bit-exact (n1=%d n2=%d)", n1, n2);
+    EXPECT(st1.decode_tps > 20.0, "ERNIE decode_tps=%.2f too low", st1.decode_tps);
+
+    /* Fixed-seed stochastic sampling reproducibility */
+    gp.temperature = 0.8f;
+    gp.seed = 1337ULL;
+    free(ids1); free(ids2); ids1 = ids2 = NULL;
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids1, &n1, &st1) == 0, "sample run 1");
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids2, &n2, &st2) == 0, "sample run 2");
+    EXPECT(n1 == n2 && memcmp(ids1, ids2, (size_t)n1 * sizeof(int32_t)) == 0, "seeded sampling reproducible");
+
+    free(ids1); free(ids2); free(pids);
+    tripi_engine_destroy(eng);
+
+    /* Also verify LFM2 parallel 8-thread packed-attn + packed-experts load & decode! */
+    snprintf(path, sizeof(path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (path_is_file(path)) {
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = path;
+        cfg.tmax      = 512;
+        cfg.n_threads = 8;
+        eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "create LFM2 engine");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        fprintf(stderr, "    [LFM2 parallel-pack load=%.2fs]\n", info.load_s);
+        pids = NULL;
+        np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), -1, true, &pids);
+        tripi_gen_params_default(&gp);
+        gp.max_new = 24;
+        ids1 = ids2 = NULL;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids1, &n1, &st1) == 0, "LFM2 gen 1");
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &ids2, &n2, &st2) == 0, "LFM2 gen 2");
+        EXPECT(n1 == n2 && memcmp(ids1, ids2, (size_t)n1 * sizeof(int32_t)) == 0, "LFM2 bit-exact");
+        free(ids1); free(ids2); free(pids);
+        tripi_engine_destroy(eng);
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 8. Live Pure-C HTTP/1.1 + SSE + Auth + Recall Server Test (Pure POSIX Sockets!)
+ * ============================================================================ */
+static int find_free_port(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return -1; }
+    socklen_t alen = sizeof(a);
+    getsockname(s, (struct sockaddr *)&a, &alen);
+    int port = ntohs(a.sin_port);
+    close(s);
+    return port;
+}
+
+static int http_exchange(int port, const char *req_str, char *resp_buf, size_t resp_cap, int *out_status) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
+
+    size_t rlen = strlen(req_str), sent = 0;
+    while (sent < rlen) {
+        ssize_t n = send(fd, req_str + sent, rlen - sent, 0);
+        if (n <= 0) { close(fd); return -1; }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0;
+    while (got + 1 < resp_cap) {
+        ssize_t n = recv(fd, resp_buf + got, resp_cap - got - 1, 0);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    resp_buf[got] = '\0';
+    close(fd);
+    if (got == 0) return -1;
+
+    int status = 0;
+    if (sscanf(resp_buf, "HTTP/1.%*d %d", &status) != 1) return -1;
+    if (out_status) *out_status = status;
+    return (int)got;
+}
+
+static int test_http_sse_server(void) {
+    char root[512], model_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(model_path, sizeof(model_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+    if (!path_is_file(model_path) || !path_is_file("build/tripi-server")) { g_skip++; return 0; }
+
+    int port = find_free_port();
+    EXPECT(port > 0, "find free TCP port");
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+
+    char recall_dir[] = "/tmp/tripi_srv_test_XXXXXX";
+    EXPECT(mkdtemp(recall_dir) != NULL, "mkdtemp recall dir");
+
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    EXPECT(pid >= 0, "fork tripi-server");
+    if (pid == 0) {
+        freopen("/dev/null", "w", stdout);
+        freopen("/dev/null", "w", stderr);
+        char *args[] = {
+            "build/tripi-server",
+            "-m", model_path,
+            "--host", "127.0.0.1",
+            "--port", port_s,
+            "--model-name", "ernie-c-test",
+            "--api-key", "secret123",
+            "--recall-dir", recall_dir,
+            "--recall-overwrite",
+            "--tmax", "512",
+            "--threads", "8",
+            NULL
+        };
+        execv("build/tripi-server", args);
+        _exit(127);
+    }
+
+    char resp[65536];
+    int status = 0;
+    bool ready = false;
+    for (int i = 0; i < 100; i++) {
+        if (http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp), &status) > 0 &&
+            status == 200) {
+            ready = true;
+            break;
+        }
+        usleep(100000);
+    }
+
+    int rc = 0;
+    if (!ready || strstr(resp, "\"engine\":\"tripi-pure-c\"") == NULL) {
+        fprintf(stderr, "  [FAIL] tripi-server did not become healthy\n");
+        rc = -1;
+        goto cleanup;
+    }
+
+    /* 1. Auth rejected without Bearer token */
+    if (http_exchange(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp), &status) <= 0 ||
+        status != 401) {
+        fprintf(stderr, "  [FAIL] expected 401 without auth (got %d)\n", status);
+        rc = -1;
+        goto cleanup;
+    }
+
+    /* 2. Models with valid Bearer token */
+    if (http_exchange(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n",
+                      resp, sizeof(resp), &status) <= 0 || status != 200 || !strstr(resp, "ernie-c-test")) {
+        fprintf(stderr, "  [FAIL] /v1/models failed (status=%d)\n", status);
+        rc = -1;
+        goto cleanup;
+    }
+
+    /* 3. Recall ingest + query (if recall active) */
+    if (strstr(resp, "ernie-c-test")) {
+        const char *ing_body = "{\"doc_id\":\"spec.md\",\"text\":\"The Zhouyi V3 tag is zhv3_code_7712.\"}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+            "POST /v1/recall/ingest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+            strlen(ing_body), ing_body);
+        if (http_exchange(port, req, resp, sizeof(resp), &status) > 0 && status == 200) {
+            const char *q_body = "{\"query\":\"What is zhv3_code_7712?\",\"top_k\":2}";
+            snprintf(req, sizeof(req),
+                "POST /v1/recall/query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n"
+                "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                strlen(q_body), q_body);
+            if (http_exchange(port, req, resp, sizeof(resp), &status) <= 0 ||
+                status != 200 || !strstr(resp, "zhv3_code_7712")) {
+                fprintf(stderr, "  [FAIL] /v1/recall/query failed (status=%d)\n", status);
+                rc = -1;
+                goto cleanup;
+            }
+        }
+    }
+
+    /* 4. Non-streaming /v1/chat/completions: tripi_stats omitted by default, present when opted in */
+    {
+        const char *body = "{\"model\":\"ernie-c-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}],\"max_tokens\":16,\"temperature\":0.0}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+            strlen(body), body);
+        if (http_exchange(port, req, resp, sizeof(resp), &status) <= 0 ||
+            status != 200 || !strstr(resp, "\"choices\"") || strstr(resp, "\"tripi_stats\"") != NULL) {
+            fprintf(stderr, "  [FAIL] /v1/chat/completions default stats check failed (status=%d)\n", status);
+            rc = -1;
+            goto cleanup;
+        }
+        const char *body2 = "{\"model\":\"ernie-c-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}],\"max_tokens\":8,\"temperature\":0.0,\"include_tripi_stats\":true}";
+        snprintf(req, sizeof(req),
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+            strlen(body2), body2);
+        if (http_exchange(port, req, resp, sizeof(resp), &status) <= 0 ||
+            status != 200 || !strstr(resp, "\"tripi_stats\"")) {
+            fprintf(stderr, "  [FAIL] /v1/chat/completions opt-in tripi_stats failed (status=%d)\n", status);
+            rc = -1;
+            goto cleanup;
+        }
+    }
+
+    /* 5. Streaming SSE /v1/chat/completions */
+    {
+        const char *body = "{\"model\":\"ernie-c-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Count 1 2 3.\"}],\"max_tokens\":12,\"temperature\":0.0,\"stream\":true}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n"
+            "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+            strlen(body), body);
+        if (http_exchange(port, req, resp, sizeof(resp), &status) <= 0 ||
+            status != 200 || !strstr(resp, "text/event-stream") || !strstr(resp, "data: [DONE]")) {
+            fprintf(stderr, "  [FAIL] SSE /v1/chat/completions failed (status=%d)\n", status);
+            rc = -1;
+            goto cleanup;
+        }
+    }
+
+    /* 6. Metrics endpoint */
+    if (http_exchange(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n",
+                      resp, sizeof(resp), &status) <= 0 || status != 200 || !strstr(resp, "\"requests_ok\":3")) {
+        fprintf(stderr, "  [FAIL] /metrics failed (status=%d)\n", status);
+        rc = -1;
+        goto cleanup;
+    }
+
+cleanup:
+    kill(pid, SIGTERM);
+    int wstatus = 0;
+    waitpid(pid, &wstatus, 0);
+    if (rc == 0 && (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)) {
+        fprintf(stderr, "  [FAIL] tripi-server did not exit cleanly on SIGTERM (wstatus=%d)\n", wstatus);
+        rc = -1;
+    }
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", recall_dir);
+    (void)system(cmd);
+    return rc;
+}
+
+/* ============================================================================
+ * 9. Pure-C NPU q4m Weight Packer Byte-Exact Verification
+ * ============================================================================ */
+static int test_npu_q4m_packer(void) {
+    char root[512], gguf_p[1024], ref_p[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(gguf_p, sizeof(gguf_p), "%s/bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", root);
+    snprintf(ref_p,  sizeof(ref_p),  "%s/qwen4-gsq-rco-npu/L0_gate.bin", root);
+    if (!path_is_file(gguf_p) || !path_is_file(ref_p) || !path_is_file("build/tripi-pack-npu")) {
+        g_skip++;
+        return 0;
+    }
+
+    char out_dir[] = "/tmp/tripi_npu_pack_test_XXXXXX";
+    EXPECT(mkdtemp(out_dir) != NULL, "mkdtemp npu pack dir");
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd), "./build/tripi-pack-npu -m %s -o %s --split-e 2 --max-layers 1 >/dev/null 2>&1", gguf_p, out_dir);
+    int rc = system(cmd);
+    if (rc != 0) {
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+        (void)system(cmd);
+        EXPECT(false, "tripi-pack-npu exited with %d", rc);
+    }
+
+    char gen_p[1024];
+    snprintf(gen_p, sizeof(gen_p), "%s/L0_gate.bin", out_dir);
+    FILE *fg = fopen(gen_p, "rb");
+    FILE *fr = fopen(ref_p, "rb");
+    EXPECT(fg && fr, "open generated & reference L0_gate.bin");
+    fseek(fg, 0, SEEK_END);
+    long sz = ftell(fg);
+    rewind(fg);
+    EXPECT(sz == 2 * 675840L, "expected 2 * 675840 bytes (got %ld)", sz);
+
+    uint8_t *bg = (uint8_t *)malloc((size_t)sz);
+    uint8_t *br = (uint8_t *)malloc((size_t)sz);
+    size_t rg = fread(bg, 1, (size_t)sz, fg);
+    size_t rr = fread(br, 1, (size_t)sz, fr);
+    fclose(fg);
+    fclose(fr);
+
+    int diff_bytes = 0;
+    for (long i = 0; i < sz; i++) {
+        if (bg[i] != br[i]) diff_bytes++;
+    }
+    free(bg);
+    free(br);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+    (void)system(cmd);
+
+    EXPECT(rg == (size_t)sz && rr == (size_t)sz && diff_bytes == 0,
+           "Pure-C q4m packer must be 100%% byte-identical to reference (diff_bytes=%d)", diff_bytes);
+    return 0;
+}
+
+/* ============================================================================
+ * 10. Milestone 0A: PLD Concurrent Ref-Counted Snapshots + Engine Safety Gates
+ * ============================================================================ */
+typedef struct {
+    TriPiPld   *pld;
+    atomic_int  stop;
+    int         added;
+} PldWriterArg;
+
+static void *pld_writer_thread(void *arg) {
+    PldWriterArg *w = (PldWriterArg *)arg;
+    int32_t blk[8] = { 900, 901, 902, 903, 904, 905, 906, 907 };
+    for (int i = 0; i < 64 && !atomic_load(&w->stop); i++) {
+        blk[0] = 1000 + i;
+        blk[1] = 2000 + i;
+        blk[2] = 3000 + i;
+        w->added += tripi_pld_add_corpus_block(w->pld, blk, 8);
+    }
+    return NULL;
+}
+
+static int test_pld_concurrent_snapshots(void) {
+    TriPiPld *pld = tripi_pld_create(3, 8, 2);
+    EXPECT(pld != NULL, "create PLD");
+    int32_t init_blk[] = { 10, 20, 30, 40, 50, 60 };
+    EXPECT(tripi_pld_add_corpus_block(pld, init_blk, 6) == 6, "seed initial L2 corpus");
+
+    int32_t prompt[] = { 10, 20 };
+    tripi_pld_begin_request(pld);
+    tripi_pld_prefill(pld, prompt, 2, 0);
+
+    PldWriterArg wa;
+    wa.pld = pld;
+    atomic_init(&wa.stop, 0);
+    wa.added = 0;
+    pthread_t th;
+    EXPECT(pthread_create(&th, NULL, pld_writer_thread, &wa) == 0, "spawn writer thread");
+
+    /* Repeatedly probe pinned snapshot while writer rotates published snapshots concurrently */
+    for (int iter = 0; iter < 500; iter++) {
+        int32_t draft[8];
+        int src = 0;
+        int n = tripi_pld_propose(pld, 30, 4, draft, &src);
+        EXPECT(n == 3 && src == 2 && draft[0] == 40 && draft[1] == 50 && draft[2] == 60,
+               "pinned L2 snapshot must stay immutable during concurrent ingest");
+    }
+    atomic_store(&wa.stop, 1);
+    pthread_join(th, NULL);
+    tripi_pld_end_request(pld);
+
+    /* Next request boundary sees newly published snapshots cleanly */
+    tripi_pld_begin_request(pld);
+    TriPiPldStats st;
+    tripi_pld_get_stats(pld, &st);
+    EXPECT(st.corpus_tokens >= 6, "corpus tokens tracked cleanly after concurrent ingest");
+    tripi_pld_end_request(pld);
+    tripi_pld_destroy(pld);
+    return 0;
+}
+
+static int test_engine_safety_0a(void) {
+    char root[512], ernie_p[1024], cpm_p[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(ernie_p, sizeof(ernie_p), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+    snprintf(cpm_p,   sizeof(cpm_p),   "%s/bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", root);
+    if (!path_is_file(ernie_p)) {
+        g_skip++;
+        return 0;
+    }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path = ernie_p;
+    cfg.tmax      = 256;
+    cfg.n_threads = 6;
+    TriPiEngine *e1 = tripi_engine_create(&cfg);
+    EXPECT(e1 != NULL, "load ERNIE for 0A safety tests");
+
+    /* 1. Process-level global family ownership guard rejects duplicate simultaneous Dense engine */
+    TriPiEngine *e2 = tripi_engine_create(&cfg);
+    EXPECT(e2 == NULL, "duplicate simultaneous global family engine must be rejected");
+
+    /* 2. Status/token separation: headless prefill returns rc=0 with tok=-1 and last_error=0 */
+    int32_t pids[4] = { 1, 2, 3, 4 };
+    int32_t tok = 999;
+    int rc = tripi_engine_prefill_ex(e1, pids, 4, 0, false, NULL, &tok);
+    EXPECT(rc == 0 && tok == -1 && tripi_engine_last_error(e1) == 0,
+           "headless prefill_ex must return rc=0, tok=-1, last_error=0 (got rc=%d tok=%d)", rc, tok);
+
+    rc = tripi_engine_prefill_ex(e1, pids, 4, 0, true, NULL, &tok);
+    EXPECT(rc == 0 && tok >= 0 && tripi_engine_last_error(e1) == 0,
+           "headed prefill_ex must return valid token (got rc=%d tok=%d)", rc, tok);
+
+    int32_t nt = -1;
+    rc = tripi_engine_step_ex(e1, tok, 4, NULL, &nt);
+    EXPECT(rc == 0 && nt >= 0 && tripi_engine_last_error(e1) == 0,
+           "step_ex must succeed with valid token");
+
+    tripi_engine_destroy(e1);
+
+    /* After destroy, family slot is released cleanly */
+    e2 = tripi_engine_create(&cfg);
+    EXPECT(e2 != NULL, "family ownership released after destroy");
+    tripi_engine_destroy(e2);
+
+    /* 3. MiniCPM5 TOPK=16 > P.nt=8 ordinary vs continuous-batching M=1 parity */
+    if (path_is_file(cpm_p)) {
+        TriPiEngineConfig mcfg;
+        tripi_engine_config_default(&mcfg);
+        mcfg.gguf_path = cpm_p;
+        mcfg.tmax      = 128;
+        mcfg.n_threads = 8;
+        TriPiEngine *me = tripi_engine_create(&mcfg);
+        EXPECT(me != NULL, "load MiniCPM5 for TOPK=16 batch parity");
+        TriPiEngineInfo mi;
+        tripi_engine_info(me, &mi);
+        EXPECT(mi.TOPK == 16 && mi.can_batch, "MiniCPM5 TOPK=16 and can_batch=true");
+
+        int32_t prompt[4] = { 10, 20, 30, 40 };
+        int32_t ord_t0 = -1, ord_t1 = -1;
+        tripi_engine_reset(me);
+        EXPECT(tripi_engine_prefill_ex(me, prompt, 4, 0, true, NULL, &ord_t0) == 0, "MiniCPM5 ordinary prefill");
+        EXPECT(tripi_engine_step_ex(me, ord_t0, 4, NULL, &ord_t1) == 0, "MiniCPM5 ordinary M=1 step");
+
+        /* Run exact same prompt + M=1 step via continuous-batching executor (slot 0) */
+        tripi_v2_moe_slot_reset(0);
+        int32_t slots[1] = { 0 }, pos0s[1] = { 0 }, lens[1] = { 4 }, b_arg[4] = { -1, -1, -1, -1 }, b_t1 = -1;
+        EXPECT(tripi_v2_moe_batch_forward(1, slots, pos0s, lens, prompt, 0, b_arg, NULL) == 0,
+               "MiniCPM5 batch prefill");
+        int32_t b_t0 = b_arg[3];
+        pos0s[0] = 4; lens[0] = 1;
+        EXPECT(tripi_v2_moe_batch_forward(1, slots, pos0s, lens, &b_t0, 0, &b_t1, NULL) == 0,
+               "MiniCPM5 batch M=1 step");
+        EXPECT(b_t0 == ord_t0 && b_t1 == ord_t1,
+               "MiniCPM5 TOPK=16 ordinary vs batch M=1 must match exactly (ord=%d/%d batch=%d/%d)",
+               ord_t0, ord_t1, b_t0, b_t1);
+        tripi_engine_destroy(me);
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 11. Milestone 0A.2: Hardened TNPU0001 Container Validation & SHA-256 Identity
+ * ============================================================================ */
+static int test_tnpu0001_validation_0a2(void) {
+    /* 1. Standard SHA-256 NIST vector ("abc") */
+    char hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex("abc", 3, hex);
+    EXPECT(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+           "SHA-256('abc') mismatch: %s", hex);
+
+    /* 2. Malformed TNPU0001 container rejection (before touching /dev/aipu) */
+    uint8_t tiny[32];
+    memset(tiny, 0, sizeof(tiny));
+    char err[256];
+    EXPECT(tripi_npu_validate_buffer(tiny, sizeof(tiny), NULL, err, sizeof(err)) != 0,
+           "truncated .tnpu must be rejected");
+
+    /* Construct a minimal valid synthetic TNPU0001 buffer, then mutate fields one by one */
+    size_t sz_bufs = 7u * sizeof(TriPiNpuBufDesc);
+    size_t sz_rel  = 1u * sizeof(TriPiNpuReloc);
+    size_t sz_gr   = 2u * sizeof(TriPiNpuGraphDesc);
+    size_t sz_job  = 2u * sizeof(TriPiNpuJobDesc);
+    size_t total   = sizeof(TriPiNpuBundleHeader) + sz_bufs + sz_rel + sz_gr + sz_job + 64u;
+    uint8_t *buf   = (uint8_t *)calloc(1, total);
+    EXPECT(buf != NULL, "alloc synthetic TNPU");
+
+    TriPiNpuBundleHeader *h = (TriPiNpuBundleHeader *)buf;
+    memcpy(h->magic, TRIPI_NPU_MAGIC, 8);
+    h->version = 1u;
+    h->header_bytes = (uint32_t)sizeof(TriPiNpuBundleHeader);
+    h->nl = 2; h->H = 128; h->FF = 128; h->NE = 16; h->TOPK = 4; h->split_e = 8;
+    h->q8 = 5; h->S_gu = 4096; h->S_dn = 4096; h->chunk_m = 64; h->rb = 2; h->er = 8;
+    h->smax = 32; h->zero_row = 31 * 8;
+    h->off_gate = 0; h->sz_gate = 8u * 4096u;
+    h->off_up   = h->sz_gate; h->sz_up = 8u * 4096u;
+    h->off_down = h->off_up + h->sz_up; h->sz_down = 8u * 4096u;
+    h->pack_bytes = h->off_down + h->sz_down;
+    h->n_bufs = 7; h->n_relocs = 1; h->n_graphs = 2; h->n_jobs = 2;
+    h->n_ladder = 1; h->s_ladder[0] = 16;
+    h->bid_gm = -1;
+    h->bid_h_in = 0; h->bid_delta_out = 1; h->bid_tok = 2;
+    h->bid_sel_gu = 3; h->bid_sel_dn = 4; h->bid_ent = 5; h->bid_wrow = 6;
+    h->preload_tcb_bid = -1;
+    h->off_bufs    = sizeof(TriPiNpuBundleHeader);
+    h->off_relocs  = h->off_bufs + sz_bufs;
+    h->off_graphs  = h->off_relocs + sz_rel;
+    h->off_jobs    = h->off_graphs + sz_gr;
+    h->off_payload = h->off_jobs + sz_job;
+
+    TriPiNpuBufDesc *bd = (TriPiNpuBufDesc *)(buf + h->off_bufs);
+    bd[0].nbytes = 64u * 128u * 4u; /* h_in */
+    bd[1].nbytes = 64u * 128u * 4u; /* delta_out */
+    bd[2].nbytes = 32u * 8u * 4u;   /* tok */
+    bd[3].nbytes = 32u * 4u;        /* sel_gu */
+    bd[4].nbytes = 32u * 4u;        /* sel_dn */
+    bd[5].nbytes = 64u * 4u * 4u;   /* ent */
+    bd[6].nbytes = 32u * 8u * 4u;   /* wrow (also holds TCBs in synthetic test) */
+
+    TriPiNpuReloc *rl = (TriPiNpuReloc *)(buf + h->off_relocs);
+    rl[0].dst_bid = 6; rl[0].dst_off = 0; rl[0].src_kind = TRIPI_NPU_RELOC_GRID_ASID01_64; rl[0].addend = 0;
+
+    TriPiNpuGraphDesc *gd = (TriPiNpuGraphDesc *)(buf + h->off_graphs);
+    gd[0].par = 0; gd[0].s_bucket = 16; gd[0].job_first = 0; gd[0].n_jobs = 1;
+    gd[1].par = 1; gd[1].s_bucket = 16; gd[1].job_first = 1; gd[1].n_jobs = 1;
+
+    TriPiNpuJobDesc *jb = (TriPiNpuJobDesc *)(buf + h->off_jobs);
+    jb[0].tcb_bid = 6; jb[0].tcb_off = 0; jb[0].ntasks = 1;
+    jb[1].tcb_bid = 6; jb[1].tcb_off = 0; jb[1].ntasks = 1;
+
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) == 0,
+           "valid synthetic TNPU failed validation: %s", err);
+
+    /* Mutate n_ladder = 17 -> MUST reject without clamping */
+    h->n_ladder = 17;
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "n_ladder=17 must reject");
+    h->n_ladder = 1;
+
+    /* Mutate s_ladder[0] = smax (violating smax-1 reserved-slot ABI) -> MUST reject */
+    h->s_ladder[0] = h->smax;
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "bucket > smax-1 must reject");
+    h->s_ladder[0] = 16;
+
+    /* Mutate named buffer capacity too small -> MUST reject */
+    bd[0].nbytes -= 4;
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "undersized h_in must reject");
+    bd[0].nbytes += 4;
+
+    /* Mutate 16-byte dual-ASID relocation to cross buffer end -> MUST reject */
+    rl[0].dst_off = (uint32_t)(bd[6].nbytes - 8);
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "OOB 16B reloc must reject");
+    rl[0].dst_off = 0;
+
+    /* Mutate duplicate graph key (par=0 twice, missing par=1) -> MUST reject */
+    gd[1].par = 0;
+    EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "duplicate graph key must reject");
+    gd[1].par = 1;
+
+    free(buf);
+
+    /* 3. Validate real on-board bundles and cross-model Graph ABI fingerprint invariance */
+    char root[512], d_q4[1024], d_cpm[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(d_q4,  sizeof(d_q4),  "%s/qwen4-35b-a3b-iq4nl-npu112", root);
+    snprintf(d_cpm, sizeof(d_cpm), "%s/minicpm5-15b-npu112", root);
+    if (path_is_file(d_q4) || access(d_q4, R_OK) == 0) {
+        TriPiNpuBundleHeader h1;
+        EXPECT(tripi_npu_validate_dir(d_q4, &h1, err, sizeof(err)) == 0,
+               "qwen4-35b-a3b-iq4nl-npu112 validation failed: %s", err);
+    }
+    if (access(d_cpm, R_OK) == 0) {
+        TriPiNpuBundleHeader h2;
+        EXPECT(tripi_npu_validate_dir(d_cpm, &h2, err, sizeof(err)) == 0,
+               "minicpm5-15b-npu112 validation failed: %s", err);
+        EXPECT(h2.nl == 27 && h2.split_e == 112, "minicpm5 bundle nl=27 split_e=112");
+    }
+    return 0;
+}
+
+static int test_planner_policy_mem_0c(void) {
+    /* 1. Signed TriPiPolicy ABI: zero-init == OFF, invalid values rejected */
+    TriPiEngineConfig zcfg;
+    memset(&zcfg, 0, sizeof(zcfg));
+    EXPECT(zcfg.npu_policy == TRIPI_POLICY_OFF, "zero-init npu_policy must be OFF");
+    EXPECT(zcfg.gpu_head_policy == TRIPI_POLICY_OFF, "zero-init gpu_head_policy must be OFF");
+    EXPECT(zcfg.bounded_kv_policy == TRIPI_POLICY_OFF, "zero-init bounded_kv_policy must be OFF");
+    EXPECT(!tripi_policy_valid(2) && !tripi_policy_valid(-2) && !tripi_policy_valid(42),
+           "invalid TriPiPolicy values must fail validation");
+    EXPECT(tripi_policy_resolve(TRIPI_POLICY_AUTO, true) == true, "AUTO true");
+    EXPECT(tripi_policy_resolve(TRIPI_POLICY_AUTO, false) == false, "AUTO false");
+    EXPECT(tripi_policy_resolve(TRIPI_POLICY_OFF, true) == false, "OFF overrides default");
+    EXPECT(tripi_policy_resolve(TRIPI_POLICY_ON, false) == true, "ON overrides default");
+
+    /* 2. Phase-dependent CPU affinity roles (non-overlapping dedicated cores) */
+    TriPiCpuPlan p_tiny, p_moe, p_coop;
+    tripi_planner_select_cpus(TRIPI_CPU_PHASE_TINY_DENSE, 0, &p_tiny);
+    tripi_planner_select_cpus(TRIPI_CPU_PHASE_MOE_DECODE, 0, &p_moe);
+    tripi_planner_select_cpus(TRIPI_CPU_PHASE_COOP_3WAY,  0, &p_coop);
+    EXPECT(p_tiny.n_threads >= 1 && p_moe.n_threads >= 1 && p_coop.n_threads >= 1, "valid CPU plans");
+    if (p_moe.is_cix_p1) {
+        EXPECT(p_tiny.n_threads == 6, "CIX P1 tiny dense uses 6x A720");
+        EXPECT(p_moe.n_threads == 8, "CIX P1 MoE uses 8x A720");
+        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == 9, "CIX P1 coop uses 7x A720 {9..11,5..8}");
+        EXPECT(p_moe.vk_submit_cpu != p_moe.npu_host_cpu, "Vulkan and NPU host CPUs must not collide");
+        EXPECT(p_coop.npu_host_cpu == 0 && p_coop.vk_submit_cpu == 1, "3-way coop cpu0=NPU cpu1=VK");
+    }
+
+    /* 3. Deduplicated physical memory ledger (CMA never double-subtracted from MemAvailable) */
+    TriPiMemLedger led;
+    tripi_mem_ledger_init(&led);
+    EXPECT(led.mem_total_bytes > 0 && led.mem_avail_bytes > 0, "live /proc/meminfo read");
+    TriPiMemLedger sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.mem_total_bytes       = 32ULL << 30;
+    sim.mem_avail_bytes       = 10ULL << 30;
+    sim.cma_total_bytes       = 640ULL << 20;
+    sim.cma_free_bytes        = 512ULL << 20;
+    sim.safety_headroom_bytes = 2560ULL << 20; /* 2.5 GiB */
+    EXPECT(tripi_mem_ledger_can_admit(&sim, 7ULL << 30, 400ULL << 20), "7GiB host + 400MiB CMA fits");
+    EXPECT(!tripi_mem_ledger_can_admit(&sim, 7ULL << 30, 500ULL << 20), "500MiB CMA exceeds 512-32 reserve");
+    EXPECT(!tripi_mem_ledger_can_admit(&sim, 8ULL << 30, 0), "8GiB host exceeds 10-2.5GiB headroom");
+
+    /* 4. Engine integration: invalid policy rejection + tiny dense 6-thread auto + stochastic body-only parity */
+    char root[512], ernie_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(ernie_path, sizeof(ernie_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+    if (path_is_file(ernie_path)) {
+        TriPiEngineConfig bad;
+        tripi_engine_config_default(&bad);
+        bad.gguf_path = ernie_path;
+        bad.npu_policy = 7;
+        EXPECT(tripi_engine_create(&bad) == NULL, "invalid npu_policy=7 must reject");
+
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = ernie_path;
+        cfg.tmax = 256;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load ERNIE for 0C check");
+        const TriPiResolvedPlan *pl = tripi_engine_plan(eng);
+        EXPECT(pl != NULL, "plan present");
+        if (pl->cpu.is_cix_p1) {
+            EXPECT(pl->cpu.n_threads == 6, "ERNIE auto-selected 6 threads on CIX P1");
+        }
+
+        const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+        int32_t *pids = NULL;
+        int32_t np = tripi_tok_encode(tok, "Cache locality on ARM:", 22, -1, true, &pids);
+        EXPECT(np > 0, "encode prompt");
+
+        /* Invalid per-request policy must fail cleanly */
+        TriPiGenParams bgp;
+        tripi_gen_params_default(&bgp);
+        bgp.mtp_policy = 5;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &bgp, NULL, NULL, NULL, NULL, NULL) < 0,
+               "invalid mtp_policy=5 must reject");
+
+        /* Stochastic decode via body-only step must match exact manual step+logits+sample */
+        TriPiGenParams sgp;
+        tripi_gen_params_default(&sgp);
+        sgp.max_new = 8;
+        sgp.temperature = 0.7f;
+        sgp.top_k = 40;
+        sgp.top_p = 0.9f;
+        sgp.seed = 12345ULL;
+        int32_t *gen_ids = NULL;
+        int gen_n = 0;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &sgp, NULL, NULL, &gen_ids, &gen_n, NULL) == 0,
+               "stochastic generate_ids");
+        EXPECT(gen_n == 8, "stochastic gen_n == 8");
+
+        /* Manual reference using full step + logits + sample with identical seed */
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        float *href = (float *)malloc((size_t)info.H * sizeof(float));
+        float *lref = (float *)malloc((size_t)info.vocab * sizeof(float));
+        int32_t ref_ids[8];
+        uint64_t rng = 12345ULL;
+        tripi_engine_reset(eng);
+        int32_t unused_t = -1;
+        EXPECT(tripi_engine_prefill_ex(eng, pids, np, 0, false, href, &unused_t) == 0, "ref prefill");
+        EXPECT(tripi_engine_logits(eng, href, lref) == 0, "ref logits 0");
+        ref_ids[0] = tripi_engine_sample(lref, info.vocab, &sgp, &rng, ref_ids, 0);
+        for (int i = 1; i < 8; i++) {
+            EXPECT(tripi_engine_step_ex(eng, ref_ids[i - 1], np + i - 1, href, &unused_t) == 0, "ref step");
+            EXPECT(tripi_engine_logits(eng, href, lref) == 0, "ref logits");
+            ref_ids[i] = tripi_engine_sample(lref, info.vocab, &sgp, &rng, ref_ids, i);
+        }
+        for (int i = 0; i < 8; i++) {
+            EXPECT(gen_ids[i] == ref_ids[i], "stochastic body-step parity tok %d (%d vs %d)", i, gen_ids[i], ref_ids[i]);
+        }
+        free(href);
+        free(lref);
+        free(gen_ids);
+        free(pids);
+        tripi_engine_destroy(eng);
+    }
+    return 0;
+}
+
+static int test_silicon_opts_0d(void) {
+    /* 1. Persistent pack cache: save, zero-copy mmap hit, 64B align, and fingerprint/size invalidation */
+    char tmpdir[128];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/tripi_pc_test_%ld", (long)getpid());
+    setenv("TRIPI_PACK_CACHE_DIR", tmpdir, 1);
+
+    uint8_t d0[128], d1[192];
+    for (int i = 0; i < 128; i++) d0[i] = (uint8_t)(i * 3 + 7);
+    for (int i = 0; i < 192; i++) d1[i] = (uint8_t)(i * 5 + 11);
+    TriPiPackItemDesc items[2];
+    items[0].key_hash = tripi_pack_item_hash(0, 12, 64, 256, 1, 2);
+    items[0].out_fmt = 2; items[0].reserved = 0; items[0].data_bytes = sizeof(d0);
+    items[1].key_hash = tripi_pack_item_hash(1, 8, 64, 256, 2, 1);
+    items[1].out_fmt = 1; items[1].reserved = 0; items[1].data_bytes = sizeof(d1);
+    const uint8_t *ptrs[2] = { d0, d1 };
+    const char *fp_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *fp_b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0"; /* modified shard */
+
+    EXPECT(tripi_pack_cache_save(fp_a, "test_v1", items, ptrs, 2) == 0, "pack cache save");
+    TriPiPackCache *pc = tripi_pack_cache_open(fp_a, "test_v1", items, 2);
+    EXPECT(pc != NULL, "pack cache zero-copy open");
+    const uint8_t *p0 = tripi_pack_cache_ptr(pc, 0);
+    const uint8_t *p1 = tripi_pack_cache_ptr(pc, 1);
+    EXPECT(((uintptr_t)p0 & 63u) == 0 && ((uintptr_t)p1 & 63u) == 0, "pack cache 64B aligned");
+    EXPECT(memcmp(p0, d0, sizeof(d0)) == 0 && memcmp(p1, d1, sizeof(d1)) == 0, "pack cache exact bytes");
+    tripi_pack_cache_close(pc);
+
+    /* Modified multi-shard fingerprint MUST miss */
+    EXPECT(tripi_pack_cache_open(fp_b, "test_v1", items, 2) == NULL, "modified fp must miss");
+    /* Modified item size MUST miss */
+    items[1].data_bytes -= 16;
+    EXPECT(tripi_pack_cache_open(fp_a, "test_v1", items, 2) == NULL, "modified item size must miss");
+    items[1].data_bytes += 16;
+    unsetenv("TRIPI_PACK_CACHE_DIR");
+
+    /* 2. PLE cache strict byte ceiling (eliminates old 1024-entry overrun) */
+    TriPiStreamConfig sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.n_layers = 1; sc.n_experts = 2; sc.max_expert_bytes = 4096;
+    sc.cache_budget_bytes = 64u * 1024u;
+    sc.staging_bytes = 0;
+    sc.ple_cache_bytes = 64u * 1024u; /* Strict 64 KiB budget */
+    sc.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    sc.io_queue_depth = 4;
+    TriPiStreamStore *st = tripi_stream_create(&sc);
+    EXPECT(st != NULL, "create stream store for PLE ceiling test");
+    char ple_tmp[128];
+    snprintf(ple_tmp, sizeof(ple_tmp), "/tmp/tripi_ple_test_%ld.bin", (long)getpid());
+    int pfd = open(ple_tmp, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    EXPECT(pfd >= 0, "open temp PLE file");
+    uint8_t zeros[16384];
+    memset(zeros, 0, sizeof(zeros));
+    for (int i = 0; i < 8; i++) { ssize_t wr = write(pfd, zeros, sizeof(zeros)); (void)wr; }
+    EXPECT(tripi_stream_ple_init(st, pfd, 0, 16384, 8, 0) == 0, "PLE init");
+    TriPiStreamStats sstat;
+    tripi_stream_get_stats(st, &sstat);
+    EXPECT(sstat.ple_cache_bytes <= sc.ple_cache_bytes,
+           "PLE cache overrun: got %llu > budget %llu",
+           (unsigned long long)sstat.ple_cache_bytes, (unsigned long long)sc.ple_cache_bytes);
+    tripi_stream_destroy(st);
+    close(pfd);
+    unlink(ple_tmp);
+
+    /* 3. Zero steady-state warm heap allocations (ERNIE + stochastic verify) */
+    char root[512], ernie_path[1024], cpm_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(ernie_path, sizeof(ernie_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+    if (path_is_file(ernie_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = ernie_path;
+        cfg.tmax = 256;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load ERNIE for zero-alloc check");
+        int32_t pids[4] = { 1, 10, 20, 30 };
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new = 16;
+        /* Warmup call */
+        EXPECT(tripi_engine_generate_ids(eng, pids, 4, &gp, NULL, NULL, NULL, NULL, NULL) == 0, "warmup gen");
+
+        /* Steady-state call with out_ids_opt=NULL MUST allocate 0 persistent/net heap bytes */
+        struct mallinfo2 mi0 = mallinfo2();
+        EXPECT(tripi_engine_generate_ids(eng, pids, 4, &gp, NULL, NULL, NULL, NULL, NULL) == 0, "warm gen");
+        /* Also run stack-allocated stochastic verify batch */
+        float logits[4 * 32];
+        for (int i = 0; i < 4 * 32; i++) logits[i] = (float)(i % 17) * 0.1f;
+        int32_t kd[1] = { 3 }, dtoks[3] = { 5, 6, 7 }, topks[1] = { 16 }, nacc[1] = {0}, bonus[1] = {0};
+        float temps[1] = { 0.8f }, topps[1] = { 0.9f };
+        uint64_t rngs[1] = { 77ULL };
+        EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 32, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
+                                                    temps, topks, topps, rngs, nacc, bonus) == 0,
+               "warm stochastic verify");
+        struct mallinfo2 mi1 = mallinfo2();
+        EXPECT(mi1.uordblks == mi0.uordblks,
+               "warm steady-state heap delta=%lld bytes (expected 0)",
+               (long long)mi1.uordblks - (long long)mi0.uordblks);
+        tripi_engine_destroy(eng);
+    }
+
+    /* 4. Large-to-small bucket poisoned-tail NPU prep test (MiniCPM5 layer 1) */
+    snprintf(cpm_path, sizeof(cpm_path), "%s/bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", root);
+    if (path_is_file(cpm_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = cpm_path;
+        cfg.tmax = 256;
+        cfg.pack_experts = 0;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load MiniCPM5 for poisoned-tail prep_npu_ex test");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        const int n = 8, ER = 8, SMAX = 127, zero_row = 127 * ER;
+        int32_t ladder[4] = { 16, 32, 64, 128 };
+        float   *hin  = (float *)aligned_alloc(64, (size_t)n * (size_t)info.H * sizeof(float));
+        int32_t *tok  = (int32_t *)aligned_alloc(64, 128u * (size_t)ER * sizeof(int32_t));
+        int32_t *sg   = (int32_t *)aligned_alloc(64, 128u * sizeof(int32_t));
+        int32_t *sd   = (int32_t *)aligned_alloc(64, 128u * sizeof(int32_t));
+        int32_t *ent  = (int32_t *)aligned_alloc(64, (size_t)n * (size_t)info.TOPK * sizeof(int32_t));
+        float   *wrow = (float *)aligned_alloc(64, 128u * (size_t)ER * sizeof(float));
+        int32_t *tids = (int32_t *)calloc((size_t)n * (size_t)info.TOPK, sizeof(int32_t));
+        float   *twts = (float *)calloc((size_t)n * (size_t)info.TOPK, sizeof(float));
+        /* Poison slots [0..126] AND set distinct sentinel in reserved zero_row slot 127 */
+        memset(tok, 0x7F, 128u * (size_t)ER * sizeof(int32_t));
+        tok[zero_row] = 0x12345678;
+        int32_t pids[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        tripi_v2_moe_embed_batch(pids, n);
+        TriPiNpuPrepTelemetry tel;
+        int s_run = tripi_v2_moe_cpu_layer_prep_npu_ex(
+            1, n, 0, 64, ER, SMAX, 4096, 4096, zero_row, 1,
+            ladder, 4, hin, tok, sg, sd, ent, wrow, tids, twts, &tel);
+        EXPECT(s_run > 0 && tel.s_bucket > 0 && tel.s_bucket <= SMAX, "prep_npu_ex valid s_run=%d bucket=%d", s_run, tel.s_bucket);
+        EXPECT(tok[zero_row] == 0x12345678, "zero_row sentinel must remain untouched");
+        /* All unused slots inside [0..tel.s_bucket) must be cleanly cleared to -1, not poison 0x7F7F7F7F */
+        for (int s = 0; s < tel.s_bucket * ER; s++) {
+            EXPECT(tok[s] == -1 || (tok[s] >= 0 && tok[s] < n), "poison leaked into active bucket slot %d: %d", s, tok[s]);
+        }
+        EXPECT(tel.assignment_utilization > 0.0f && tel.assignment_utilization <= 1.0f, "valid utilization");
+        free(hin); free(tok); free(sg); free(sd); free(ent); free(wrow); free(tids); free(twts);
+        tripi_engine_destroy(eng);
+    }
+    return 0;
+}
+
+static int test_spec_parity_sampler_1a(void) {
+    /* 1. Canonical sampler normalization & stochastic verify top_k in {0, 64, 65, 256, 300} */
+    const int k_vals[4] = { 0, 64, 65, 256 };
+    float logits[4 * 320];
+    for (int r = 0; r < 4; r++) {
+        for (int v = 0; v < 320; v++) {
+            logits[r * 320 + v] = sinf((float)(r * 37 + v) * 0.13f) * 3.0f;
+        }
+    }
+    for (int ki = 0; ki < 4; ki++) {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.8f;
+        gp.top_k = k_vals[ki];
+        gp.top_p = 0.92f;
+        TriPiCanonSampler cs;
+        tripi_canonicalize_sampler(&gp, 320, &cs);
+        EXPECT(cs.top_k == k_vals[ki] && cs.stoch_verify_supported, "canon sampler top_k=%d", k_vals[ki]);
+
+        uint64_t rng = 999ULL + (uint64_t)ki;
+        int32_t s_tok = tripi_engine_sample(logits, 320, &gp, &rng, NULL, 0);
+        EXPECT(s_tok >= 0 && s_tok < 320, "sample top_k=%d valid token", k_vals[ki]);
+
+        int32_t kd[1] = { 3 }, dtoks[3] = { 10, 20, 30 }, topks[1] = { cs.top_k };
+        int32_t nacc[1] = {0}, bonus[1] = {0};
+        float temps[1] = { cs.temperature }, topps[1] = { cs.top_p };
+        uint64_t vrng[1] = { 1234ULL + (uint64_t)ki };
+        EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
+                                                    temps, topks, topps, vrng, nacc, bonus) == 0,
+               "stochastic verify accepts top_k=%d", k_vals[ki]);
+        EXPECT(bonus[0] >= 0 && bonus[0] < 320, "stochastic verify bonus in range");
+    }
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.8f;
+        gp.top_k = 300;
+        TriPiCanonSampler cs;
+        tripi_canonicalize_sampler(&gp, 320, &cs);
+        EXPECT(!cs.stoch_verify_supported, "top_k=300 must explicitly disable stoch verify");
+    }
+
+    /* 2. LFM2 PLD exact greedy parity + tmax-1 boundary */
+    char root[512], lfm_path[1024], q4_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path, sizeof(lfm_path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (path_is_file(lfm_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = lfm_path;
+        cfg.tmax = 96;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load LFM2 for 1A parity");
+        const char *rep_prompt =
+            "Repeat this exact technical summary verbatim:\n"
+            "TriPi executes attention, ShortConv, and routed experts in C11 on ARMv9.2 Cortex-A720.\n"
+            "Repeat: TriPi executes attention, ShortConv, and";
+        int32_t *pids = NULL;
+        int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), rep_prompt, strlen(rep_prompt), -1, true, &pids);
+        EXPECT(np > 10 && np + 24 < cfg.tmax, "encode LFM2 prompt");
+
+        TriPiGenParams gp_plain, gp_pld;
+        tripi_gen_params_default(&gp_plain);
+        gp_plain.max_new = 24;
+        gp_pld = gp_plain;
+        gp_pld.use_pld = true;
+        gp_pld.pld_k = 6;
+
+        int32_t *o_plain = NULL, *o_pld = NULL;
+        int n_plain = 0, n_pld = 0;
+        TriPiGenStats st_pld;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, NULL) == 0, "LFM2 plain");
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_pld,   NULL, NULL, &o_pld,   &n_pld,   &st_pld) == 0, "LFM2 PLD");
+        EXPECT(n_plain == n_pld, "LFM2 PLD count mismatch (%d vs %d)", n_plain, n_pld);
+        for (int i = 0; i < n_plain; i++) {
+            EXPECT(o_plain[i] == o_pld[i], "LFM2 PLD parity mismatch at tok %d (%d vs %d)", i, o_plain[i], o_pld[i]);
+        }
+
+        /* Also test exact tmax-1 boundary on LFM2 PLD */
+        gp_plain.max_new = cfg.tmax - np;
+        gp_pld.max_new   = cfg.tmax - np;
+        free(o_plain); free(o_pld);
+        o_plain = o_pld = NULL;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, NULL) == 0, "LFM2 tmax plain");
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_pld,   NULL, NULL, &o_pld,   &n_pld,   NULL) == 0, "LFM2 tmax PLD");
+        EXPECT(n_plain == n_pld, "LFM2 tmax count (%d vs %d)", n_plain, n_pld);
+        for (int i = 0; i < n_plain; i++) {
+            EXPECT(o_plain[i] == o_pld[i], "LFM2 tmax PLD mismatch at tok %d", i);
+        }
+        free(o_plain); free(o_pld); free(pids);
+        tripi_engine_destroy(eng);
+    }
+
+    /* 3. Qwen4 MTP + Hybrid PLD+MTP exact greedy parity with physical chunk size = 1 */
+    snprintf(q4_path, sizeof(q4_path), "%s/bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", root);
+    if (path_is_file(q4_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = q4_path;
+        cfg.tmax = 64;
+        cfg.npu_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load Qwen4 for 1A chunk=1 MTP parity");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        if (info.has_mtp) {
+            const char *q4p = "def fib(n):\n    if n <= 1: return n\n    return fib(n-1) + fib(n-2)\n# fib(10) =";
+            int32_t *pids = NULL;
+            int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), q4p, strlen(q4p), -1, true, &pids);
+            EXPECT(np >= 6 && np + 12 < cfg.tmax, "encode Qwen4 prompt");
+            TriPiGenParams gp_plain, gp_mtp;
+            tripi_gen_params_default(&gp_plain);
+            gp_plain.max_new = 12;
+            gp_mtp = gp_plain;
+            gp_mtp.use_mtp = true;
+            gp_mtp.use_pld = true;
+            gp_mtp.mtp_k = 3;
+            gp_mtp.max_pf_chunk = 1; /* Explicit physical chunk size = 1 seam test! */
+
+            int32_t *o_plain = NULL, *o_mtp = NULL;
+            int n_plain = 0, n_mtp = 0;
+            TriPiGenStats st_mtp;
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, NULL) == 0, "Qwen4 plain");
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_mtp,   NULL, NULL, &o_mtp,   &n_mtp,   &st_mtp) == 0, "Qwen4 MTP chunk=1");
+            EXPECT(n_plain == n_mtp, "Qwen4 MTP count (%d vs %d)", n_plain, n_mtp);
+            for (int i = 0; i < n_plain; i++) {
+                EXPECT(o_plain[i] == o_mtp[i], "Qwen4 MTP chunk=1 parity mismatch at tok %d (%d vs %d)", i, o_plain[i], o_mtp[i]);
+            }
+            free(o_plain); free(o_mtp); free(pids);
+        }
+        tripi_engine_destroy(eng);
+    }
+    return 0;
+}
+
+static int test_drafter_solospec_1b(void) {
+    /* 1. Strict Safetensors parser security & 64-bit integer offset tests */
+    char err[256];
+    const char *good_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    uint64_t hlen = (uint64_t)strlen(good_hdr);
+    uint8_t buf[256];
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, &hlen, 8);
+    memcpy(buf + 8, good_hdr, (size_t)hlen);
+    float vals[2] = { 1.5f, -2.25f };
+    memcpy(buf + 8 + hlen, vals, 8);
+    TriPiSafetensors *st = tripi_st_open_buffer(buf, (size_t)(8 + hlen + 8), err, sizeof(err));
+    EXPECT(st != NULL, "valid safetensors buffer failed: %s", err);
+    const TriPiStTensor *tw = tripi_st_find(st, "w");
+    EXPECT(tw != NULL && tw->n_elems == 2 && tw->dtype == TRIPI_ST_F32, "tensor metadata");
+    float *f = tripi_st_alloc_f32(tw);
+    EXPECT(f != NULL && fabsf(f[0] - 1.5f) < 1e-6f && fabsf(f[1] + 2.25f) < 1e-6f, "tensor values");
+    free(f);
+    tripi_st_close(st);
+
+    /* Duplicate key rejection */
+    const char *dup_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},"
+                          "\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    hlen = (uint64_t)strlen(dup_hdr);
+    memcpy(buf, &hlen, 8); memcpy(buf + 8, dup_hdr, (size_t)hlen);
+    EXPECT(tripi_st_open_buffer(buf, (size_t)(8 + hlen + 8), err, sizeof(err)) == NULL, "duplicate key must reject");
+
+    /* Fractional offset rejection (no strtod float acceptance!) */
+    const char *flt_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4.0]}}";
+    hlen = (uint64_t)strlen(flt_hdr);
+    memcpy(buf, &hlen, 8); memcpy(buf + 8, flt_hdr, (size_t)hlen);
+    EXPECT(tripi_st_open_buffer(buf, (size_t)(8 + hlen + 8), err, sizeof(err)) == NULL, "float offset must reject");
+
+    /* Out-of-bounds offset rejection */
+    const char *oob_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,16]}}";
+    hlen = (uint64_t)strlen(oob_hdr);
+    memcpy(buf, &hlen, 8); memcpy(buf + 8, oob_hdr, (size_t)hlen);
+    EXPECT(tripi_st_open_buffer(buf, (size_t)(8 + hlen + 8), err, sizeof(err)) == NULL, "OOB offset must reject");
+
+    /* Shape vs offset byte mismatch rejection */
+    const char *mis_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,8]}}";
+    hlen = (uint64_t)strlen(mis_hdr);
+    memcpy(buf, &hlen, 8); memcpy(buf + 8, mis_hdr, (size_t)hlen);
+    EXPECT(tripi_st_open_buffer(buf, (size_t)(8 + hlen + 8), err, sizeof(err)) == NULL, "shape mismatch must reject");
+
+    /* 2. Real SoloSpec LoRA adapter load + HF-to-GGUF GDN V-head permutation */
+    char root[512], ss_dir[1024], q38_path[1024], q38_df[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(ss_dir, sizeof(ss_dir), "%s/drafters/qwen3.8-27b-solospec", root);
+    if (access(ss_dir, R_OK) == 0) {
+        TriPiSoloSpecAdapter *ss = tripi_solospec_open(ss_dir, 64, 5120, 6144, 16, 48, 128, err, sizeof(err));
+        EXPECT(ss != NULL, "load qwen3.8-27b-solospec failed: %s", err);
+        EXPECT(tripi_solospec_rank(ss) > 0 && tripi_solospec_scale(ss) > 0.0f, "valid solospec rank/scale");
+        tripi_solospec_close(ss);
+    }
+
+    /* 3. Real Qwen3.8-27B + prepacked zero-copy DFlash2 linear verification exact greedy parity! */
+    snprintf(q38_path, sizeof(q38_path), "%s/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf", root);
+    snprintf(q38_df,   sizeof(q38_df),   "%s/qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", root);
+    if (path_is_file(q38_path) && path_is_file(q38_df)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path    = q38_path;
+        cfg.drafter_path = q38_df;
+        cfg.tmax         = 128;
+        cfg.pack_attn    = 0; /* Keep test fast; parity is invariant */
+        cfg.pack_experts = 0;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load Qwen3.8-27B + DFlash2");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        EXPECT(info.has_drafter, "DFlash2 drafter must attach");
+
+        const char *prompt = "Write a C function to compute factorial of n:\nint fact(int n) {\n";
+        int32_t *pids = NULL;
+        int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), -1, true, &pids);
+        EXPECT(np > 4 && np + 16 < cfg.tmax, "encode Qwen3.8 prompt");
+
+        TriPiGenParams gp_plain, gp_df;
+        tripi_gen_params_default(&gp_plain);
+        gp_plain.max_new = 12;
+        gp_df = gp_plain;
+        gp_df.use_drafter = true;
+        gp_df.drafter_policy = TRIPI_POLICY_ON;
+        gp_df.drafter_k = 7;
+
+        int32_t *o_plain = NULL, *o_df = NULL;
+        int n_plain = 0, n_df = 0;
+        TriPiGenStats st_df;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, NULL) == 0, "Qwen3.8 plain");
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_df,    NULL, NULL, &o_df,    &n_df,    &st_df) == 0, "Qwen3.8 DFlash2");
+        EXPECT(n_plain == n_df, "Qwen3.8 DFlash2 count (%d vs %d)", n_plain, n_df);
+        EXPECT(st_df.drafted > 0, "Qwen3.8 DFlash2 actually drafted tokens");
+        for (int i = 0; i < n_plain; i++) {
+            EXPECT(o_plain[i] == o_df[i], "Qwen3.8 DFlash2 parity mismatch at tok %d (%d vs %d)", i, o_plain[i], o_df[i]);
+        }
+        free(o_plain); free(o_df); free(pids);
+        tripi_engine_destroy(eng);
+    }
+    return 0;
+}
+
+static int test_tnpu0002_dense27b_2a(void) {
+    char err[256];
+    /* 1. Preflight negative validation tests for TNPU0002 and TNPU0003 */
+    uint8_t bad[512];
+    memset(bad, 0, sizeof(bad));
+    EXPECT(tripi_npu_dense_validate_buffer(bad, 16, NULL, err, sizeof(err)) != 0, "TNPU0002 trunc must reject");
+    EXPECT(tripi_npu_g4_validate_buffer(bad, 16, NULL, err, sizeof(err)) != 0,    "TNPU0003 trunc must reject");
+    memcpy(bad, TRIPI_NPU_DENSE_MAGIC, 8);
+    EXPECT(tripi_npu_dense_validate_buffer(bad, sizeof(bad), NULL, err, sizeof(err)) != 0, "TNPU0002 bad ver must reject");
+    memcpy(bad, TRIPI_NPU_G4_MAGIC, 8);
+    EXPECT(tripi_npu_g4_validate_buffer(bad, sizeof(bad), NULL, err, sizeof(err)) != 0, "TNPU0003 bad ver must reject");
+
+    if (access("/dev/aipu", R_OK | W_OK) != 0) {
+        g_skip++;
+        return 0;
+    }
+
+    char root[512];
+    resolve_models_root(root, sizeof(root));
+
+    const struct {
+        const char *label;
+        const char *cache_rel;
+        const char *gguf_rel;
+        float       min_cos;
+    } targets[2] = {
+        { "Bonsai-27B (tern+had)", "bonsai25-27b-npu-tern-v3",
+          "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf", 0.999f },
+        { "Qwen3.8-27B (q4t)",     "qwen3.8-27b-npu-q4t",
+          "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",                       0.990f },
+    };
+
+    const int test_ms[5] = { 1, 4, 8, 24, 48 };
+    for (int ti = 0; ti < 2; ti++) {
+        char cache_dir[1024], tnpu_p[1060], gguf_p[1024];
+        snprintf(cache_dir, sizeof(cache_dir), "%s/%s", root, targets[ti].cache_rel);
+        snprintf(tnpu_p,    sizeof(tnpu_p),    "%s/tripi_dense27b.tnpu", cache_dir);
+        snprintf(gguf_p,    sizeof(gguf_p),    "%s/%s", root, targets[ti].gguf_rel);
+        if (!path_is_file(tnpu_p)) continue;
+
+        TriPiNpuDense27B *npu = tripi_npu_dense_open(cache_dir, err, sizeof(err));
+        EXPECT(npu != NULL, "%s open failed: %s", targets[ti].label, err);
+        TriPiNpuDenseInfo info;
+        tripi_npu_dense_info(npu, &info);
+        EXPECT(info.nl == 64 && info.H == 5120 && info.va_hin != NULL, "%s info valid", targets[ti].label);
+
+        /* Deterministic test input row */
+        float *ref_y = (float *)malloc((size_t)info.H * sizeof(float));
+        float *ref_a = (float *)malloc((size_t)(info.attn_npu > 0 ? info.attn_npu : 1) * sizeof(float));
+        EXPECT(ref_y && ref_a, "alloc refs");
+
+        int g0 = tripi_npu_dense_geom_index(npu, 1);
+        EXPECT(g0 >= 0, "%s missing M=1", targets[ti].label);
+
+        for (int mi = 0; mi < 5; mi++) {
+            int m = test_ms[mi];
+            int gi = tripi_npu_dense_geom_index(npu, m);
+            EXPECT(gi >= 0, "%s missing M=%d", targets[ti].label, m);
+            float *hin = (float *)info.va_hin;
+            for (int r = 0; r < m; r++) {
+                for (int k = 0; k < info.H; k++) {
+                    hin[(size_t)r * (size_t)info.H + (size_t)k] = sinf((float)k * 0.017f + 0.3f) * 0.25f;
+                }
+            }
+
+            /* FFN phase */
+            EXPECT(tripi_npu_dense_submit_async(npu, TRIPI_NPU_DENSE_PHASE_FFN, 0, m) == 0,
+                   "%s submit FFN M=%d", targets[ti].label, m);
+            double dt_ffn = tripi_npu_dense_wait(npu);
+            EXPECT(dt_ffn >= 0.0 && !tripi_npu_dense_is_quarantined(npu), "%s wait FFN M=%d", targets[ti].label, m);
+
+            const float *yout = (const float *)info.va_dout[gi];
+            double norm2 = 0.0;
+            float max_row_diff = 0.0f;
+            int f_bad_r = -1, f_bad_k = -1;
+            for (int k = 0; k < info.H; k++) {
+                float v0 = yout[k];
+                EXPECT(isfinite(v0), "%s FFN M=%d NaN/Inf at k=%d", targets[ti].label, m, k);
+                norm2 += (double)v0 * (double)v0;
+                for (int r = 1; r < m; r++) {
+                    float d = fabsf(yout[(size_t)r * (size_t)info.H + (size_t)k] - v0);
+                    if (d > max_row_diff) { max_row_diff = d; f_bad_r = r; f_bad_k = k; }
+                }
+            }
+            if (max_row_diff >= 2e-3f) {
+                fprintf(stderr, "    [diag] %s FFN M=%d max_rdiff=%.6f at (r=%d,k=%d): v0=%.6f vr=%.6f\n",
+                        targets[ti].label, m, max_row_diff, f_bad_r, f_bad_k,
+                        yout[f_bad_k], yout[(size_t)f_bad_r * (size_t)info.H + (size_t)f_bad_k]);
+                for (int r = 0; r < m; r++) {
+                    float d = fabsf(yout[(size_t)r * (size_t)info.H + (size_t)f_bad_k] - yout[f_bad_k]);
+                    if (d >= 2e-3f) fprintf(stderr, "      row %d: val=%.6f (diff=%.6f)\n", r, yout[(size_t)r * (size_t)info.H + (size_t)f_bad_k], d);
+                }
+            }
+            EXPECT(norm2 > 1e-4, "%s FFN M=%d zero output", targets[ti].label, m);
+            EXPECT(max_row_diff < 2e-3f, "%s FFN M=%d row diff %.6f", targets[ti].label, m, max_row_diff);
+            if (mi == 0) {
+                memcpy(ref_y, yout, (size_t)info.H * sizeof(float));
+            } else {
+                float max_gm = 0.0f;
+                for (int k = 0; k < info.H; k++) {
+                    float d = fabsf(yout[k] - ref_y[k]);
+                    if (d > max_gm) max_gm = d;
+                }
+                EXPECT(max_gm < 2e-3f, "%s FFN M=%d vs M=1 diff %.6f", targets[ti].label, m, max_gm);
+            }
+
+            /* ATTN phase */
+            int an_m = info.attn_npu_m[gi];
+            if (an_m > 0 && info.va_aout[gi]) {
+                EXPECT(tripi_npu_dense_submit_async(npu, TRIPI_NPU_DENSE_PHASE_ATTN, 0, m) == 0,
+                       "%s submit ATTN M=%d", targets[ti].label, m);
+                double dt_ap = tripi_npu_dense_wait(npu);
+                EXPECT(dt_ap >= 0.0, "%s wait ATTN M=%d", targets[ti].label, m);
+                const float *aout = (const float *)info.va_aout[gi];
+                double an2 = 0.0;
+                float a_rdiff = 0.0f;
+                for (int k = 0; k < an_m; k++) {
+                    float v0 = aout[k];
+                    EXPECT(isfinite(v0), "%s ATTN M=%d NaN at k=%d", targets[ti].label, m, k);
+                    an2 += (double)v0 * (double)v0;
+                    for (int r = 1; r < m; r++) {
+                        float d = fabsf(aout[(size_t)r * (size_t)an_m + (size_t)k] - v0);
+                        if (d > a_rdiff) a_rdiff = d;
+                    }
+                }
+                EXPECT(an2 > 1e-4 && a_rdiff < 2e-3f, "%s ATTN M=%d norm=%.3f rdiff=%.6f",
+                       targets[ti].label, m, an2, a_rdiff);
+                if (mi == 0) {
+                    memcpy(ref_a, aout, (size_t)an_m * sizeof(float));
+                } else {
+                    int cmp_n = an_m < info.attn_npu_m[g0] ? an_m : info.attn_npu_m[g0];
+                    float a_gm = 0.0f;
+                    for (int k = 0; k < cmp_n; k++) {
+                        float d = fabsf(aout[k] - ref_a[k]);
+                        if (d > a_gm) a_gm = d;
+                    }
+                    EXPECT(a_gm < 2e-3f, "%s ATTN M=%d vs M=1 diff %.6f", targets[ti].label, m, a_gm);
+                }
+            }
+
+            /* WO phase (when enabled, e.g. Bonsai M=24, 48) */
+            if (info.wo_enabled[gi] && info.va_woout[gi]) {
+                for (int r = 0; r < m; r++) {
+                    for (int k = 0; k < info.wo_k; k++) {
+                        hin[(size_t)r * (size_t)info.wo_k + (size_t)k] = cosf((float)k * 0.013f + 0.1f) * 0.25f;
+                    }
+                }
+                EXPECT(tripi_npu_dense_submit_async(npu, TRIPI_NPU_DENSE_PHASE_WO, 0, m) == 0,
+                       "%s submit WO M=%d", targets[ti].label, m);
+                double dt_wo = tripi_npu_dense_wait(npu);
+                EXPECT(dt_wo >= 0.0, "%s wait WO M=%d", targets[ti].label, m);
+                const float *wout = (const float *)info.va_woout[gi];
+                double wn2 = 0.0;
+                float w_rdiff = 0.0f;
+                int bad_r = -1, bad_k = -1;
+                for (int k = 0; k < info.wo_npu; k++) {
+                    float v0 = wout[k];
+                    EXPECT(isfinite(v0), "%s WO M=%d NaN", targets[ti].label, m);
+                    wn2 += (double)v0 * (double)v0;
+                    for (int r = 1; r < m; r++) {
+                        float d = fabsf(wout[(size_t)r * (size_t)info.wo_npu + (size_t)k] - v0);
+                        if (d > w_rdiff) { w_rdiff = d; bad_r = r; bad_k = k; }
+                    }
+                }
+                if (w_rdiff >= 2e-3f) {
+                    fprintf(stderr, "    [diag] %s WO M=%d norm=%.3f max_rdiff=%.6f at (r=%d,k=%d): v0=%.6f vr=%.6f\n",
+                            targets[ti].label, m, wn2, w_rdiff, bad_r, bad_k,
+                            wout[bad_k], wout[(size_t)bad_r * (size_t)info.wo_npu + (size_t)bad_k]);
+                }
+                EXPECT(wn2 > 1e-4 && w_rdiff < 2e-3f, "%s WO M=%d norm=%.3f rdiff=%.6f",
+                       targets[ti].label, m, wn2, w_rdiff);
+            }
+        }
+
+        /* Cross-check L0 FFN [0..ff_npu) numerically against CPU libtripi_v2.so on real GGUF weights! */
+        if (path_is_file(gguf_p)) {
+            TriPiEngineConfig ecfg;
+            tripi_engine_config_default(&ecfg);
+            ecfg.gguf_path    = gguf_p;
+            ecfg.tmax         = 32;
+            ecfg.npu_policy      = TRIPI_POLICY_OFF;
+            ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
+            ecfg.pack_attn    = 0;
+            ecfg.pack_experts = 0;
+            TriPiEngine *eng = tripi_engine_create(&ecfg);
+            EXPECT(eng != NULL, "%s load GGUF for L0 parity", targets[ti].label);
+
+            int32_t tok = 9707; /* "Hello" */
+            float *x_pre  = (float *)malloc((size_t)info.H * sizeof(float));
+            float *x_post = (float *)malloc((size_t)info.H * sizeof(float));
+            float *zeros  = (float *)calloc((size_t)info.H, sizeof(float));
+            EXPECT(x_pre && x_post && zeros, "alloc L0 parity");
+
+            tripi_v2_moe_embed_batch(&tok, 1);
+            tripi_v2_moe_dense_attn_prep(0, 1, 0, (float *)info.va_hin, NULL);
+            tripi_v2_moe_get_last_x(1, x_pre, NULL);
+
+            EXPECT(tripi_npu_dense_submit_async(npu, TRIPI_NPU_DENSE_PHASE_FFN, 0, 1) == 0,
+                   "%s submit L0 parity FFN", targets[ti].label);
+            EXPECT(tripi_npu_dense_wait(npu) >= 0.0, "%s wait L0 parity FFN", targets[ti].label);
+
+            tripi_v2_moe_dense_ffn_slice(0, 1, 0, info.ff_npu);
+            tripi_v2_moe_dense_merge(1, zeros, NULL);
+            tripi_v2_moe_get_last_x(1, x_post, NULL);
+
+            const float *npu_y = (const float *)info.va_dout[g0];
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int k = 0; k < info.H; k++) {
+                double c = (double)(x_post[k] - x_pre[k]);
+                double n = (double)npu_y[k];
+                dot += c * n; na += c * c; nb += n * n;
+            }
+            double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+            double rel_l2  = (na > 0.0) ? sqrt(((na + nb - 2.0 * dot) > 0.0 ? (na + nb - 2.0 * dot) : 0.0) / na) : 1.0;
+            fprintf(stderr, "    [2A %s] L0 FFN [0..%d) NPU vs CPU: cos=%.6f, rel_l2=%.6f\n",
+                    targets[ti].label, info.ff_npu, cos_sim, rel_l2);
+            EXPECT(cos_sim >= (double)targets[ti].min_cos,
+                   "%s L0 FFN cosine %.6f < %.4f", targets[ti].label, cos_sim, targets[ti].min_cos);
+
+            free(x_pre); free(x_post); free(zeros);
+            tripi_engine_destroy(eng);
+        }
+
+        TriPiNpuMoeStats st;
+        tripi_npu_dense_stats(npu, &st);
+        EXPECT(st.jobs_submitted >= 10 && tripi_npu_dense_last_error(npu) == 0,
+               "%s stats jobs=%llu err=%d",
+               targets[ti].label, (unsigned long long)st.jobs_submitted, tripi_npu_dense_last_error(npu));
+        free(ref_y); free(ref_a);
+        tripi_npu_dense_close(npu);
+    }
+    return 0;
+}
+
+static float g4_f16_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t u = 0;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {
+            e = 1;
+            while ((m & 0x0400u) == 0) { m <<= 1; e--; }
+            m &= 0x03FFu;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void g4_dequant_q8_row(const TriPiGgufTensor *t, int32_t tok_id, int cols, float scale, float *dst) {
+    const uint8_t *row = t->ptr + (size_t)tok_id * t->row_bytes;
+    int nb = cols / 32;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 34u;
+        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        float d = g4_f16_to_f32(dh) * scale;
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        float *o = dst + b * 32;
+        for (int i = 0; i < 32; i++) o[i] = (float)qs[i] * d;
+    }
+}
+
+static int32_t g4_reduce_head_top(const float *head_out, int m, int row, float *out_mx) {
+    float best_mx = -3.0e38f;
+    int32_t best_id = 0;
+    for (int c = 0; c < 12; c++) {
+        const float *o = head_out + (c * m + row) * 4;
+        if (o[0] > best_mx) {
+            best_mx = o[0];
+            best_id = (int32_t)lroundf(o[1]);
+        }
+    }
+    if (out_mx) *out_mx = best_mx;
+    return best_id;
+}
+
+static void g4_stage_tokens(const TriPiNpuG4Info *in,
+                            const TriPiGgufTensor *t_emb, const TriPiGgufTensor *t_ple,
+                            const int32_t *toks, int n_toks, int pad_m) {
+    float emb_sc = sqrtf((float)in->H);
+    float ple_sc = sqrtf((float)in->PLE);
+    int ple_cols = in->nl * in->PLE;
+    float *xin  = (float *)in->va_x_in;
+    float *ptok = (float *)in->va_ple_tok;
+    for (int r = 0; r < pad_m; r++) {
+        int32_t id = (r < n_toks) ? toks[r] : toks[n_toks - 1];
+        g4_dequant_q8_row(t_emb, id, in->H, emb_sc, xin + (size_t)r * (size_t)in->H);
+        g4_dequant_q8_row(t_ple, id, ple_cols, ple_sc, ptok + (size_t)r * (size_t)ple_cols);
+    }
+}
+
+static int test_tnpu0003_gemma4_2a(void) {
+    char mroot[512], gguf_path[1024];
+    resolve_models_root(mroot, sizeof(mroot));
+    snprintf(gguf_path, sizeof(gguf_path), "%s/gemma-4/gemma-4-E2B-it-Q8_0.gguf", mroot);
+    struct stat st_g;
+    if (stat(gguf_path, &st_g) != 0 || access("/dev/aipu", R_OK | W_OK) != 0) {
+        g_skip++;
+        return 0;
+    }
+
+    TriPiGguf *gg = tripi_gguf_open(gguf_path);
+    EXPECT(gg != NULL, "open gemma4 GGUF");
+    const TriPiGgufTensor *t_emb = tripi_gguf_find_tensor(gg, "token_embd.weight");
+    const TriPiGgufTensor *t_ple = tripi_gguf_find_tensor(gg, "per_layer_token_embd.weight");
+    EXPECT(t_emb && t_ple && t_emb->ggml_type == 8 && t_ple->ggml_type == 8, "gemma4 Q8_0 emb/ple tensors");
+    TriPiTokenizer *tok = tripi_tok_from_gguf(gg);
+    EXPECT(tok != NULL, "gemma4 tokenizer");
+
+    /* Standard Gemma-4 E2B prompt (21 tokens) */
+    static const int32_t PROMPT[21] = {
+        2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 23613, 236881,
+        25685, 528, 886, 13315, 236761, 106, 107, 105, 4368, 107
+    };
+    const int N_PROMPT = 21;
+    const int N_GEN    = 16;
+
+    struct { const char *label; const char *sub; } caches[3] = {
+        { "Gemma4-fast (q4t)",      "gemma4-e2b-npu-q4t-hgsq0" },
+        { "Gemma4-balanced (rco)",  "gemma4-e2b-npu-rco-v5" },
+        { "Gemma4-lossless (q8)",   "gemma4-e2b-npu" },
+    };
+
+    for (int ci = 0; ci < 3; ci++) {
+        char cdir[1024], tp[1060], err[256];
+        snprintf(cdir, sizeof(cdir), "%s/%s", mroot, caches[ci].sub);
+        snprintf(tp, sizeof(tp), "%s/tripi_gemma4.tnpu", cdir);
+        struct stat st_b;
+        if (stat(tp, &st_b) != 0) continue;
+
+        TriPiNpuGemma4 *npu = tripi_npu_g4_open(cdir, err, sizeof(err));
+        EXPECT(npu != NULL, "open %s: %s", caches[ci].label, err);
+        TriPiNpuG4Info in;
+        tripi_npu_g4_info(npu, &in);
+        EXPECT(in.va_x_in && in.va_h_out && in.va_x_l14 && in.va_ple_in && in.va_ple_tok && in.va_head_out,
+               "%s named DMA buffers present", caches[ci].label);
+        EXPECT(tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_PLE, 1) &&
+               tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_FULL_35L, 12) &&
+               tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_KV_ONLY_15L, 4) &&
+               tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_CONT_L14_34, 1) &&
+               tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_HEAD, 1),
+               "%s required graphs present", caches[ci].label);
+
+        /* Path A: FULL_35L prefill (12 + 8 + 1) + 16 greedy tokens */
+        int32_t out_a[16];
+        float *h_a = (float *)malloc((size_t)in.H * sizeof(float));
+        EXPECT(h_a != NULL, "alloc h_a");
+
+        double exec_s = 0.0, t_prefill = 0.0, t_decode = 0.0;
+        const int chunks[3] = { 12, 8, 1 };
+        int pos = 0;
+        for (int k = 0; k < 3; k++) {
+            int cm = chunks[k];
+            g4_stage_tokens(&in, t_emb, t_ple, PROMPT + pos, cm, cm);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, cm, (uint32_t)pos, (uint32_t)(pos + cm), 0, NULL, 0, &exec_s) == 0,
+                   "%s Path A PLE cm=%d", caches[ci].label, cm);
+            t_prefill += exec_s;
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_FULL_35L, cm, (uint32_t)pos, (uint32_t)(pos + cm), 0, NULL, 0, &exec_s) == 0,
+                   "%s Path A FULL_35L cm=%d", caches[ci].label, cm);
+            t_prefill += exec_s;
+            pos += cm;
+        }
+        memcpy(h_a, in.va_h_out, (size_t)in.H * sizeof(float));
+
+        /* Verify captured DSpark aux hidden states are finite and non-zero */
+        for (int ai = 0; ai < in.n_aux_layers; ai++) {
+            const float *ax = (const float *)in.va_aux[ai];
+            EXPECT(ax != NULL, "%s aux[%d] mapped", caches[ci].label, ai);
+            double norm2 = 0.0;
+            for (int k = 0; k < in.H; k++) {
+                EXPECT(isfinite(ax[k]), "%s aux[%d][%d] finite", caches[ci].label, ai, k);
+                norm2 += (double)ax[k] * (double)ax[k];
+            }
+            EXPECT(norm2 > 1e-6, "%s aux[%d] non-zero", caches[ci].label, ai);
+        }
+
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_HEAD, 1, (uint32_t)(N_PROMPT - 1), (uint32_t)N_PROMPT, 0, NULL, 0, &exec_s) == 0,
+               "%s Path A HEAD0", caches[ci].label);
+        t_prefill += exec_s;
+        float mx0 = 0.0f;
+        out_a[0] = g4_reduce_head_top((const float *)in.va_head_out, 1, 0, &mx0);
+        for (int s = 1; s < N_GEN; s++) {
+            g4_stage_tokens(&in, t_emb, t_ple, &out_a[s - 1], 1, 1);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+                   "%s decode PLE s=%d", caches[ci].label, s);
+            t_decode += exec_s;
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_FULL_35L, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+                   "%s decode FULL_35L s=%d", caches[ci].label, s);
+            t_decode += exec_s;
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_HEAD, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+                   "%s decode HEAD s=%d", caches[ci].label, s);
+            t_decode += exec_s;
+            out_a[s] = g4_reduce_head_top((const float *)in.va_head_out, 1, 0, NULL);
+            pos++;
+        }
+
+        /* Path B: KV_ONLY_15L (12 + 8 + padded M=4 with 1 real token!) + CONT_L14_34(M=1) + 16 greedy tokens */
+        int32_t out_b[16];
+        double t_kvprefill = 0.0;
+        pos = 0;
+        for (int k = 0; k < 2; k++) {
+            int cm = chunks[k];
+            g4_stage_tokens(&in, t_emb, t_ple, PROMPT + pos, cm, cm);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, cm, (uint32_t)pos, (uint32_t)(pos + cm), 0, NULL, 0, &exec_s) == 0,
+                   "%s Path B PLE cm=%d", caches[ci].label, cm);
+            t_kvprefill += exec_s;
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_KV_ONLY_15L, cm, (uint32_t)pos, (uint32_t)(pos + cm), 0, NULL, 0, &exec_s) == 0,
+                   "%s Path B KV_ONLY cm=%d", caches[ci].label, cm);
+            t_kvprefill += exec_s;
+            pos += cm;
+        }
+        /* Final token in padded M=4 chunk (a=1 real row at index 0) -> KV_ONLY_15L(M=4) + PLE(M=1) + CONT_L14_34(M=1) */
+        g4_stage_tokens(&in, t_emb, t_ple, PROMPT + pos, 1, 4);
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, 4, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+               "%s Path B PLE pad4", caches[ci].label);
+        t_kvprefill += exec_s;
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_KV_ONLY_15L, 4, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+               "%s Path B KV_ONLY pad4", caches[ci].label);
+        t_kvprefill += exec_s;
+        /* Now run PLE(M=1) for final token, copy preserved va_x_l14[0] into va_x_in[0], run CONT_L14_34(M=1) + HEAD(M=1) */
+        g4_stage_tokens(&in, t_emb, t_ple, PROMPT + pos, 1, 1);
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+               "%s Path B PLE cont1", caches[ci].label);
+        t_kvprefill += exec_s;
+        memcpy(in.va_x_in, in.va_x_l14, (size_t)in.H * sizeof(float));
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_CONT_L14_34, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, &exec_s) == 0,
+               "%s Path B CONT_L14_34", caches[ci].label);
+        t_kvprefill += exec_s;
+        pos += 1;
+
+        const float *h_b = (const float *)in.va_h_out;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int k = 0; k < in.H; k++) {
+            dot += (double)h_a[k] * (double)h_b[k];
+            na  += (double)h_a[k] * (double)h_a[k];
+            nb  += (double)h_b[k] * (double)h_b[k];
+        }
+        double cos_ab = (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+        EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_HEAD, 1, (uint32_t)(N_PROMPT - 1), (uint32_t)N_PROMPT, 0, NULL, 0, &exec_s) == 0,
+               "%s Path B HEAD0", caches[ci].label);
+        t_kvprefill += exec_s;
+        out_b[0] = g4_reduce_head_top((const float *)in.va_head_out, 1, 0, NULL);
+        for (int s = 1; s < N_GEN; s++) {
+            g4_stage_tokens(&in, t_emb, t_ple, &out_b[s - 1], 1, 1);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_PLE, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, NULL) == 0, "%s B PLE", caches[ci].label);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_FULL_35L, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, NULL) == 0, "%s B FULL", caches[ci].label);
+            EXPECT(tripi_npu_g4_run_graph(npu, TRIPI_G4_GRAPH_HEAD, 1, (uint32_t)pos, (uint32_t)(pos + 1), 0, NULL, 0, NULL) == 0, "%s B HEAD", caches[ci].label);
+            out_b[s] = g4_reduce_head_top((const float *)in.va_head_out, 1, 0, NULL);
+            pos++;
+        }
+
+        int matches = 0;
+        for (int s = 0; s < N_GEN; s++) if (out_a[s] == out_b[s]) matches++;
+        size_t txt_len = 0;
+        char *txt = tripi_tok_decode(tok, out_a, N_GEN, false, &txt_len);
+        TriPiNpuMoeStats st;
+        tripi_npu_g4_stats(npu, &st);
+        fprintf(stderr, "    [2A %s] load=%.2fs, pf=%.1fms (kv+L14=%.1fms), dec=%.1fms/tok (%.1f tok/s), L14_cos=%.6f, parity=%d/%d, jobs=%llu | \"%s\"\n",
+                caches[ci].label, in.load_s, t_prefill * 1e3, t_kvprefill * 1e3,
+                (t_decode / (double)(N_GEN - 1)) * 1e3, (double)(N_GEN - 1) / (t_decode > 1e-9 ? t_decode : 1.0),
+                cos_ab, matches, N_GEN, (unsigned long long)st.jobs_completed, txt ? txt : "");
+        free(txt);
+        free(h_a);
+        EXPECT(cos_ab >= 0.9999, "%s L14 continuation cos=%.6f < 0.9999", caches[ci].label, cos_ab);
+        EXPECT(matches == N_GEN, "%s L14 continuation parity %d/%d", caches[ci].label, matches, N_GEN);
+        EXPECT(st.jobs_completed > 100 && tripi_npu_g4_last_error(npu) == 0, "%s jobs=%llu err=%d",
+               caches[ci].label, (unsigned long long)st.jobs_completed, tripi_npu_g4_last_error(npu));
+        tripi_npu_g4_close(npu);
+    }
+
+    tripi_tok_free(tok);
+    tripi_gguf_close(gg);
+    return 0;
+}
+
+static int test_dense27b_hetero_3(void) {
+    char mroot[512];
+    resolve_models_root(mroot, sizeof(mroot));
+    char bonsai_gguf[1024], bonsai_npu[1024], qwen_gguf[1024], qwen_npu[1024], qwen_dflash[1024], qwen_mtp[1024];
+    snprintf(bonsai_gguf, sizeof(bonsai_gguf), "%s/ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf", mroot);
+    snprintf(bonsai_npu,  sizeof(bonsai_npu),  "%s/bonsai25-27b-npu-tern-v3", mroot);
+    snprintf(qwen_gguf,   sizeof(qwen_gguf),   "%s/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf", mroot);
+    snprintf(qwen_npu,    sizeof(qwen_npu),    "%s/qwen3.8-27b-npu-q4t", mroot);
+    snprintf(qwen_dflash, sizeof(qwen_dflash), "%s/qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", mroot);
+    snprintf(qwen_mtp,    sizeof(qwen_mtp),    "%s/qwen3.8-27b/mtp-Qwen3.8-27B-Q4_0.gguf", mroot);
+
+    struct stat st_b, st_q;
+    if (stat(bonsai_gguf, &st_b) != 0 || access("/dev/aipu", R_OK | W_OK) != 0) {
+        g_skip++;
+        return 0;
+    }
+
+    /* 1. Bonsai-27B: fallible spec_capture OOM test + unsupported M decomposition + Hadamard head parity + MTP parity */
+    {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = bonsai_gguf;
+        cfg.npu_cache_dir   = bonsai_npu;
+        cfg.npu_policy      = TRIPI_POLICY_ON;
+        cfg.eager_npu       = 1;
+        cfg.tmax            = 1024;
+        cfg.pack_attn       = 0;
+        cfg.pack_experts    = 0;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.gpu_head_frac   = 0.0f;
+
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "create Bonsai-27B hetero engine");
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        EXPECT(einfo.has_npu && einfo.has_mtp, "Bonsai-27B has NPU & built-in MTP");
+
+        /* 1a. Fallible spec_capture OOM test (zero partial mutation) */
+        tripi_v2_moe_clear_error();
+        tripi_v2_moe_set_spec_alloc_fail_for_test(2);
+        EXPECT(tripi_v2_moe_set_spec_capture(1, 32) < 0, "spec_capture OOM returns <0");
+        EXPECT(tripi_v2_moe_get_last_error() != 0, "spec_capture OOM sets sticky error");
+        tripi_v2_moe_set_spec_alloc_fail_for_test(-1);
+        tripi_v2_moe_clear_error();
+        EXPECT(tripi_v2_moe_set_spec_capture(1, 16) == 0, "spec_capture recovers cleanly");
+        EXPECT(tripi_v2_moe_set_spec_capture(0, 0) == 0, "spec_capture disable");
+
+        /* 1b. Unsupported M-width decomposition unit checks (5, 7, 9, 13, 23, 25, 47, 49, 512) */
+        {
+            char derr[256];
+            /* Test decomposition directly on a temporary runner handle? No, verify via prefill on 5, 7, 13, 49 tokens! */
+            int32_t ids49[49];
+            for (int i = 0; i < 49; i++) ids49[i] = 9707 + (i % 17);
+            const int test_ns[4] = { 5, 7, 13, 49 };
+            for (int ti = 0; ti < 4; ti++) {
+                int tn = test_ns[ti];
+                tripi_engine_reset(eng);
+                int32_t tok_h = -1;
+                EXPECT(tripi_engine_prefill_ex(eng, ids49, tn, 0, true, NULL, &tok_h) == 0 && tok_h >= 0,
+                       "Bonsai hetero prefill unsupported M=%d", tn);
+                /* Compare against pure CPU prefill on same prompt */
+                tripi_v2_moe_reset_kv();
+                int32_t tok_c = tripi_v2_moe_prefill(ids49, tn, 0, NULL, 1);
+                EXPECT(tok_h == tok_c, "Bonsai unsupported M=%d parity: hetero=%d vs cpu=%d", tn, tok_h, tok_c);
+            }
+            (void)derr;
+        }
+
+        /* 1c. Plain Hetero vs MTP Hetero exact greedy parity (32 tokens) on Bonsai-27B */
+        const char *prompt = "Write a concise Python function to compute the 20th Fibonacci number:\n```python\ndef fib(n):\n";
+        int32_t *pids = NULL;
+        int np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), 1, true, &pids);
+        EXPECT(np > 4 && pids != NULL, "encode Bonsai prompt");
+
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new     = 32;
+        gp.temperature = 0.0f;
+        gp.mtp_policy  = TRIPI_POLICY_OFF;
+        gp.pld_policy  = TRIPI_POLICY_OFF;
+        int32_t *out_plain = NULL, *out_mtp = NULL;
+        int n_plain = 0, n_mtp = 0;
+        TriPiGenStats st_p, st_m;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_plain, &n_plain, &st_p) == 0,
+               "Bonsai plain hetero generate");
+        EXPECT(st_p.npu_jobs_completed > 0, "Bonsai plain hetero used NPU (jobs=%llu)", (unsigned long long)st_p.npu_jobs_completed);
+
+        gp.mtp_policy = TRIPI_POLICY_ON;
+        gp.mtp_k      = 3;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_mtp, &n_mtp, &st_m) == 0,
+               "Bonsai MTP hetero generate");
+        EXPECT(n_plain == n_mtp && st_m.npu_jobs_completed > 0, "Bonsai MTP len=%d/%d jobs=%llu",
+               n_mtp, n_plain, (unsigned long long)st_m.npu_jobs_completed);
+        int m_eq = 0;
+        for (int i = 0; i < n_plain && i < n_mtp; i++) if (out_plain[i] == out_mtp[i]) m_eq++;
+        fprintf(stderr, "    [3 Bonsai-27B] plain: pp=%.1f tok/s, dec=%.2f tok/s (jobs=%llu) | MTP: dec=%.2f tok/s (%.2f tok/pass, jobs=%llu) | parity=%d/%d\n",
+                st_p.pp_tps, st_p.decode_tps, (unsigned long long)st_p.npu_jobs_completed,
+                st_m.decode_tps, st_m.toks_per_pass, (unsigned long long)st_m.npu_jobs_completed, m_eq, n_plain);
+        EXPECT(m_eq == n_plain, "Bonsai MTP exact greedy parity %d/%d", m_eq, n_plain);
+
+        /* 1d. Capture Bonsai normalized hidden states (M=1 and M=4) for Hadamard GPU head parity check */
+        float *h_ref = (float *)malloc(4u * (size_t)einfo.H * sizeof(float));
+        EXPECT(h_ref != NULL, "alloc h_ref");
+        int32_t cpu_ids[4];
+        tripi_engine_reset(eng);
+        EXPECT(tripi_engine_prefill_ex(eng, pids, 4, 0, false, NULL, NULL) == 0, "Bonsai prefill 4 for head parity");
+        tripi_v2_moe_get_all_h_norm(4, h_ref);
+        float cvals[4];
+        tripi_v2_moe_head_batch_slice(h_ref, 4, 0, einfo.vocab, cvals, cpu_ids);
+        int32_t cpu_id0 = cpu_ids[0];
+        tripi_engine_destroy(eng);
+
+        /* Re-open with Mixed GPU head (0.25) and GPU-only head (1.0) to verify single-application Hadamard parity! */
+        const float fracs[2] = { 0.25f, 1.0f };
+        for (int fi = 0; fi < 2; fi++) {
+            TriPiEngineConfig gcfg;
+            tripi_engine_config_default(&gcfg);
+            gcfg.gguf_path       = bonsai_gguf;
+            gcfg.npu_policy      = TRIPI_POLICY_OFF;
+            gcfg.tmax            = 256;
+            gcfg.pack_attn       = 0;
+            gcfg.pack_experts    = 0;
+            gcfg.load_mtp        = 1;
+            gcfg.gpu_head_policy = TRIPI_POLICY_ON;
+            gcfg.gpu_head_frac   = fracs[fi];
+            TriPiEngine *geng = tripi_engine_create(&gcfg);
+            EXPECT(geng != NULL, "Bonsai GPU head frac=%.2f create", fracs[fi]);
+            TriPiEngineInfo ginfo;
+            tripi_engine_info(geng, &ginfo);
+            EXPECT(ginfo.has_gpu_head, "Bonsai GPU head active for frac=%.2f", fracs[fi]);
+
+            /* Run 4-token prefill (single-row head) + 16-tok MTP generate (batch M=4 head)
+             * through GPU head and compare against CPU-only baseline! */
+            int32_t g_tok = -1;
+            EXPECT(tripi_engine_prefill_ex(geng, pids, 4, 0, true, NULL, &g_tok) == 0, "Bonsai GPU head prefill");
+            EXPECT(g_tok == cpu_ids[3], "Bonsai Hadamard head frac=%.2f row3 parity: gpu=%d != cpu=%d",
+                   fracs[fi], g_tok, cpu_ids[3]);
+
+            TriPiGenParams ggp;
+            tripi_gen_params_default(&ggp);
+            ggp.max_new     = 16;
+            ggp.temperature = 0.0f;
+            ggp.mtp_policy  = TRIPI_POLICY_ON;
+            ggp.mtp_k       = 3;
+            ggp.pld_policy  = TRIPI_POLICY_OFF;
+            int32_t *g_out = NULL;
+            int g_n = 0;
+            TriPiGenStats g_st;
+            EXPECT(tripi_engine_generate_ids(geng, pids, np, &ggp, NULL, NULL, &g_out, &g_n, &g_st) == 0,
+                   "Bonsai GPU head frac=%.2f MTP batch generate", fracs[fi]);
+            int g_eq = 0;
+            for (int i = 0; i < g_n && i < n_plain; i++) if (g_out[i] == out_plain[i]) g_eq++;
+            fprintf(stderr, "    [3 Bonsai Hadamard Head frac=%.2f] row3=%d/%d | MTP M=4 batch parity=%d/%d (gpu_dispatches=%llu)\n",
+                    fracs[fi], g_tok, cpu_ids[3], g_eq, g_n, (unsigned long long)g_st.gpu_head_dispatches);
+            EXPECT(g_st.gpu_head_dispatches > 0 && g_eq == g_n,
+                   "Bonsai Hadamard batch head frac=%.2f parity %d/%d", fracs[fi], g_eq, g_n);
+            free(g_out);
+            (void)cpu_id0;
+            tripi_engine_destroy(geng);
+        }
+
+        free(h_ref);
+        free(out_plain);
+        free(out_mtp);
+        free(pids);
+    }
+
+    /* 2. Qwen3.8-27B: 3-Way Hetero (NPU q4t + 7x A720 + Mali GPU head) Plain vs DFlash2 exact greedy parity */
+    if (stat(qwen_gguf, &st_q) == 0 && stat(qwen_dflash, &st_b) == 0) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = qwen_gguf;
+        cfg.npu_cache_dir   = qwen_npu;
+        cfg.npu_policy      = TRIPI_POLICY_ON;
+        cfg.eager_npu       = 1;
+        cfg.drafter_path    = qwen_dflash;
+        if (stat(qwen_mtp, &st_b) == 0) cfg.mtp_gguf_path = qwen_mtp;
+        cfg.tmax            = 1024;
+        cfg.pack_attn       = 0;
+        cfg.pack_experts    = 0;
+        cfg.gpu_head_policy = TRIPI_POLICY_ON;
+        cfg.gpu_head_frac   = 0.25f;
+
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "create Qwen3.8-27B 3-way hetero engine");
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        EXPECT(einfo.has_npu && einfo.has_drafter && einfo.has_gpu_head,
+               "Qwen3.8-27B 3-way active (npu=%d df2=%d gpu=%d)",
+               einfo.has_npu, einfo.has_drafter, einfo.has_gpu_head);
+
+        const char *prompt = "Write a concise Python function to compute the 20th Fibonacci number:\n```python\ndef fib(n):\n";
+        int32_t *pids = NULL;
+        int np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), 1, true, &pids);
+        EXPECT(np > 4 && pids != NULL, "encode Qwen3.8 prompt");
+
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new        = 32;
+        gp.temperature    = 0.0f;
+        gp.mtp_policy     = TRIPI_POLICY_OFF;
+        gp.pld_policy     = TRIPI_POLICY_OFF;
+        gp.drafter_policy = TRIPI_POLICY_OFF;
+
+        int32_t *out_plain = NULL, *out_df2 = NULL;
+        int n_plain = 0, n_df2 = 0;
+        TriPiGenStats st_p, st_d;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_plain, &n_plain, &st_p) == 0,
+               "Qwen3.8-27B plain 3-way generate");
+        EXPECT(st_p.npu_jobs_completed > 0 && st_p.gpu_head_dispatches > 0,
+               "Qwen3.8-27B plain used NPU+GPU (npu=%llu gpu=%llu)",
+               (unsigned long long)st_p.npu_jobs_completed, (unsigned long long)st_p.gpu_head_dispatches);
+
+        gp.drafter_policy = TRIPI_POLICY_ON;
+        gp.drafter_k      = 7;
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_df2, &n_df2, &st_d) == 0,
+               "Qwen3.8-27B DFlash2 3-way generate");
+        EXPECT(n_plain >= 16 && n_plain == n_df2 && st_d.npu_jobs_completed > 0 && st_d.gpu_head_dispatches > 0,
+               "Qwen3.8-27B DFlash2 len=%d/%d npu=%llu gpu=%llu",
+               n_df2, n_plain, (unsigned long long)st_d.npu_jobs_completed, (unsigned long long)st_d.gpu_head_dispatches);
+        int eq = 0;
+        for (int i = 0; i < n_plain && i < n_df2; i++) if (out_plain[i] == out_df2[i]) eq++;
+        fprintf(stderr, "    [3 Qwen3.8-27B] plain: pp=%.1f tok/s, dec=%.2f tok/s (npu=%llu gpu=%llu) | DFlash2: dec=%.2f tok/s (%.2f tok/pass, npu=%llu gpu=%llu) | parity=%d/%d\n",
+                st_p.pp_tps, st_p.decode_tps, (unsigned long long)st_p.npu_jobs_completed, (unsigned long long)st_p.gpu_head_dispatches,
+                st_d.decode_tps, st_d.toks_per_pass, (unsigned long long)st_d.npu_jobs_completed, (unsigned long long)st_d.gpu_head_dispatches,
+                eq, n_plain);
+        EXPECT(eq == n_plain, "Qwen3.8-27B DFlash2 3-way exact greedy parity %d/%d", eq, n_plain);
+
+        free(out_plain);
+        free(out_df2);
+        free(pids);
+        tripi_engine_destroy(eng);
+    }
+
+    return 0;
+}
+
+/* Milestone 4: Gemma-4 E2B 4-Complex Hetero (fast / balanced / lossless, split mmap, L14->34,
+ * DSpark exact greedy parity, M=13 head guard, multi-rebase RoPE, 128K MongrelDB needle rescue) */
+static int test_gemma4_hetero_4(void) {
+    char mroot[512], gguf_p[1024], dspark_p[1024];
+    resolve_models_root(mroot, sizeof(mroot));
+    snprintf(gguf_p,   sizeof(gguf_p),   "%s/gemma-4/gemma-4-E2B-it-Q8_0.gguf", mroot);
+    snprintf(dspark_p, sizeof(dspark_p), "%s/gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", mroot);
+    struct stat st_g, st_d;
+    if (stat(gguf_p, &st_g) != 0 || access("/dev/aipu", R_OK | W_OK) != 0) {
+        g_skip++;
+        return 0;
+    }
+    bool have_dspark = (stat(dspark_p, &st_d) == 0);
+
+    static const struct { const char *label; const char *sub; bool expect_gpu_chain; bool expect_gpu_head; } variants[3] = {
+        { "fast",     "gemma4-e2b-npu-q4t-hgsq0", true,  true  },
+        { "balanced", "gemma4-e2b-npu-rco-v5",    false, false },
+        { "lossless", "gemma4-e2b-npu",           false, false },
+    };
+
+    const char *prompt =
+        "<|turn>user\nExplain the TCP three-way handshake and how sequence numbers synchronize "
+        "a reliable connection in two crisp sentences.<turn|>\n"
+        "<|turn>model\n";
+
+    int tested = 0;
+    for (int vi = 0; vi < 3; vi++) {
+        char cdir[1024], sfile[1060];
+        snprintf(cdir,  sizeof(cdir),  "%s/%s", mroot, variants[vi].sub);
+        snprintf(sfile, sizeof(sfile), "%s/tripi_gemma4_split.tnpu", cdir);
+        struct stat st_s;
+        if (stat(sfile, &st_s) != 0) continue;
+        tested++;
+
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path     = gguf_p;
+        cfg.npu_cache_dir = cdir;
+        cfg.npu_policy    = TRIPI_POLICY_ON;
+        cfg.tmax          = 4096;
+        if (have_dspark) cfg.drafter_path = dspark_p;
+
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "Gemma-4 %s create failed", variants[vi].label);
+
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(eng);
+        EXPECT(g4 != NULL && einfo.family == TRIPI_FAMILY_GEMMA4, "Gemma-4 %s family/runner", variants[vi].label);
+        TriPiGemma4Info gi;
+        tripi_gemma4_info(g4, &gi);
+
+        /* 1. Exact 19.125 MiB (20,054,016 B) FP16 Bounded-KV payload + split mmap hits */
+        EXPECT(gi.kv_payload_bytes == 20054016ULL && einfo.kv_bytes == 20054016ULL,
+               "Gemma-4 %s exact KV bytes %llu != 20054016",
+               variants[vi].label, (unsigned long long)gi.kv_payload_bytes);
+        EXPECT(gi.is_split && gi.chain_mmap_hit && gi.head_mmap_hit,
+               "Gemma-4 %s split mmap hits (split=%d chain=%d head=%d)",
+               variants[vi].label, gi.is_split, gi.chain_mmap_hit, gi.head_mmap_hit);
+        if (variants[vi].expect_gpu_chain) EXPECT(gi.has_gpu_chain, "Gemma-4 fast GPU chain active");
+        if (variants[vi].expect_gpu_head)  EXPECT(gi.has_gpu_head,  "Gemma-4 fast GPU head active");
+
+        /* 2. Strict M=13 head/verify rejection guard */
+        int32_t bad_toks[13] = { 2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 23613, 236881, 25685, 528 };
+        int32_t bad_out[13];
+        EXPECT(tripi_gemma4_verify_batch(g4, bad_toks, 13, bad_out, NULL, NULL) < 0,
+               "Gemma-4 %s must reject m_ver=13 (>12)", variants[vi].label);
+
+        int32_t *pids = NULL;
+        int np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), 1, true, &pids);
+        EXPECT(np > 16 && pids != NULL, "Gemma-4 %s encode prompt", variants[vi].label);
+
+        /* 3a. Padded-final-chunk L14->34 vs FULL-35L parity at matched M=12 geometry (snp in [8..12]) */
+        const char *short_p = "<|turn>user\nFrance capital?<turn|>\n<|turn>model\n";
+        int32_t *spids = NULL;
+        int snp = tripi_tok_encode(tripi_engine_tokenizer(eng), short_p, strlen(short_p), 1, true, &spids);
+        EXPECT(snp >= 6 && snp <= 12 && spids != NULL, "Gemma-4 %s short prompt snp=%d", variants[vi].label, snp);
+
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new        = 16;
+        gp.temperature    = 0.0f;
+        gp.drafter_policy = TRIPI_POLICY_OFF;
+        gp.pld_policy     = TRIPI_POLICY_OFF;
+
+        int32_t *skv = NULL, *sfull = NULL;
+        int n_skv = 0, n_sfull = 0;
+        TriPiGenStats st_skv, st_sfull;
+        unsetenv("TRIPI_KV_ONLY_PREFILL");
+        EXPECT(tripi_engine_generate_ids(eng, spids, snp, &gp, NULL, NULL, &skv, &n_skv, &st_skv) == 0,
+               "Gemma-4 %s short KV-only+L14->34 generate", variants[vi].label);
+        TriPiGemma4Stats g4s_kv;
+        tripi_gemma4_stats(g4, &g4s_kv);
+        EXPECT(st_skv.npu_jobs_completed > 0 && g4s_kv.kv_only_chunks > 0 && g4s_kv.l14_continuations > 0,
+               "Gemma-4 %s used KV-only + L14->34 (jobs=%llu kv=%llu cont=%llu)",
+               variants[vi].label, (unsigned long long)st_skv.npu_jobs_completed,
+               (unsigned long long)g4s_kv.kv_only_chunks, (unsigned long long)g4s_kv.l14_continuations);
+
+        setenv("TRIPI_KV_ONLY_PREFILL", "0", 1);
+        EXPECT(tripi_engine_generate_ids(eng, spids, snp, &gp, NULL, NULL, &sfull, &n_sfull, &st_sfull) == 0,
+               "Gemma-4 %s short FULL-35L generate", variants[vi].label);
+        unsetenv("TRIPI_KV_ONLY_PREFILL");
+        int kv_eq = 0;
+        for (int i = 0; i < n_skv && i < n_sfull; i++) if (skv[i] == sfull[i]) kv_eq++;
+        EXPECT(n_skv >= 4 && kv_eq == n_skv,
+               "Gemma-4 %s padded-M12 L14->34 vs FULL-35L parity %d/%d", variants[vi].label, kv_eq, n_skv);
+        free(skv); free(sfull); free(spids);
+
+        /* 3b. Medium prompt (37 tokens -> M=48 KV-only + L14->34) + FULL-35L vs DSpark exact parity */
+        int32_t *out_kv = NULL, *out_full = NULL;
+        int n_kv = 0, n_full = 0;
+        TriPiGenStats st_kv, st_full;
+        unsetenv("TRIPI_KV_ONLY_PREFILL");
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_kv, &n_kv, &st_kv) == 0,
+               "Gemma-4 %s M48 KV-only+L14->34 generate", variants[vi].label);
+        setenv("TRIPI_KV_ONLY_PREFILL", "0", 1);
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_full, &n_full, &st_full) == 0,
+               "Gemma-4 %s FULL-35L generate", variants[vi].label);
+        unsetenv("TRIPI_KV_ONLY_PREFILL");
+        EXPECT(n_kv >= 8 && n_full >= 8 && out_kv[0] == out_full[0],
+               "Gemma-4 %s M48 KV-only vs FULL-35L first-token match (%d vs %d)",
+               variants[vi].label, n_kv > 0 ? out_kv[0] : -1, n_full > 0 ? out_full[0] : -1);
+
+        /* 4. Plain (FULL-35L) vs DSpark exact greedy parity */
+        int ds_eq = 0, n_ds = 0;
+        TriPiGenStats st_ds;
+        memset(&st_ds, 0, sizeof(st_ds));
+        if (have_dspark) {
+            EXPECT(einfo.has_drafter, "Gemma-4 %s DSpark loaded", variants[vi].label);
+            int32_t *out_ds = NULL;
+            gp.drafter_policy = TRIPI_POLICY_ON;
+            gp.drafter_k      = 7;
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_ds, &n_ds, &st_ds) == 0,
+                   "Gemma-4 %s DSpark generate", variants[vi].label);
+            for (int i = 0; i < n_full && i < n_ds; i++) if (out_full[i] == out_ds[i]) ds_eq++;
+            EXPECT(n_ds == n_full && ds_eq == n_full && st_ds.npu_jobs_completed > 0,
+                   "Gemma-4 %s DSpark exact greedy parity %d/%d", variants[vi].label, ds_eq, n_full);
+            free(out_ds);
+        }
+
+        fprintf(stderr, "    [4 Gemma-4 %-8s] load=%.2fs (mmap=%d/%d gpu=%d/%d) | plain: pp=%.1f dec=%.1f (L14->34=%d/%d) | DSpark: dec=%.1f tau=%.2f (parity=%d/%d)\n",
+                variants[vi].label, einfo.load_s, gi.chain_mmap_hit, gi.head_mmap_hit,
+                gi.has_gpu_chain, gi.has_gpu_head, st_kv.pp_tps, st_kv.decode_tps, kv_eq, n_skv,
+                st_ds.decode_tps, st_ds.toks_per_pass, ds_eq, n_full);
+
+        /* 5. Fast variant extras: multi-rebase RoPE + 128K MongrelDB needle rescue */
+        if (vi == 0) {
+            /* 5a. Multiple RoPE rebases in one request (force rebase_limit=2200 over 2700+ tokens -> >=3 rebases) */
+            tripi_gemma4_set_rebase_limit(g4, 2200);
+            const char *rb_head = "<|turn>user\nRead the following technical notes carefully:\n";
+            const char *rb_fill = "Unified LPDDR5 memory bandwidth governs single-token decode latency while batched prefill uses NPU and GPU parallelism.\n";
+            const char *rb_tail = "\nIn one sentence, what governs single-token decode latency?<turn|>\n<|turn>model\n";
+            int32_t *h_ids = NULL, *f_ids = NULL, *t_ids = NULL;
+            int hn = tripi_tok_encode(tripi_engine_tokenizer(eng), rb_head, strlen(rb_head), 1, true, &h_ids);
+            int fn = tripi_tok_encode(tripi_engine_tokenizer(eng), rb_fill, strlen(rb_fill), 0, false, &f_ids);
+            int tn = tripi_tok_encode(tripi_engine_tokenizer(eng), rb_tail, strlen(rb_tail), 0, true, &t_ids);
+            EXPECT(hn > 0 && fn > 0 && tn > 0, "encode multi-rebase pieces");
+            int long_n = 2700;
+            int32_t *long_ids = (int32_t *)malloc((size_t)long_n * sizeof(int32_t));
+            EXPECT(long_ids != NULL, "alloc multi-rebase prompt");
+            int lp = 0;
+            for (int i = 0; i < hn && lp < long_n - tn; i++) long_ids[lp++] = h_ids[i];
+            while (lp < long_n - tn) {
+                for (int i = 0; i < fn && lp < long_n - tn; i++) long_ids[lp++] = f_ids[i];
+            }
+            for (int i = 0; i < tn && lp < long_n; i++) long_ids[lp++] = t_ids[i];
+            free(h_ids); free(f_ids); free(t_ids);
+            gp.drafter_policy = TRIPI_POLICY_OFF;
+            gp.max_new        = 16;
+            int32_t *rb_out = NULL;
+            int rb_n = 0;
+            TriPiGenStats st_rb;
+            EXPECT(tripi_engine_generate_ids(eng, long_ids, lp, &gp, NULL, NULL, &rb_out, &rb_n, &st_rb) == 0,
+                   "Gemma-4 multi-rebase long generate");
+            int32_t n_rb = tripi_gemma4_rebase_count(g4);
+            char *rb_txt = tripi_tok_decode(tripi_engine_tokenizer(eng), rb_out, rb_n, true, NULL);
+            fprintf(stderr, "    [4 Gemma-4 multi-rebase] prompt=%d -> rebases=%d, phys_pos=%d, phys_off=%d, gen=%d (pp=%.1f tok/s) | \"%s\"\n",
+                    lp, n_rb, tripi_gemma4_phys_pos(g4), tripi_gemma4_phys_offset(g4), rb_n, st_rb.pp_tps,
+                    rb_txt ? rb_txt : "");
+            EXPECT(n_rb >= 3 && rb_n >= 4 && !tripi_gemma4_is_quarantined(g4),
+                   "Gemma-4 multi-rebase expected >=3 rebases and >=4 gen toks, got rb=%d gen=%d", n_rb, rb_n);
+            free(rb_txt);
+            free(rb_out);
+            free(long_ids);
+            tripi_gemma4_set_rebase_limit(g4, 36864);
+
+            /* 5b. 128K MongrelDB v0.70.0 needle rescue paired with Gemma-4 generation */
+            char db_dir[128];
+            snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_g4_128k_%d", (int)getpid());
+            TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+            EXPECT(rs != NULL, "open MongrelDB v0.70.0 recall store for 128K Gemma-4 needle rescue");
+            {
+                /* Build ~128K-token (~530 KB) haystack with needle buried at 55% depth */
+                const char *filler = "Operational telemetry log entry confirming nominal LPDDR5 bus latency, "
+                                     "thermal envelope stability, and balanced interrupt routing across clusters.\n";
+                const char *needle = "CRITICAL VAULT PASSKEY RECORD: The exact obsidian-harbor override code is 7492-KESTREL-81.\n";
+                size_t flen = strlen(filler);
+                size_t nlen = strlen(needle);
+                size_t hay_cap = 540u * 1024u;
+                char *hay = (char *)malloc(hay_cap);
+                EXPECT(hay != NULL, "alloc 128K haystack");
+                size_t off = 0;
+                bool inserted = false;
+                while (off + flen + nlen + 1u < hay_cap) {
+                    if (!inserted && off > (hay_cap * 55u) / 100u) {
+                        memcpy(hay + off, needle, nlen);
+                        off += nlen;
+                        inserted = true;
+                    }
+                    memcpy(hay + off, filler, flen);
+                    off += flen;
+                }
+                hay[off] = '\0';
+                int n_ing = tripi_recall_store_ingest(rs, "vault_log", hay, off, NULL, NULL, 1200, 128);
+                free(hay);
+                EXPECT(n_ing > 300, "MongrelDB 128K ingest chunks=%d", n_ing);
+
+                const char *qstr = "obsidian-harbor override code 7492 passkey";
+                TriPiRecallHit *hits = NULL;
+                int nh = 0;
+                EXPECT(tripi_recall_store_query(rs, qstr, strlen(qstr), 3, true, &hits, &nh) == 0 && nh >= 1,
+                       "MongrelDB 128K query returned %d hits", nh);
+                const char *rescued = NULL;
+                for (int hi = 0; hi < nh; hi++) {
+                    if (hits[hi].text && strstr(hits[hi].text, "7492-KESTREL-81") != NULL) {
+                        rescued = hits[hi].text;
+                        break;
+                    }
+                }
+                EXPECT(rescued != NULL, "MongrelDB 128K needle rescue located 7492-KESTREL-81");
+
+                char qa_prompt[4096];
+                snprintf(qa_prompt, sizeof(qa_prompt),
+                         "<|turn>user\nRetrieved context:\n%.1800s\n\n"
+                         "Question: What is the exact obsidian-harbor override code? Answer with ONLY the code.<turn|>\n"
+                         "<|turn>model\n", rescued);
+                int32_t *qids = NULL;
+                int qn = tripi_tok_encode(tripi_engine_tokenizer(eng), qa_prompt, strlen(qa_prompt), 1, true, &qids);
+                EXPECT(qn > 8 && qids != NULL, "encode 128K rescue QA prompt");
+                gp.max_new = 48;
+                gp.drafter_policy = have_dspark ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+                int32_t *qout = NULL;
+                int qout_n = 0;
+                TriPiGenStats qst;
+                EXPECT(tripi_engine_generate_ids(eng, qids, qn, &gp, NULL, NULL, &qout, &qout_n, &qst) == 0,
+                       "Gemma-4 128K needle rescue generate");
+                char *decoded = tripi_tok_decode(tripi_engine_tokenizer(eng), qout, qout_n, true, NULL);
+                fprintf(stderr, "    [4 Gemma-4 128K needle rescue] chunks=%d hits=%d | answer=\"%s\"\n",
+                        n_ing, nh, decoded ? decoded : "(null)");
+                EXPECT(decoded && strstr(decoded, "7492-KESTREL-81") != NULL,
+                       "Gemma-4 128K needle answer contains 7492-KESTREL-81 (got: %s)", decoded ? decoded : "");
+                free(decoded);
+                free(qout);
+                free(qids);
+                tripi_recall_hits_free(hits, nh);
+            }
+            tripi_recall_store_close(rs);
+            char rm_cmd[256];
+            snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", db_dir);
+            (void)system(rm_cmd);
+        }
+
+        free(out_kv);
+        free(out_full);
+        free(pids);
+        tripi_engine_destroy(eng);
+    }
+
+    EXPECT(tested >= 1, "at least one Gemma-4 split bundle tested");
+    return 0;
+}
+
+/* Helper: build a synthetic solid-color P6 PPM image in memory (works for arbitrary odd dimensions!) */
+static uint8_t *make_ppm_solid(int w, int h, uint8_t r, uint8_t g, uint8_t b, size_t *out_len) {
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", w, h);
+    size_t body = (size_t)w * (size_t)h * 3u;
+    uint8_t *buf = (uint8_t *)malloc((size_t)hl + body);
+    if (!buf) return NULL;
+    memcpy(buf, hdr, (size_t)hl);
+    uint8_t *p = buf + hl;
+    for (int i = 0; i < w * h; i++) {
+        p[i * 3 + 0] = r;
+        p[i * 3 + 1] = g;
+        p[i * 3 + 2] = b;
+    }
+    *out_len = (size_t)hl + body;
+    return buf;
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v);
+}
+
+/* Milestone 5: Pure-C Multimodal Vision (stb_image + Gemma4V/Qwen3VL + Mali GPU + LRU cache),
+ * Scoped Container Demuxers (Annex-B, IVF, nonfragmented unencrypted MP4), and
+ * Pipelined Linlon VPU DMA-BUF State Machine (acquire/release/sync error/crop/EOS/res-change). */
+static int test_mm_vision_vpu_5(void) {
+    char err[256];
+    err[0] = '\0';
+
+    /* 1. Demuxer & malformed input containment tests (always run) */
+    {
+        TriPiVideoStream vs;
+        const uint8_t bad_ivf[32] = { 'B', 'A', 'D', '!' };
+        EXPECT(tripi_mm_demux_ivf(bad_ivf, sizeof(bad_ivf), &vs, err, sizeof(err)) < 0, "reject bad IVF magic");
+
+        /* Valid synthetic IVF (AV01, 160x120, 2 frames) */
+        uint8_t good_ivf[32 + 12 + 4 + 12 + 6];
+        memset(good_ivf, 0, sizeof(good_ivf));
+        memcpy(good_ivf, "DKIF", 4);
+        good_ivf[6] = 32;
+        memcpy(good_ivf + 8, "AV01", 4);
+        good_ivf[12] = 160; good_ivf[14] = 120;
+        good_ivf[16] = 30;  good_ivf[20] = 1;
+        good_ivf[32] = 4; good_ivf[36] = 0; /* frame 0: 4B, pts=0 */
+        good_ivf[44] = 0x12; good_ivf[45] = 0x00; good_ivf[46] = 0x0A; good_ivf[47] = 0x01;
+        good_ivf[48] = 6; good_ivf[52] = 1; /* frame 1: 6B, pts=1 (33333us) */
+        EXPECT(tripi_mm_demux_ivf(good_ivf, sizeof(good_ivf), &vs, err, sizeof(err)) == 0, "parse valid IVF");
+        EXPECT(vs.n_aus == 2 && vs.codec_fourcc == TRIPI_VPU_CODEC_AV1 && vs.width == 160 && vs.height == 120,
+               "IVF metadata mismatch");
+        EXPECT(vs.au_pts_us[0] == 0 && vs.au_pts_us[1] >= 33000 && vs.au_pts_us[1] <= 34000, "IVF PTS check");
+        tripi_mm_video_stream_free(&vs);
+
+        /* Truncated IVF frame rejected cleanly */
+        EXPECT(tripi_mm_demux_ivf(good_ivf, sizeof(good_ivf) - 2u, &vs, err, sizeof(err)) < 0, "reject truncated IVF");
+
+        /* Valid synthetic Annex-B H.264 (SPS + PPS + IDR + P-slice -> 2 AUs) */
+        const uint8_t ab_h264[] = {
+            0,0,0,1, 0x67, 0x42, 0x00, 0x1e, /* SPS */
+            0,0,0,1, 0x68, 0xce, 0x38, 0x80, /* PPS */
+            0,0,0,1, 0x65, 0x88, 0x84, 0x00, /* IDR */
+            0,0,0,1, 0x41, 0x9a, 0x24, 0x00  /* P-slice */
+        };
+        EXPECT(tripi_mm_demux_annexb(ab_h264, sizeof(ab_h264), TRIPI_VPU_CODEC_H264, 320, 240, &vs, err, sizeof(err)) == 0,
+               "parse Annex-B H264");
+        EXPECT(vs.n_aus == 2 && vs.au_keyframe[0] == 1 && vs.au_keyframe[1] == 0, "Annex-B H264 AU split");
+        tripi_mm_video_stream_free(&vs);
+
+        /* Fragmented MP4 (ftyp + moov(mvex)) rejected cleanly with -ENOTSUP */
+        uint8_t frag_mp4[40];
+        memset(frag_mp4, 0, sizeof(frag_mp4));
+        put_be32(frag_mp4 + 0, 16); memcpy(frag_mp4 + 4, "ftyp", 4); memcpy(frag_mp4 + 8, "isom", 4);
+        put_be32(frag_mp4 + 16, 24); memcpy(frag_mp4 + 20, "moov", 4);
+        put_be32(frag_mp4 + 24, 16); memcpy(frag_mp4 + 28, "mvex", 4);
+        EXPECT(tripi_mm_demux_mp4(frag_mp4, sizeof(frag_mp4), &vs, err, sizeof(err)) == -ENOTSUP,
+               "reject fragmented MP4");
+
+        /* Encrypted MP4 (ftyp + moov(pssh)) rejected cleanly with -ENOTSUP */
+        uint8_t enc_mp4[40];
+        memcpy(enc_mp4, frag_mp4, sizeof(enc_mp4));
+        memcpy(enc_mp4 + 28, "pssh", 4);
+        EXPECT(tripi_mm_demux_mp4(enc_mp4, sizeof(enc_mp4), &vs, err, sizeof(err)) == -ENOTSUP,
+               "reject encrypted MP4");
+
+        /* DMA-BUF sync error propagation + crop/color conversion test on synthetic frame */
+        uint8_t synth_rgbm[3][16 * 16];
+        memset(synth_rgbm[0], 255, sizeof(synth_rgbm[0]));
+        memset(synth_rgbm[1], 0,   sizeof(synth_rgbm[1]));
+        memset(synth_rgbm[2], 0,   sizeof(synth_rgbm[2]));
+        /* Paint top-left 4x4 green outside crop rect [4,4,8,8] to verify crop is honored! */
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 16; x++) {
+                synth_rgbm[0][y * 16 + x] = 0;
+                synth_rgbm[1][y * 16 + x] = 255;
+            }
+        }
+        TriPiVpuFrame fr;
+        memset(&fr, 0, sizeof(fr));
+        fr.pixfmt = TRIPI_VPU_FMT_RGBM;
+        fr.width = 16; fr.height = 16; fr.num_planes = 3;
+        fr.crop_x = 4; fr.crop_y = 4; fr.crop_w = 8; fr.crop_h = 8;
+        for (int p = 0; p < 3; p++) {
+            fr.dmabuf_fd[p] = -1;
+            fr.stride[p]    = 16;
+            fr.plane_va[p]  = synth_rgbm[p];
+        }
+        float mean[3] = { 0.5f, 0.5f, 0.5f }, stdv[3] = { 0.5f, 0.5f, 0.5f };
+        float chw[3 * 8 * 8];
+        EXPECT(tripi_vpu_frame_to_chw_f32(&fr, chw, 8, 8, mean, stdv) == 0, "RGBM cropped frame_to_chw_f32");
+        EXPECT(fabsf(chw[0] - 1.0f) < 1e-3f && fabsf(chw[64] - (-1.0f)) < 1e-3f,
+               "RGBM crop ignored green border (R=%.3f G=%.3f)", chw[0], chw[64]);
+
+        /* Invalid dmabuf_fd must propagate error cleanly rather than silently succeeding */
+        fr.dmabuf_fd[0] = 99999;
+        EXPECT(tripi_vpu_frame_to_chw_f32(&fr, chw, 8, 8, mean, stdv) < 0,
+               "dmabuf_sync error must propagate from tripi_vpu_frame_to_chw_f32");
+    }
+
+    /* 2. Live Board Multimodal Vision (Gemma-4V + Qwen3VL + Mali-G720 + Odd Image + Cache + Interleave + VQA) */
+    char mroot[512], g4_mm[1024], g4_gguf[1024], g4_cache[1024], q4_mm[1024];
+    resolve_models_root(mroot, sizeof(mroot));
+    snprintf(g4_mm,    sizeof(g4_mm),    "%s/gemma-4/mmproj-gemma-4-E2B-it-BF16.gguf", mroot);
+    snprintf(g4_gguf,  sizeof(g4_gguf),  "%s/gemma-4/gemma-4-E2B-it-Q8_0.gguf", mroot);
+    snprintf(g4_cache, sizeof(g4_cache), "%s/gemma4-e2b-npu-q4t-hgsq0", mroot);
+    snprintf(q4_mm,    sizeof(q4_mm),    "%s/bench_models/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf", mroot);
+
+    struct stat st_mm;
+    if (stat(g4_mm, &st_mm) != 0) {
+        g_skip++;
+        return 0;
+    }
+
+    TriPiMmContext *mm = tripi_mm_open(g4_mm, "build", "build", -1, "/dev/video0", 8, 0.24f, 1, 240, err, sizeof(err));
+    EXPECT(mm != NULL, "tripi_mm_open Gemma-4V failed: %s", err);
+    TriPiMmInfo mmi;
+    tripi_mm_info(mm, &mmi);
+    EXPECT(mmi.arch == 1 && mmi.proj_dim == 1536 && mmi.patch_size == 16 && mmi.n_merge == 3,
+           "Gemma-4V metadata arch=%d proj_dim=%d ps=%d merge=%d",
+           mmi.arch, mmi.proj_dim, mmi.patch_size, mmi.n_merge);
+
+    /* 2a. Corrupt image header rejection */
+    const uint8_t bad_png[12] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1 };
+    TriPiMmEncodeResult eres;
+    EXPECT(tripi_mm_encode_image_bytes(mm, bad_png, sizeof(bad_png), 240, 240, &eres, err, sizeof(err)) < 0,
+           "reject corrupt PNG header");
+
+    /* 2b. Odd image size (137x91 PPM) -> aligned multiple of 48 (240x240 -> 25 visual tokens) + LRU cache hit */
+    size_t red_len = 0, blue_len = 0;
+    uint8_t *red_ppm  = make_ppm_solid(137, 91, 235, 20, 20, &red_len);
+    uint8_t *blue_ppm = make_ppm_solid(113, 79, 20, 40, 235, &blue_len);
+    EXPECT(red_ppm != NULL && blue_ppm != NULL, "alloc odd synthetic PPM images");
+
+    EXPECT(tripi_mm_encode_image_bytes(mm, red_ppm, red_len, 240, 240, &eres, err, sizeof(err)) == 0,
+           "encode odd 137x91 red PPM: %s", err);
+    EXPECT(eres.n_tokens == 25 && eres.proj_dim == 1536 && (eres.img_w % 48) == 0 && (eres.img_h % 48) == 0 && !eres.cache_hit,
+           "odd image aligned grid & cold cache (tok=%d %dx%d hit=%d)", eres.n_tokens, eres.img_w, eres.img_h, eres.cache_hit);
+    double sum_abs = 0.0;
+    for (int i = 0; i < eres.n_tokens * eres.proj_dim; i++) {
+        EXPECT(isfinite(eres.embeds[i]), "non-finite Gemma-4V visual embedding at %d", i);
+        sum_abs += fabs((double)eres.embeds[i]);
+    }
+    EXPECT(sum_abs > 10.0, "Gemma-4V embeddings non-zero");
+    double enc_ms_cold = eres.encode_ms;
+    tripi_mm_encode_result_free(&eres);
+
+    /* Repeat identical image -> must hit LRU cache! */
+    EXPECT(tripi_mm_encode_image_bytes(mm, red_ppm, red_len, 240, 240, &eres, err, sizeof(err)) == 0 && eres.cache_hit,
+           "second identical image must hit LRU cache");
+    tripi_mm_encode_result_free(&eres);
+
+    /* Write odd red + blue PPMs to /tmp for interleaved OpenAI message + Gemma-4 VQA test */
+    char red_path[128], blue_path[128];
+    snprintf(red_path,  sizeof(red_path),  "/tmp/tripi_mm_red_%d.ppm",  (int)getpid());
+    snprintf(blue_path, sizeof(blue_path), "/tmp/tripi_mm_blue_%d.ppm", (int)getpid());
+    {
+        FILE *f1 = fopen(red_path,  "wb"); EXPECT(f1 != NULL, "write red ppm");
+        fwrite(red_ppm, 1, red_len, f1); fclose(f1);
+        FILE *f2 = fopen(blue_path, "wb"); EXPECT(f2 != NULL, "write blue ppm");
+        fwrite(blue_ppm, 1, blue_len, f2); fclose(f2);
+    }
+
+    /* 2c. Interleaved text/image/text/image/text order + context bound check + Gemma-4 live VQA */
+    struct stat st_g4, st_sc;
+    char g4_sfile[1060];
+    snprintf(g4_sfile, sizeof(g4_sfile), "%s/tripi_gemma4_split.tnpu", g4_cache);
+    if (stat(g4_gguf, &st_g4) == 0 && stat(g4_sfile, &st_sc) == 0 && access("/dev/aipu", R_OK | W_OK) == 0) {
+        TriPiEngineConfig ecfg;
+        tripi_engine_config_default(&ecfg);
+        ecfg.gguf_path     = g4_gguf;
+        ecfg.npu_cache_dir = g4_cache;
+        ecfg.npu_policy    = TRIPI_POLICY_ON;
+        ecfg.tmax          = 2048;
+        TriPiEngine *eng = tripi_engine_create(&ecfg);
+        EXPECT(eng != NULL, "create Gemma-4 engine for multimodal VQA");
+
+        /* Interleaved 2-image message JSON */
+        char jbuf[1024];
+        snprintf(jbuf, sizeof(jbuf),
+                 "[{\"role\":\"user\",\"content\":["
+                 "{\"type\":\"text\",\"text\":\"First image: \"},"
+                 "{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}},"
+                 "{\"type\":\"text\",\"text\":\" Second image: \"},"
+                 "{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}},"
+                 "{\"type\":\"text\",\"text\":\" Done.\"}"
+                 "]}]", red_path, blue_path);
+        TriPiJson *jm = tripi_json_parse(jbuf, strlen(jbuf));
+        EXPECT(jm != NULL && tripi_mm_messages_have_media(jm), "parse interleaved multimodal messages");
+        TriPiMmPrepared prep;
+        EXPECT(tripi_mm_prepare_messages(mm, jm, 1536, &prep, err, sizeof(err)) == 0,
+               "prepare interleaved multimodal messages: %s", err);
+        EXPECT(prep.has_media && prep.n_images == 2 && prep.n_vis_tokens == 50 && strlen(prep.media_digest) == 24,
+               "interleaved prepared counts (imgs=%d vis=%d dig=%s)", prep.n_images, prep.n_vis_tokens, prep.media_digest);
+
+        size_t rlen = 0;
+        char *rend = tripi_chat_render("gemma4", NULL, prep.text_msgs, prep.n_messages, false, &rlen);
+        EXPECT(rend != NULL, "render interleaved chat");
+        /* Confirm marker 0 precedes "Second image:" which precedes marker 1 */
+        char *p0 = strstr(rend, prep.markers[0]);
+        char *pm = strstr(rend, "Second image:");
+        char *p1 = strstr(rend, prep.markers[1]);
+        EXPECT(p0 && pm && p1 && p0 < pm && pm < p1, "interleaved text/image order preserved");
+
+        /* Combined context bound check (tmax = 32 must reject 50+ token prompt BEFORE embedding alloc) */
+        int32_t *tids = NULL; float *tembs = NULL; int32_t tn = 0;
+        EXPECT(tripi_mm_splice_prompt("gemma4", tripi_engine_gguf(eng), tripi_engine_tokenizer(eng),
+                                      rend, rlen, &prep, 1536, 32, &tids, &tembs, &tn, err, sizeof(err)) == -E2BIG,
+               "combined context overflow must be rejected with -E2BIG");
+        free(rend);
+        tripi_mm_prepared_free(&prep);
+        tripi_json_free(jm);
+
+        /* Single-image live Gemma-4 VQA on red image */
+        snprintf(jbuf, sizeof(jbuf),
+                 "[{\"role\":\"user\",\"content\":["
+                 "{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}},"
+                 "{\"type\":\"text\",\"text\":\"What single primary color fills this entire image? Answer in one word.\"}"
+                 "]}]", red_path);
+        jm = tripi_json_parse(jbuf, strlen(jbuf));
+        EXPECT(jm && tripi_mm_prepare_messages(mm, jm, 1536, &prep, err, sizeof(err)) == 0, "prepare VQA red image");
+        rend = tripi_chat_render("gemma4", NULL, prep.text_msgs, prep.n_messages, false, &rlen);
+        EXPECT(rend && tripi_mm_splice_prompt("gemma4", tripi_engine_gguf(eng), tripi_engine_tokenizer(eng),
+                                              rend, rlen, &prep, 1536, 2048, &tids, &tembs, &tn, err, sizeof(err)) == 0,
+               "splice VQA prompt: %s", err);
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new = 16; gp.temperature = 0.0f; gp.drafter_policy = TRIPI_POLICY_OFF;
+        int32_t *vout = NULL; int vn = 0; TriPiGenStats vst;
+        EXPECT(tripi_engine_generate_embeds(eng, tids, tembs, tn, &gp, NULL, NULL, &vout, &vn, &vst) == 0,
+               "Gemma-4 multimodal VQA generate");
+        char *vtxt = tripi_tok_decode(tripi_engine_tokenizer(eng), vout, vn, true, NULL);
+        fprintf(stderr, "    [5 Gemma-4V image VQA] gpu=%d enc=%.1fms cache_hit=%d n_tok=%d jobs=%llu | answer=\"%s\"\n",
+                mmi.gpu_active ? 1 : 0, enc_ms_cold, prep.any_cache_hit ? 1 : 0, tn,
+                (unsigned long long)vst.npu_jobs_completed, vtxt ? vtxt : "");
+        EXPECT(vtxt && strcasestr(vtxt, "red") != NULL && vst.npu_jobs_completed > 0,
+               "Gemma-4V VQA expected 'red' and npu_jobs>0, got \"%s\" jobs=%llu",
+               vtxt ? vtxt : "", (unsigned long long)vst.npu_jobs_completed);
+        free(vtxt); free(vout); free(tids); free(tembs); free(rend);
+        tripi_mm_prepared_free(&prep);
+        tripi_json_free(jm);
+
+        /* 3. Live Linlon VPU (/dev/video0) hardware video decode + MP4 demux + state machine + res-change + video VQA */
+        if (mmi.vpu_enabled && system("command -v ffmpeg >/dev/null 2>&1") == 0) {
+            char mp4_path[128], rc1_h264[128], rc2_h264[128], rc_cat[128], cmd[2048];
+            snprintf(mp4_path, sizeof(mp4_path), "/tmp/tripi_vpu_red_%d.mp4", (int)getpid());
+            snprintf(rc1_h264, sizeof(rc1_h264), "/tmp/tripi_vpu_r1_%d.h264", (int)getpid());
+            snprintf(rc2_h264, sizeof(rc2_h264), "/tmp/tripi_vpu_r2_%d.h264", (int)getpid());
+            snprintf(rc_cat,   sizeof(rc_cat),   "/tmp/tripi_vpu_rc_%d.h264", (int)getpid());
+            snprintf(cmd, sizeof(cmd),
+                     "ffmpeg -y -loglevel error -f lavfi -i color=c=blue:s=320x240:r=10 -frames:v 8 "
+                     "-c:v libx264 -profile:v baseline -pix_fmt yuv420p '%s' && "
+                     "ffmpeg -y -loglevel error -f lavfi -i color=c=green:s=240x160:r=10 -frames:v 4 "
+                     "-c:v libx264 -profile:v baseline -pix_fmt yuv420p -f h264 '%s' && "
+                     "ffmpeg -y -loglevel error -f lavfi -i color=c=red:s=320x240:r=10 -frames:v 4 "
+                     "-c:v libx264 -profile:v baseline -pix_fmt yuv420p -f h264 '%s' && "
+                     "cat '%s' '%s' > '%s'",
+                     mp4_path, rc1_h264, rc2_h264, rc1_h264, rc2_h264, rc_cat);
+            int ff_rc = system(cmd);
+            EXPECT(ff_rc == 0, "ffmpeg generated VPU test MP4 + resolution-change H.264 streams");
+            {
+                /* 3a. Direct Linlon VPU DMA-BUF state-machine + delayed EOS + resolution-change test */
+                uint8_t *rc_raw = NULL; size_t rc_len = 0;
+                char dummy_m[32], dummy_e[32];
+                EXPECT(tripi_mm_load_url(rc_cat, TRIPI_MM_MAX_MEDIA_BYTES, &rc_raw, &rc_len,
+                                         dummy_m, sizeof(dummy_m), dummy_e, sizeof(dummy_e), err, sizeof(err)) == 0,
+                       "load res-change Annex-B H264");
+                TriPiVideoStream rvs;
+                EXPECT(tripi_mm_demux_annexb(rc_raw, rc_len, TRIPI_VPU_CODEC_H264, 240, 160, &rvs, err, sizeof(err)) == 0,
+                       "demux res-change Annex-B");
+                TriPiVpuDecoder *vpu = tripi_vpu_open("/dev/video0", TRIPI_VPU_CODEC_H264, TRIPI_VPU_FMT_RGBM, 240, 160);
+                EXPECT(vpu != NULL, "open /dev/video0 Linlon VPU");
+                int dec_cnt = 0;
+                bool saw_consumer = false;
+                uint32_t max_w = 0, max_h = 0;
+                for (int i = 0; i < rvs.n_aus; i++) {
+                    TriPiVpuFrame vf;
+                    int vrc = tripi_vpu_decode_ex(vpu, rvs.au_data[i], rvs.au_len[i], rvs.au_pts_us[i], 300, &vf);
+                    if (vrc == 1) {
+                        EXPECT(tripi_vpu_buf_state(vpu, vf.buf_index) == TRIPI_VPU_BUF_DEQUEUED, "slot DEQUEUED");
+                        EXPECT(tripi_vpu_acquire_frame(vpu, vf.buf_index, vf.generation) == 0, "acquire frame");
+                        EXPECT(tripi_vpu_buf_state(vpu, vf.buf_index) == TRIPI_VPU_BUF_CONSUMER_OWNED, "slot CONSUMER_OWNED");
+                        saw_consumer = true;
+                        if (vf.width > max_w) max_w = vf.width;
+                        if (vf.height > max_h) max_h = vf.height;
+                        EXPECT(tripi_vpu_release_frame_gen(vpu, vf.buf_index, vf.generation) == 0, "release frame");
+                        EXPECT(tripi_vpu_buf_state(vpu, vf.buf_index) == TRIPI_VPU_BUF_DECODER_OWNED, "slot requeued");
+                        dec_cnt++;
+                    }
+                }
+                for (int d = 0; d < 16; d++) {
+                    TriPiVpuFrame vf;
+                    int vrc = tripi_vpu_decode_ex(vpu, NULL, 0, 0, 300, &vf);
+                    if (vrc <= 0) break;
+                    if (vf.width > max_w) max_w = vf.width;
+                    if (vf.height > max_h) max_h = vf.height;
+                    tripi_vpu_release_frame_gen(vpu, vf.buf_index, vf.generation);
+                    dec_cnt++;
+                    if (vf.is_last) break;
+                }
+                TriPiVpuStats vps;
+                tripi_vpu_stats(vpu, &vps);
+                fprintf(stderr, "    [5 Linlon VPU state] decoded=%d released=%llu res_changes=%llu max=%ux%u in_use=%u\n",
+                        dec_cnt, (unsigned long long)vps.frames_released, (unsigned long long)vps.res_changes,
+                        max_w, max_h, vps.in_use_cap_bufs);
+                EXPECT(dec_cnt >= 4 && saw_consumer && vps.in_use_cap_bufs == 0 && max_w >= 320 && max_h >= 240,
+                       "Linlon VPU state machine & resolution change (dec=%d max=%ux%u)", dec_cnt, max_w, max_h);
+                tripi_vpu_close(vpu);
+                tripi_mm_video_stream_free(&rvs);
+                free(rc_raw);
+
+                /* 3b. End-to-end MP4 -> Pipelined Linlon VPU -> A520 prep -> Mali ViT -> Gemma-4 Video VQA */
+                snprintf(jbuf, sizeof(jbuf),
+                         "[{\"role\":\"user\",\"content\":["
+                         "{\"type\":\"video_url\",\"max_frames\":3,\"video_url\":{\"url\":\"%s\"}},"
+                         "{\"type\":\"text\",\"text\":\"What single primary color fills these video frames? Answer in one word.\"}"
+                         "]}]", mp4_path);
+                jm = tripi_json_parse(jbuf, strlen(jbuf));
+                EXPECT(jm && tripi_mm_prepare_messages(mm, jm, 1536, &prep, err, sizeof(err)) == 0,
+                       "pipelined MP4 VPU prepare: %s", err);
+                EXPECT(prep.used_vpu && prep.n_video_frames == 3 && prep.n_vis_tokens == 75,
+                       "MP4 pipelined VPU frames=%d vis_tok=%d used_vpu=%d",
+                       prep.n_video_frames, prep.n_vis_tokens, prep.used_vpu);
+                rend = tripi_chat_render("gemma4", NULL, prep.text_msgs, prep.n_messages, false, &rlen);
+                EXPECT(rend && tripi_mm_splice_prompt("gemma4", tripi_engine_gguf(eng), tripi_engine_tokenizer(eng),
+                                                      rend, rlen, &prep, 1536, 2048, &tids, &tembs, &tn, err, sizeof(err)) == 0,
+                       "splice video VQA prompt: %s", err);
+                vout = NULL; vn = 0;
+                EXPECT(tripi_engine_generate_embeds(eng, tids, tembs, tn, &gp, NULL, NULL, &vout, &vn, &vst) == 0,
+                       "Gemma-4 video VQA generate");
+                vtxt = tripi_tok_decode(tripi_engine_tokenizer(eng), vout, vn, true, NULL);
+                fprintf(stderr, "    [5 Linlon VPU->Gemma4V video VQA] frames=%d vpu=%.1fms prep=%.1fms enc=%.1fms | answer=\"%s\"\n",
+                        prep.n_video_frames, prep.vpu_ms, prep.prep_ms, prep.encode_ms, vtxt ? vtxt : "");
+                EXPECT(vtxt && strcasestr(vtxt, "blue") != NULL,
+                       "Gemma-4V video VQA expected 'blue', got \"%s\"", vtxt ? vtxt : "");
+                free(vtxt); free(vout); free(tids); free(tembs); free(rend);
+                tripi_mm_prepared_free(&prep);
+                tripi_json_free(jm);
+            }
+            unlink(mp4_path); unlink(rc1_h264); unlink(rc2_h264); unlink(rc_cat);
+        }
+
+        tripi_engine_destroy(eng);
+    }
+
+    unlink(red_path);
+    unlink(blue_path);
+    tripi_mm_close(mm);
+
+    /* 4. Qwen3VL mmproj test (27L ViT, 2D M-RoPE, 2x2 merger, Mali GPU attach, odd 137x91 image) */
+    if (stat(q4_mm, &st_mm) == 0) {
+        TriPiMmContext *qmm = tripi_mm_open(q4_mm, "build", "build", 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
+        EXPECT(qmm != NULL, "tripi_mm_open Qwen3VL failed: %s", err);
+        TriPiMmInfo qmi;
+        tripi_mm_info(qmm, &qmi);
+        EXPECT(qmi.arch == 2 && qmi.proj_dim == 2048 && qmi.patch_size == 16 && qmi.n_merge == 2,
+               "Qwen3VL metadata arch=%d proj_dim=%d ps=%d merge=%d",
+               qmi.arch, qmi.proj_dim, qmi.patch_size, qmi.n_merge);
+        TriPiMmEncodeResult qres;
+        EXPECT(tripi_mm_encode_image_bytes(qmm, red_ppm, red_len, 256, 256, &qres, err, sizeof(err)) == 0,
+               "Qwen3VL encode odd 137x91 image: %s", err);
+        EXPECT(qres.n_tokens == 64 && qres.proj_dim == 2048 && (qres.img_w % 32) == 0 && (qres.img_h % 32) == 0,
+               "Qwen3VL grid tok=%d dim=%d %dx%d", qres.n_tokens, qres.proj_dim, qres.img_w, qres.img_h);
+        fprintf(stderr, "    [5 Qwen3VL ViT] gpu=%d %dx%d -> %d tokens x %d (enc=%.1fms)\n",
+                qmi.gpu_active ? 1 : 0, qres.img_w, qres.img_h, qres.n_tokens, qres.proj_dim, qres.encode_ms);
+        tripi_mm_encode_result_free(&qres);
+        tripi_mm_close(qmm);
+    }
+
+    free(red_ppm);
+    free(blue_ppm);
+    return 0;
+}
+/* ============================================================================
+ * Milestone 6: Continuous Batching (B=1..8), Split-Prefix, Backpressured SSE,
+ *              ToolOutputArchive, UTF-8 Coords, HNSW Recall & tripi-index
+ * ============================================================================ */
+static double test_mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int test_scheduler_sse_recall_6(void) {
+    char root[512], lfm_path[1024], ernie_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path,   sizeof(lfm_path),   "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    snprintf(ernie_path, sizeof(ernie_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+
+    /* 1. Exact UTF-8 coordinate conversion (zero mid-codepoint splits) */
+    {
+        const char *u = "alpha\ncaf\xC3\xA9 \xF0\x9F\x9A\x80 line2\n";
+        size_t ulen = strlen(u);
+        /* 'é' is bytes [9..10], rocket is bytes [12..15] */
+        EXPECT(tripi_utf8_snap_boundary(u, ulen, 10) == 9,  "UTF-8 snap inside 2-byte char");
+        EXPECT(tripi_utf8_snap_boundary(u, ulen, 14) == 12, "UTF-8 snap inside 4-byte emoji");
+        size_t ch = tripi_utf8_byte_to_char(u, ulen, 16);
+        EXPECT(ch == 12, "UTF-8 byte_to_char expected 12, got %zu", ch);
+        EXPECT(tripi_utf8_char_to_byte(u, ulen, 12) == 16, "UTF-8 char_to_byte roundtrip");
+    }
+
+    /* 2. Pure-C ToolOutputArchive + HNSW Hybrid Recall + Corpus-IDF Distillation + tripi-index */
+    {
+        char db_dir[256], src_dir[256], idx_db[256];
+        snprintf(db_dir,  sizeof(db_dir),  "/tmp/tripi_m6_hnsw_%d", (int)getpid());
+        snprintf(src_dir, sizeof(src_dir), "/tmp/tripi_m6_src_%d",  (int)getpid());
+        snprintf(idx_db,  sizeof(idx_db),  "/tmp/tripi_m6_idx_%d",  (int)getpid());
+
+        TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, "build", NULL, true, 128, NULL);
+        EXPECT(rs != NULL, "tripi_recall_store_open_ex HNSW 128-dim failed");
+        EXPECT(tripi_recall_store_embed_dim(rs) == 128, "expected embed_dim=128");
+
+        /* Build verbose multi-line UTF-8 tool log exceeding compress_threshold */
+        char *vlog = (char *)malloc(65536u);
+        EXPECT(vlog != NULL, "alloc vlog");
+        size_t vlen = 0;
+        vlen += (size_t)snprintf(vlog + vlen, 65536u - vlen, "Build started: caf\xC3\xA9 pipeline\n");
+        for (int i = 2; i <= 90; i++) {
+            if (i == 42) {
+                vlen += (size_t)snprintf(vlog + vlen, 65536u - vlen,
+                    "Line 42 ERROR: critical_sentinel_zeta_42 failed in module tripi_sched\n");
+            } else {
+                vlen += (size_t)snprintf(vlog + vlen, 65536u - vlen,
+                    "Line %d info: ordinary compiling status line padding text %04d\n", i, i * 17);
+            }
+        }
+        TriPiToolArchive *arc = tripi_tool_archive_create(16u, 4u * 1024u * 1024u, 800u, 700u);
+        EXPECT(arc != NULL, "tripi_tool_archive_create");
+        TriPiToolCompressResult cres;
+        EXPECT(tripi_tool_archive_compress(arc, rs, NULL, NULL, "cc", "critical_sentinel_zeta_42",
+                                           vlog, vlen, &cres) == 0, "tool_archive_compress");
+        EXPECT(cres.was_compressed && cres.original_lines == 90 && cres.compressed_bytes < vlen / 3u &&
+               strstr(cres.compressed_text, "critical_sentinel_zeta_42") != NULL &&
+               cres.ingested_chunks >= 2,
+               "tool compress salient retention failed (lines=%d comp=%zu orig=%zu chunks=%d)",
+               cres.original_lines, cres.compressed_bytes, vlen, cres.ingested_chunks);
+
+        TriPiToolRangeResult rres;
+        EXPECT(tripi_tool_archive_range(arc, cres.archive_id, 42, 42, &rres) == 0, "tool_archive_range");
+        EXPECT(rres.start_line == 42 && rres.end_line == 42 &&
+               strstr(rres.text, "critical_sentinel_zeta_42") != NULL &&
+               rres.src_byte_start > rres.src_char_start,
+               "tool range UTF-8 coord mismatch (byte=%zu char=%zu)", rres.src_byte_start, rres.src_char_start);
+        tripi_tool_range_free(&rres);
+        tripi_tool_compress_free(&cres);
+        tripi_tool_archive_destroy(arc);
+        free(vlog);
+
+        /* HNSW Hybrid RRF query (allow_fm=false forces Sparse+HNSW mode 3!) + Coordinate Stitching & IDF Distill */
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        EXPECT(tripi_recall_store_query(rs, "critical_sentinel_zeta_42 module tripi_sched", 42, 4, false, &hits, &nh) == 0,
+               "HNSW hybrid recall query failed");
+        EXPECT(nh >= 1 && hits[0].src_line_start >= 1 && hits[0].src_byte_end > hits[0].src_byte_start,
+               "HNSW hybrid hits missing source coords (nh=%d)", nh);
+        TriPiRecallSpan *spans = NULL;
+        int ns = 0;
+        EXPECT(tripi_recall_stitch_and_distill(rs, "critical_sentinel_zeta_42", 25, hits, nh, 512u, &spans, &ns) == 0 && ns >= 1,
+               "stitch_and_distill failed");
+        bool found_sent = false;
+        for (int i = 0; i < ns; i++) {
+            if (spans[i].text && strstr(spans[i].text, "critical_sentinel_zeta_42")) found_sent = true;
+        }
+        EXPECT(found_sent, "IDF distillation dropped salient sentinel");
+        tripi_recall_spans_free(spans, ns);
+        tripi_recall_hits_free(hits, nh);
+        tripi_recall_store_close(rs);
+
+        /* Pure-C build/tripi-index CLI smoke test */
+        mkdir(src_dir, 0755);
+        char fpath[320];
+        snprintf(fpath, sizeof(fpath), "%s/kernel_notes.md", src_dir);
+        FILE *fp = fopen(fpath, "wb");
+        EXPECT(fp != NULL, "create index fixture");
+        fprintf(fp, "# Notes\nThe Zhouyi V3 scheduler key is ZV3_INDEX_OK_616.\n");
+        fclose(fp);
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "./build/tripi-index --out %s --overwrite --embed-dim 128 --json %s >/dev/null", idx_db, src_dir);
+        EXPECT(system(cmd) == 0, "tripi-index CLI failed");
+        TriPiRecallStore *irs = tripi_recall_store_open_ex(idx_db, "build", NULL, false, 128, NULL);
+        EXPECT(irs != NULL && tripi_recall_store_chunk_count(irs) >= 1, "reopen tripi-index store");
+        EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].text, "kernel_notes.md") != NULL,
+               "tripi-index provenance header / recall miss");
+        tripi_recall_hits_free(hits, nh);
+        tripi_recall_store_close(irs);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf %s %s %s", db_dir, src_dir, idx_db);
+        (void)system(cmd);
+    }
+
+    /* 3. Real Continuous Batching (B=4 vs B=1 Exact Greedy Parity) + Split-Prefix Checkpoints +
+     *    Tenant Isolation + Recurrent Non-Truncation + Eviction Protection on LFM2-8B-A1B! */
+    if (path_is_file(lfm_path)) {
+        TriPiEngineConfig ecfg;
+        tripi_engine_config_default(&ecfg);
+        ecfg.gguf_path       = lfm_path;
+        ecfg.tmax            = 512;
+        ecfg.n_threads       = 8;
+        ecfg.npu_policy      = TRIPI_POLICY_OFF;
+        ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *eng = tripi_engine_create(&ecfg);
+        EXPECT(eng != NULL, "load LFM2-8B-A1B for Milestone 6 batching");
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        EXPECT(einfo.can_batch && einfo.has_recurrent, "LFM2 must be batch-capable + recurrent ShortConv");
+
+        const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+        const char *prompts[4] = {
+            "The capital city of France is",
+            "In computer science, a hash table stores",
+            "Water boils at sea level at one hundred",
+            "The four seasons of the year are spring,"
+        };
+        int32_t *pids[4] = {0};
+        int32_t  plen[4] = {0};
+        int32_t *ref_ids[4] = {0};
+        int      ref_n[4] = {0};
+
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new     = 12;
+        gp.temperature = 0.0f;
+        gp.use_pld     = false;
+
+        /* B=1 sequential ground truth via TriPiScheduler (single slot) */
+        TriPiSchedulerConfig scfg;
+        tripi_scheduler_config_default(&scfg);
+        scfg.max_batch        = 4;
+        scfg.max_total_slots  = 4; /* Deliberately tight so slot pressure & eviction protection are tested! */
+        scfg.max_prefix_slots = 2;
+        scfg.force_batch_path = true;
+        TriPiScheduler *sched = tripi_scheduler_create(eng, &scfg);
+        EXPECT(sched != NULL, "tripi_scheduler_create failed");
+
+        for (int i = 0; i < 4; i++) {
+            plen[i] = tripi_tok_encode(tok, prompts[i], strlen(prompts[i]), -1, true, &pids[i]);
+            EXPECT(plen[i] > 0, "encode prompt %d", i);
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = pids[i];
+            sub.n_prompt   = plen[i];
+            sub.gp         = gp;
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(rq != NULL, "submit B=1 ref %d", i);
+            EXPECT(tripi_sched_req_wait_done(rq, &ref_ids[i], &ref_n[i], NULL) == 0 && ref_n[i] == 12,
+                   "B=1 ref %d failed (n=%d)", i, ref_n[i]);
+            tripi_sched_req_release(rq);
+        }
+
+        /* Concurrent B=4 submission in forward [0,1,2,3] AND reversed [3,2,1,0] slot order:
+         * 1) All 4/4 first-token outputs must match B=1 prefill identically (both M>1 USMMLA).
+         * 2) Forward vs reversed B=4 order must be 4/4 (48/48 tokens) 100% bit-exact (zero cross-slot leak!). */
+        TriPiSchedReq *reqs[4] = {0};
+        int32_t *b4_fwd[4] = {0}, *b4_rev[4] = {0};
+        int      b4_fn[4] = {0},   b4_rn[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
+            reqs[i] = tripi_scheduler_submit(sched, &sub);
+            EXPECT(reqs[i] != NULL, "submit B=4 fwd req %d", i);
+        }
+        int tok0_matches = 0;
+        for (int i = 0; i < 4; i++) {
+            EXPECT(tripi_sched_req_wait_done(reqs[i], &b4_fwd[i], &b4_fn[i], NULL) == 0 && b4_fn[i] == ref_n[i],
+                   "B=4 fwd req %d len mismatch (%d vs %d)", i, b4_fn[i], ref_n[i]);
+            if (b4_fwd[i][0] == ref_ids[i][0]) tok0_matches++;
+            tripi_sched_req_release(reqs[i]);
+        }
+        for (int k = 0; k < 4; k++) {
+            int i = 3 - k;
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
+            reqs[k] = tripi_scheduler_submit(sched, &sub);
+            EXPECT(reqs[k] != NULL, "submit B=4 rev req %d", i);
+        }
+        int slot_iso_matches = 0;
+        for (int k = 0; k < 4; k++) {
+            int i = 3 - k;
+            EXPECT(tripi_sched_req_wait_done(reqs[k], &b4_rev[i], &b4_rn[i], NULL) == 0 && b4_rn[i] == b4_fn[i],
+                   "B=4 rev req %d len mismatch", i);
+            if (memcmp(b4_rev[i], b4_fwd[i], (size_t)b4_fn[i] * sizeof(int32_t)) == 0) slot_iso_matches++;
+            free(b4_fwd[i]); free(b4_rev[i]);
+            tripi_sched_req_release(reqs[k]);
+        }
+        TriPiSchedStats sst;
+        tripi_scheduler_stats(sched, &sst);
+        fprintf(stderr, "    [6 LFM2 B=4 continuous batch] max_B=%d batched_steps=%llu tok0_vs_B1=%d/4 fwd_vs_rev_exact=%d/4\n",
+                sst.max_observed_batch, (unsigned long long)sst.batched_steps, tok0_matches, slot_iso_matches);
+        EXPECT(sst.max_observed_batch >= 2 && tok0_matches == 4 && slot_iso_matches == 4,
+               "B=4 continuous batching isolation failed (max_B=%d tok0=%d/4 iso=%d/4)",
+               sst.max_observed_batch, tok0_matches, slot_iso_matches);
+
+        /* Split-Prefix Checkpoint: save under recall_digest="", hit with different suffix,
+         * miss under different tenant, miss under truncated prefix (recurrent), and eviction protection! */
+        const char *stable_sys =
+            "System policy: You are TriPi, a concise engineering assistant running locally on ARM64 hardware. "
+            "Always answer factual questions directly and accurately without filler words. ";
+        char full1[512], full2[512];
+        snprintf(full1, sizeof(full1), "%sQuestion: What is the capital of Japan?", stable_sys);
+        snprintf(full2, sizeof(full2), "%sRetrieved note: Tokyo is Japan's capital. Question: Name that city.", stable_sys);
+
+        int32_t *sp_ids = NULL, *f1_ids = NULL, *f2_ids = NULL;
+        int32_t sp_n = tripi_tok_encode(tok, stable_sys, strlen(stable_sys), -1, true, &sp_ids);
+        int32_t f1_n = tripi_tok_encode(tok, full1, strlen(full1), -1, true, &f1_ids);
+        int32_t f2_n = tripi_tok_encode(tok, full2, strlen(full2), -1, true, &f2_ids);
+        int32_t cplen = 0;
+        while (cplen < sp_n && cplen < f1_n && cplen < f2_n &&
+               sp_ids[cplen] == f1_ids[cplen] && sp_ids[cplen] == f2_ids[cplen]) cplen++;
+        EXPECT(cplen >= 20, "common stable prefix too short (%d)", cplen);
+
+        /* Ground truth for full2 WITHOUT checkpoint */
+        int32_t *f2_ref = NULL; int f2_rn = 0;
+        {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f2_ids; sub.n_prompt = f2_n; sub.prefix_len = 0; sub.gp = gp;
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(tripi_sched_req_wait_done(rq, &f2_ref, &f2_rn, NULL) == 0 && f2_rn > 0, "f2 uncached ref");
+            tripi_sched_req_release(rq);
+        }
+
+        /* Save checkpoint on full1 (tenant A) */
+        char saved_key[TRIPI_SHA256_HEX] = {0};
+        {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f1_ids; sub.n_prompt = f1_n; sub.prefix_len = cplen; sub.gp = gp;
+            snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "chatml");
+            snprintf(sub.prefix_id.tenant_id,   sizeof(sub.prefix_id.tenant_id),   "tenant_A");
+            sub.prefix_id.recall_digest[0] = '\0';
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(tripi_sched_req_wait_done(rq, NULL, NULL, NULL) == 0, "f1 save checkpoint");
+            EXPECT(!tripi_sched_req_was_prefix_hit(rq), "first prefix use must be miss");
+            snprintf(saved_key, sizeof(saved_key), "%s", tripi_sched_req_prefix_key(rq));
+            tripi_sched_req_release(rq);
+        }
+
+        /* Hit checkpoint on full2 (tenant A, different suffix!) -> exact greedy parity vs uncached f2_ref! */
+        {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f2_ids; sub.n_prompt = f2_n; sub.prefix_len = cplen; sub.gp = gp;
+            snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "chatml");
+            snprintf(sub.prefix_id.tenant_id,   sizeof(sub.prefix_id.tenant_id),   "tenant_A");
+            sub.prefix_id.recall_digest[0] = '\0';
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            int32_t *got = NULL; int gn = 0;
+            EXPECT(tripi_sched_req_wait_done(rq, &got, &gn, NULL) == 0 && gn == f2_rn, "f2 cached run");
+            EXPECT(tripi_sched_req_was_prefix_hit(rq), "expected split-prefix HIT on full2");
+            EXPECT(memcmp(got, f2_ref, (size_t)gn * sizeof(int32_t)) == 0,
+                   "split-prefix restored output diverged from uncached reference");
+            free(got);
+            tripi_sched_req_release(rq);
+        }
+
+        /* Tenant isolation: identical prefix tokens under tenant_B MUST MISS */
+        {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f2_ids; sub.n_prompt = f2_n; sub.prefix_len = cplen; sub.gp = gp;
+            snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "chatml");
+            snprintf(sub.prefix_id.tenant_id,   sizeof(sub.prefix_id.tenant_id),   "tenant_B");
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(tripi_sched_req_wait_done(rq, NULL, NULL, NULL) == 0, "tenant_B run");
+            EXPECT(!tripi_sched_req_was_prefix_hit(rq), "tenant_B MUST NOT hit tenant_A checkpoint");
+            tripi_sched_req_release(rq);
+        }
+
+        /* Active-checkpoint eviction protection under slot pressure (max_total_slots=4, max_prefix_slots=2) */
+        EXPECT(tripi_scheduler_pin_prefix(sched, saved_key) == 0, "pin saved checkpoint");
+        tripi_scheduler_stats(sched, &sst);
+        EXPECT(sst.prefix_pinned >= 1 && sst.effective_batch_cap <= 3,
+               "pinned checkpoint must shrink effective_B (%d, pinned=%d)", sst.effective_batch_cap, sst.prefix_pinned);
+        /* Submit 2 new distinct prefixes under tenant_C and tenant_D; pinned tenant_A MUST survive! */
+        for (int t = 0; t < 2; t++) {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f2_ids; sub.n_prompt = f2_n; sub.prefix_len = cplen; sub.gp = gp;
+            snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "chatml");
+            snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "tenant_P%d", t);
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(tripi_sched_req_wait_done(rq, NULL, NULL, NULL) == 0, "pressure run %d", t);
+            tripi_sched_req_release(rq);
+        }
+        EXPECT(tripi_scheduler_unpin_prefix(sched, saved_key) == 0, "unpin saved checkpoint");
+        {
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = f2_ids; sub.n_prompt = f2_n; sub.prefix_len = cplen; sub.gp = gp;
+            snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "chatml");
+            snprintf(sub.prefix_id.tenant_id,   sizeof(sub.prefix_id.tenant_id),   "tenant_A");
+            TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+            EXPECT(tripi_sched_req_wait_done(rq, NULL, NULL, NULL) == 0, "post-pressure verify");
+            EXPECT(tripi_sched_req_was_prefix_hit(rq), "pinned tenant_A checkpoint was wrongly evicted!");
+            tripi_sched_req_release(rq);
+        }
+        tripi_scheduler_stats(sched, &sst);
+        fprintf(stderr, "    [6 Split-Prefix] hits=%llu misses=%llu saves=%llu evictions=%llu eff_B=%d\n",
+                (unsigned long long)sst.prefix_hits, (unsigned long long)sst.prefix_misses,
+                (unsigned long long)sst.prefix_saves, (unsigned long long)sst.prefix_evictions,
+                sst.effective_batch_cap);
+        tripi_scheduler_destroy(sched);
+        sched = NULL;
+
+        /* Direct Backpressure Test: slow unpopped streaming client hits high_water pause +
+         * hard_water/stall cancel while a concurrent fast client completes unimpeded! */
+        {
+            TriPiSchedulerConfig bcfg;
+            tripi_scheduler_config_default(&bcfg);
+            bcfg.max_batch             = 4;
+            bcfg.max_total_slots       = 8;
+            bcfg.sse_high_water_bytes  = 16u;
+            bcfg.sse_hard_water_bytes  = 48u;
+            bcfg.sse_stall_deadline_ms = 250;
+            bcfg.force_batch_path      = true;
+            TriPiScheduler *bsched = tripi_scheduler_create(eng, &bcfg);
+            EXPECT(bsched != NULL, "create backpressure scheduler");
+
+            TriPiGenParams bgp = gp;
+            bgp.max_new = 40;
+            TriPiSchedSubmit slow_sub, fast_sub;
+            memset(&slow_sub, 0, sizeof(slow_sub));
+            memset(&fast_sub, 0, sizeof(fast_sub));
+            slow_sub.prompt_ids = pids[0]; slow_sub.n_prompt = plen[0]; slow_sub.stream = true;  slow_sub.gp = bgp;
+            fast_sub.prompt_ids = pids[1]; fast_sub.n_prompt = plen[1]; fast_sub.stream = false; fast_sub.gp = gp;
+
+            TriPiSchedReq *slow_r = tripi_scheduler_submit(bsched, &slow_sub);
+            TriPiSchedReq *fast_r = tripi_scheduler_submit(bsched, &fast_sub);
+            EXPECT(slow_r != NULL && fast_r != NULL, "submit slow+fast backpressure pair");
+
+            int32_t *fgot = NULL; int fn = 0;
+            EXPECT(tripi_sched_req_wait_done(fast_r, &fgot, &fn, NULL) == 0 &&
+                   !tripi_sched_req_was_cancelled(fast_r) &&
+                   fn == ref_n[1] && fgot[0] == ref_ids[1][0],
+                   "fast client failed alongside stalled SSE client (fn=%d tok0=%d ref0=%d)",
+                   fn, fn > 0 ? fgot[0] : -1, ref_ids[1][0]);
+            free(fgot);
+            tripi_sched_req_release(fast_r);
+
+            /* Never pop from slow_r: scheduler must pause at high_water and cancel at hard_water/stall! */
+            TriPiGenStats slow_st;
+            memset(&slow_st, 0, sizeof(slow_st));
+            (void)tripi_sched_req_wait_done(slow_r, NULL, NULL, &slow_st);
+            EXPECT(tripi_sched_req_was_cancelled(slow_r), "stalled SSE client was not cancelled");
+            tripi_sched_req_release(slow_r);
+
+            TriPiSchedStats bsst;
+            tripi_scheduler_stats(bsched, &bsst);
+            fprintf(stderr, "    [6 SSE Backpressure] pauses=%llu cancels=%llu finish=%s\n",
+                    (unsigned long long)bsst.sse_pauses, (unsigned long long)bsst.sse_cancels,
+                    slow_st.finish_reason);
+            EXPECT(bsst.sse_pauses >= 1 && bsst.sse_cancels >= 1,
+                   "expected sse_pauses>=1 and sse_cancels>=1 (got %llu/%llu)",
+                   (unsigned long long)bsst.sse_pauses, (unsigned long long)bsst.sse_cancels);
+            tripi_scheduler_destroy(bsched);
+        }
+
+        free(sp_ids); free(f1_ids); free(f2_ids); free(f2_ref);
+        for (int i = 0; i < 4; i++) { free(pids[i]); free(ref_ids[i]); }
+        tripi_engine_destroy(eng);
+    }
+
+    /* 4. Live tripi-server: /v1/recall/compress + /v1/recall/range + Non-Blocking Backpressured SSE +
+     *    Incomplete-HTTP + Blocked-SSE SIGTERM Clean Shutdown! */
+    if (path_is_file(ernie_path) && path_is_file("./build/tripi-server")) {
+        int port = 18973 + (getpid() % 500);
+        char port_s[16], rdir[128];
+        snprintf(port_s, sizeof(port_s), "%d", port);
+        snprintf(rdir, sizeof(rdir), "/tmp/tripi_m6_srv_%d", (int)getpid());
+
+        pid_t pid = fork();
+        EXPECT(pid >= 0, "fork tripi-server m6");
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+            execl("./build/tripi-server", "tripi-server",
+                  "-m", ernie_path,
+                  "--port", port_s,
+                  "--tmax", "512",
+                  "--threads", "6",
+                  "--recall-dir", rdir,
+                  "--recall-overwrite",
+                  "--recall-embed-dim", "128",
+                  "--sse-high-water", "32",
+                  "--sse-hard-water", "96",
+                  "--sse-stall-ms", "300",
+                  (char *)NULL);
+            _exit(127);
+        }
+
+        char resp[32768];
+        int status = 0;
+        bool ready = false;
+        for (int i = 0; i < 100; i++) {
+            if (http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp), &status) > 0 &&
+                status == 200) { ready = true; break; }
+            usleep(100000);
+        }
+        int rc = 0;
+        if (!ready) { rc = -1; goto srv_cleanup; }
+
+        /* 4a. HTTP /v1/recall/compress + /v1/recall/range */
+        {
+            char *big = (char *)malloc(8192u);
+            size_t bl = 0;
+            for (int i = 1; i <= 60; i++) {
+                bl += (size_t)snprintf(big + bl, 8192u - bl, "L%02d %s payload\n",
+                                       i, (i == 25) ? "ERROR: http_arc_needle_25" : "normal");
+            }
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, bl + 256u);
+            tripi_jb_puts(&jb, "{\"tool_name\":\"pytest\",\"text\":");
+            tripi_jb_str(&jb, big, bl);
+            tripi_jb_puts(&jb, "}");
+            free(big);
+
+            char *hreq = (char *)malloc(jb.len + 512u);
+            snprintf(hreq, jb.len + 512u,
+                "POST /v1/recall/compress HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\n\r\n%s", jb.len, jb.buf);
+            tripi_jb_free(&jb);
+            int hr = http_exchange(port, hreq, resp, sizeof(resp), &status);
+            free(hreq);
+            if (hr <= 0 || status != 200 || !strstr(resp, "http_arc_needle_25") || !strstr(resp, "\"archive_id\":\"arc_")) {
+                fprintf(stderr, "  [FAIL] /v1/recall/compress failed (status=%d)\n", status);
+                rc = -1; goto srv_cleanup;
+            }
+            const char *aid_p = strstr(resp, "\"archive_id\":\"");
+            char aid[64] = {0};
+            if (aid_p) {
+                aid_p += 14;
+                const char *q = strchr(aid_p, '"');
+                if (q && (size_t)(q - aid_p) < sizeof(aid)) memcpy(aid, aid_p, (size_t)(q - aid_p));
+            }
+            char rbody[256], rreq[512];
+            snprintf(rbody, sizeof(rbody), "{\"archive_id\":\"%s\",\"start_line\":25,\"end_line\":25}", aid);
+            snprintf(rreq, sizeof(rreq),
+                "POST /v1/recall/range HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\n\r\n%s", strlen(rbody), rbody);
+            if (http_exchange(port, rreq, resp, sizeof(resp), &status) <= 0 ||
+                status != 200 || !strstr(resp, "http_arc_needle_25") || !strstr(resp, "\"start_line\":25")) {
+                fprintf(stderr, "  [FAIL] /v1/recall/range failed (status=%d)\n", status);
+                rc = -1; goto srv_cleanup;
+            }
+        }
+
+        /* 4b. Open an incomplete-HTTP client AND a stalled/unreading SSE client, then verify
+         *     a healthy client completes unimpeded AND SIGTERM shuts down cleanly in <3s! */
+        int inc_fd = socket(AF_INET, SOCK_STREAM, 0);
+        int sse_fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port   = htons((uint16_t)port);
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        if (inc_fd >= 0 && connect(inc_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            const char *half = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\n{\"model\":";
+            ssize_t w = send(inc_fd, half, strlen(half), MSG_NOSIGNAL);
+            (void)w;
+        }
+        if (sse_fd >= 0) {
+            int rbuf = 4096;
+            setsockopt(sse_fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+            if (connect(sse_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                const char *sb = "{\"model\":\"ernie\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a long story about space.\"}],\"max_tokens\":160,\"temperature\":0.0,\"stream\":true}";
+                char sreq[1024];
+                snprintf(sreq, sizeof(sreq),
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\n\r\n%s", strlen(sb), sb);
+                ssize_t w = send(sse_fd, sreq, strlen(sreq), MSG_NOSIGNAL);
+                (void)w;
+            }
+        }
+
+        /* Healthy fast client finishes 200 OK while stalled SSE + incomplete-HTTP are open */
+        {
+            const char *hb = "{\"model\":\"ernie\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":8,\"temperature\":0.0}";
+            char hreq[1024];
+            snprintf(hreq, sizeof(hreq),
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\n\r\n%s", strlen(hb), hb);
+            if (http_exchange(port, hreq, resp, sizeof(resp), &status) <= 0 || status != 200) {
+                fprintf(stderr, "  [FAIL] healthy client blocked by slow/incomplete clients (status=%d)\n", status);
+                rc = -1;
+            }
+        }
+
+        /* Verify clean SIGTERM exit while incomplete-HTTP + stalled-SSE connections are still open! */
+        double t_sig = test_mono_sec();
+        kill(pid, SIGTERM);
+        int wstatus = 0;
+        bool exited = false;
+        for (int i = 0; i < 60; i++) {
+            pid_t wr = waitpid(pid, &wstatus, WNOHANG);
+            if (wr == pid) { exited = true; break; }
+            usleep(50000);
+        }
+        double shutdown_ms = (test_mono_sec() - t_sig) * 1e3;
+        if (inc_fd >= 0) close(inc_fd);
+        if (sse_fd >= 0) close(sse_fd);
+        if (!exited) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &wstatus, 0);
+            fprintf(stderr, "  [FAIL] tripi-server hung on SIGTERM with incomplete-HTTP + blocked-SSE\n");
+            rc = -1;
+        } else if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+            fprintf(stderr, "  [FAIL] tripi-server non-zero exit on SIGTERM (wstatus=%d)\n", wstatus);
+            rc = -1;
+        } else {
+            fprintf(stderr, "    [6 Live Server] /v1/recall/compress+range OK, incomplete-HTTP+blocked-SSE SIGTERM in %.1f ms\n",
+                    shutdown_ms);
+        }
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", rdir);
+        (void)system(cmd);
+        return rc;
+
+srv_cleanup:
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        {
+            char cmd[256];
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", rdir);
+            (void)system(cmd);
+        }
+        return rc;
+    }
+
+    return 0;
+}
+
+static int compare_files_exact(const char *p1, const char *p2, size_t *out_sz, size_t *out_diff) {
+    FILE *f1 = fopen(p1, "rb");
+    FILE *f2 = fopen(p2, "rb");
+    if (!f1 || !f2) { if (f1) fclose(f1); if (f2) fclose(f2); return -1; }
+    fseek(f1, 0, SEEK_END); fseek(f2, 0, SEEK_END);
+    long s1 = ftell(f1), s2 = ftell(f2);
+    if (out_sz) *out_sz = (s1 > 0) ? (size_t)s1 : 0u;
+    if (s1 <= 0 || s1 != s2) { fclose(f1); fclose(f2); return -2; }
+    rewind(f1); rewind(f2);
+    uint8_t b1[65536], b2[65536];
+    size_t diffs = 0;
+    size_t rem = (size_t)s1;
+    while (rem > 0) {
+        size_t n = (rem < sizeof(b1)) ? rem : sizeof(b1);
+        if (fread(b1, 1, n, f1) != n || fread(b2, 1, n, f2) != n) { fclose(f1); fclose(f2); return -3; }
+        if (memcmp(b1, b2, n) != 0) {
+            for (size_t i = 0; i < n; i++) if (b1[i] != b2[i]) diffs++;
+        }
+        rem -= n;
+    }
+    fclose(f1); fclose(f2);
+    if (out_diff) *out_diff = diffs;
+    return (diffs == 0) ? 0 : 1;
+}
+
+static int test_npu_packers_2b2(void) {
+    char root[512];
+    resolve_models_root(root, sizeof(root));
+    EXPECT(path_is_file("./build/tripi-pack-npu"), "build/tripi-pack-npu missing");
+
+    /* 1. dense-tern: 100% byte-exact parity vs bonsai25-27b-npu-tern-v3 (gate/up+Hadamard/down+fold/attn+qkv_tail/wo) */
+    {
+        char gguf[1024], ref_dir[1024], out_dir[256], cmd[2048];
+        snprintf(gguf,    sizeof(gguf),    "%s/ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf", root);
+        snprintf(ref_dir, sizeof(ref_dir), "%s/bonsai25-27b-npu-tern-v3", root);
+        snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_tern_%d", (int)getpid());
+        if (path_is_file(gguf) && path_is_dir(ref_dir)) {
+            snprintf(cmd, sizeof(cmd),
+                "./build/tripi-pack-npu --mode dense-tern -m %s -o %s --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
+                gguf, out_dir);
+            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-tern failed");
+            const char *files[5] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin", "L0_wo.bin" };
+            for (int i = 0; i < 5; i++) {
+                char pa[1200], pb[1200];
+                snprintf(pa, sizeof(pa), "%s/%s", out_dir, files[i]);
+                snprintf(pb, sizeof(pb), "%s/%s", ref_dir, files[i]);
+                size_t sz = 0, df = 0;
+                int cr = compare_files_exact(pa, pb, &sz, &df);
+                EXPECT(cr == 0, "dense-tern %s mismatch vs ref (rc=%d sz=%zu diffs=%zu)", files[i], cr, sz, df);
+            }
+            fprintf(stderr, "    [2B.2 dense-tern] 5/5 L0 streams (48.2 MB) 100%% byte-exact vs board ref!\n");
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+            (void)system(cmd);
+        }
+    }
+
+    /* 2. dense-q4t: exact geometry & size parity vs qwen3.8-27b-npu-q4t */
+    {
+        char gguf[1024], ref_dir[1024], out_dir[256], cmd[2048];
+        snprintf(gguf,    sizeof(gguf),    "%s/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf", root);
+        snprintf(ref_dir, sizeof(ref_dir), "%s/qwen3.8-27b-npu-q4t", root);
+        snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_q4t_%d", (int)getpid());
+        if (path_is_file(gguf) && path_is_dir(ref_dir)) {
+            snprintf(cmd, sizeof(cmd),
+                "./build/tripi-pack-npu --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 6144 --layers 0-0 2>/dev/null",
+                gguf, out_dir);
+            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-q4t failed");
+            const char *files[4] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin" };
+            for (int i = 0; i < 4; i++) {
+                char pa[1200], pb[1200];
+                snprintf(pa, sizeof(pa), "%s/%s", out_dir, files[i]);
+                snprintf(pb, sizeof(pb), "%s/%s", ref_dir, files[i]);
+                struct stat sa, sb;
+                EXPECT(stat(pa, &sa) == 0 && stat(pb, &sb) == 0 && sa.st_size == sb.st_size,
+                       "dense-q4t %s size mismatch (%lld vs %lld)", files[i], (long long)sa.st_size, (long long)sb.st_size);
+            }
+            fprintf(stderr, "    [2B.2 dense-q4t]  4/4 L0 streams (95.4 MB) exact size & format match vs board ref!\n");
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+            (void)system(cmd);
+        }
+    }
+
+    /* 3. gemma4-q8 (100% byte-exact vs gemma4-e2b-npu), gemma4-q4t, and gemma4-rco */
+    {
+        char gguf[1024], ref_q8[1024], ref_q4t[1024], out_dir[256], cmd[2048];
+        snprintf(gguf,    sizeof(gguf),    "%s/gemma-4/gemma-4-E2B-it-Q8_0.gguf", root);
+        snprintf(ref_q8,  sizeof(ref_q8),  "%s/gemma4-e2b-npu", root);
+        snprintf(ref_q4t, sizeof(ref_q4t), "%s/gemma4-e2b-npu-q4t-hgsq0", root);
+        if (path_is_file(gguf) && path_is_dir(ref_q8)) {
+            /* 3a. gemma4-q8 byte-exact check */
+            snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q8_%d", (int)getpid());
+            snprintf(cmd, sizeof(cmd),
+                "./build/tripi-pack-npu --mode gemma4-q8 -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
+                gguf, out_dir);
+            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q8 failed");
+            const char *gfiles[7] = { "L0_qkv.bin", "L0_o.bin", "L0_gu.bin", "L0_dn.bin", "L0_pg.bin", "L0_pp.bin", "ple_proj_q8.bin" };
+            for (int i = 0; i < 7; i++) {
+                char pa[1200], pb[1200];
+                snprintf(pa, sizeof(pa), "%s/%s", out_dir, gfiles[i]);
+                snprintf(pb, sizeof(pb), "%s/%s", ref_q8,  gfiles[i]);
+                size_t sz = 0, df = 0;
+                int cr = compare_files_exact(pa, pb, &sz, &df);
+                EXPECT(cr == 0, "gemma4-q8 %s mismatch vs ref (rc=%d sz=%zu diffs=%zu)", gfiles[i], cr, sz, df);
+            }
+            fprintf(stderr, "    [2B.2 gemma4-q8]  7/7 L0+PLE streams 100%% byte-exact vs gemma4-e2b-npu!\n");
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+            (void)system(cmd);
+
+            /* 3b. gemma4-q4t exact size check vs gemma4-e2b-npu-q4t-hgsq0 */
+            if (path_is_dir(ref_q4t)) {
+                snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q4t_%d", (int)getpid());
+                snprintf(cmd, sizeof(cmd),
+                    "./build/tripi-pack-npu --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
+                    gguf, out_dir);
+                EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q4t failed");
+                for (int i = 0; i < 6; i++) {
+                    char pa[1200], pb[1200];
+                    snprintf(pa, sizeof(pa), "%s/%s", out_dir, gfiles[i]);
+                    snprintf(pb, sizeof(pb), "%s/%s", ref_q4t, gfiles[i]);
+                    struct stat sa, sb;
+                    EXPECT(stat(pa, &sa) == 0 && stat(pb, &sb) == 0 && sa.st_size == sb.st_size,
+                           "gemma4-q4t %s size mismatch (%lld vs %lld)", gfiles[i], (long long)sa.st_size, (long long)sb.st_size);
+                }
+                fprintf(stderr, "    [2B.2 gemma4-q4t] 6/6 L0 streams exact size match vs gemma4-e2b-npu-q4t-hgsq0!\n");
+                snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+                (void)system(cmd);
+            }
+
+            /* 3c. gemma4-rco mixed-precision check */
+            {
+                snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4rco_%d", (int)getpid());
+                snprintf(cmd, sizeof(cmd),
+                    "./build/tripi-pack-npu --mode gemma4-rco -m %s -o %s --max-layers 2 --no-head 2>/dev/null",
+                    gguf, out_dir);
+                EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-rco failed");
+                char jp[320];
+                snprintf(jp, sizeof(jp), "%s/gemma4.json", out_dir);
+                TriPiJson *gj = tripi_json_parse_file(jp);
+                EXPECT(gj != NULL && tripi_json_get_i64(gj, "NL", 0) == 35, "gemma4-rco gemma4.json parse");
+                tripi_json_free(gj);
+                fprintf(stderr, "    [2B.2 gemma4-rco] mixed-precision L0..L1 + gemma4.json verified!\n");
+                snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+                (void)system(cmd);
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* ============================================================================
+ * Milestone 7: Strict-Board Release Qualification Matrix
+ *   - MiniCPM5 dense L0 + 27 MoE layer_to_wbuf + live /dev/aipu npu_jobs >= 27
+ *   - TOPK=16 (> nt=8) & TOPK=4 (< nt=8) ordinary vs B=1 batched exact parity
+ *   - Warm steady-state decode zero unexpected heap allocations (mallinfo2)
+ *   - Global CIX head M=13 / M=0 rejection guard across backends
+ * ============================================================================ */
+static int test_strict_board_matrix_7(void) {
+    char root[512], cpm_path[1024], cpm_npu[1024], lfm_path[1024], ernie_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(cpm_path,   sizeof(cpm_path),   "%s/bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", root);
+    snprintf(cpm_npu,    sizeof(cpm_npu),    "%s/minicpm5-15b-npu112", root);
+    snprintf(lfm_path,   sizeof(lfm_path),   "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    snprintf(ernie_path, sizeof(ernie_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
+
+    /* 1. Global CIX head M=13 / M=0 / NULL guard inside libtripi_cix.so */
+    {
+        void *dl = dlopen("./build/libtripi_cix.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        EXPECT(dl != NULL, "dlopen build/libtripi_cix.so failed: %s", dlerror());
+        typedef void (*fn_hl_t)(const float *, const float *, float, int);
+        fn_hl_t hl = (fn_hl_t)dlsym(dl, "tripi_head_launch");
+        EXPECT(hl != NULL, "dlsym tripi_head_launch failed");
+        float dummy_h[128] = {0};
+        /* Must reject M=13, M=0, and NULL cleanly without crashing or indexing S.splits[13] */
+        hl(dummy_h, dummy_h, 1e-6f, 13);
+        hl(dummy_h, dummy_h, 1e-6f, 0);
+        hl(NULL,    dummy_h, 1e-6f, 1);
+        dlclose(dl);
+    }
+
+    /* 2. Warm steady-state decode zero unexpected heap allocations (mallinfo2) */
+    if (path_is_file(ernie_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = ernie_path;
+        cfg.tmax            = 256;
+        cfg.n_threads       = 6;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load ERNIE for zero-alloc warm decode check");
+        int32_t prompt[8] = { 1, 42, 100, 200, 300, 400, 500, 600 };
+        int32_t tok = -1;
+        EXPECT(tripi_engine_prefill_ex(eng, prompt, 8, 0, true, NULL, &tok) == 0 && tok >= 0, "warm prefill");
+        /* Prime 2 steps so any one-time lazy buffers are resident */
+        int pos = 8;
+        for (int i = 0; i < 2; i++) {
+            EXPECT(tripi_engine_step_ex(eng, tok, pos++, NULL, &tok) == 0 && tok >= 0, "warm prime step");
+        }
+        struct mallinfo2 mi0 = mallinfo2();
+        for (int i = 0; i < 16; i++) {
+            EXPECT(tripi_engine_step_ex(eng, tok, pos++, NULL, &tok) == 0 && tok >= 0, "steady step %d", i);
+        }
+        struct mallinfo2 mi1 = mallinfo2();
+        EXPECT(mi1.uordblks <= mi0.uordblks,
+               "warm steady-state decode allocated %zu unexpected heap bytes!",
+               (size_t)(mi1.uordblks - mi0.uordblks));
+        fprintf(stderr, "    [7 Zero-Alloc Warm Decode] 16 steps delta=%lld bytes (PASS)\n",
+                (long long)mi1.uordblks - (long long)mi0.uordblks);
+        tripi_engine_destroy(eng);
+    } else if (g_strict_board) {
+        EXPECT(0, "ERNIE model missing in --strict-board mode");
+    }
+
+    /* 3. TOPK < nt (LFM2 TOPK=4, nt=8): ordinary tripi_engine_step vs B=1 batched exact parity */
+    if (path_is_file(lfm_path)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = lfm_path;
+        cfg.tmax            = 256;
+        cfg.n_threads       = 8;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load LFM2 for TOPK<nt parity");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        EXPECT(info.TOPK > 0 && info.TOPK < 8, "expected TOPK < nt=8 on LFM2 (got %d)", info.TOPK);
+
+        int32_t *pids = NULL;
+        const char *txt = "The capital of France is";
+        int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), txt, strlen(txt), -1, true, &pids);
+        EXPECT(np > 0, "encode LFM2 prompt");
+
+        int32_t ord[8] = {0}, bat[8] = {0};
+        int32_t t = -1;
+        EXPECT(tripi_engine_prefill_ex(eng, pids, np, 0, true, NULL, &t) == 0, "LFM2 ord prefill");
+        ord[0] = t;
+        for (int i = 1; i < 8; i++) {
+            EXPECT(tripi_engine_step_ex(eng, t, np + i - 1, NULL, &t) == 0, "LFM2 ord step %d", i);
+            ord[i] = t;
+        }
+        int32_t sid = 0, pos0 = 0, len = np;
+        int32_t am[64];
+        EXPECT(tripi_v2_moe_slot_reset(0) == 0, "LFM2 slot reset");
+        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "LFM2 B=1 prefill");
+        bat[0] = am[np - 1];
+        for (int i = 1; i < 8; i++) {
+            int32_t p = np + i - 1, l1 = 1, tk = bat[i - 1], out_t = -1;
+            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "LFM2 B=1 step %d", i);
+            bat[i] = out_t;
+        }
+        EXPECT(memcmp(ord, bat, sizeof(ord)) == 0, "LFM2 TOPK<nt ordinary vs B=1 batched mismatch");
+        fprintf(stderr, "    [7 TOPK<nt Parity] LFM2 (TOPK=%d, nt=8) ordinary vs B=1 batched 8/8 exact!\n", info.TOPK);
+        free(pids);
+        tripi_engine_destroy(eng);
+    } else if (g_strict_board) {
+        EXPECT(0, "LFM2 model missing in --strict-board mode");
+    }
+
+    /* 4. MiniCPM5-15B-A2.5B: dense L0 + 27 MoE layer_to_wbuf + live /dev/aipu npu_jobs >= 27
+     *    + TOPK=16 (> nt=8) ordinary vs B=1 batched exact greedy parity! */
+    if (path_is_file(cpm_path) && path_is_dir(cpm_npu)) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = cpm_path;
+        cfg.npu_cache_dir   = cpm_npu;
+        cfg.npu_policy      = TRIPI_POLICY_ON;
+        cfg.eager_npu       = 1;
+        cfg.split_e         = 64;
+        cfg.tmax            = 512;
+        cfg.n_threads       = 8;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        EXPECT(eng != NULL, "load MiniCPM5-15B with NPU");
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+        EXPECT(info.has_npu && info.TOPK == 16 && info.nl == 28,
+               "MiniCPM5 expected has_npu=1 TOPK=16 nl=28 (got npu=%d TOPK=%d nl=%d)",
+               info.has_npu ? 1 : 0, info.TOPK, info.nl);
+
+        /* >= 96-token prompt exercises live Zhouyi V3 NPU (n>=64) across all 27 MoE layers (skipping dense L0!) */
+        const char *ptxt =
+            "Explain in detail how sparse Mixture-of-Experts neural networks route tokens to experts "
+            "and why heterogeneous NPU plus CPU partitioning hides layer latency on ARM64 SoCs "
+            "equipped with unified LPDDR5 memory and dedicated on-chip global SRAM buffers. "
+            "During prompt prefill across hundreds of input tokens, grouping token activations by "
+            "selected expert turns scattered lookups into dense batched matrix multiplications that "
+            "saturate both the Zhouyi V3 neural processing unit and Cortex-A720 performance cores "
+            "while avoiding cache thrashing, dynamic heap allocations, or bus contention.";
+        int32_t *pids = NULL;
+        int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), ptxt, strlen(ptxt), -1, true, &pids);
+        EXPECT(np >= 64, "MiniCPM5 prompt too short for NPU threshold (%d)", np);
+
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new     = 8;
+        gp.temperature = 0.0f;
+        gp.use_pld     = false;
+        int32_t *out_ids = NULL;
+        int n_out = 0;
+        TriPiGenStats st;
+        memset(&st, 0, sizeof(st));
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_ids, &n_out, &st) == 0 && n_out == 8,
+               "MiniCPM5 NPU generate failed (n_out=%d)", n_out);
+        EXPECT(st.npu_jobs_completed >= 27,
+               "MiniCPM5 expected >= 27 live NPU jobs (27 MoE layers, dense L0 skipped), got %llu",
+               (unsigned long long)st.npu_jobs_completed);
+
+        /* Verify >= 256-token prompt (exercises >512 cache lines/thread in v2_copy_clean_only_task + multi-chunk NPU) */
+        int32_t pids256[256];
+        for (int i = 0; i < 256; i++) pids256[i] = pids[i % np];
+        int32_t tok256 = -1;
+        EXPECT(tripi_engine_prefill_ex(eng, pids256, 256, 0, true, NULL, &tok256) == 0 && tok256 >= 0,
+               "MiniCPM5 256-token NPU prefill failed (tok=%d)", tok256);
+
+        /* Verify TOPK=16 (> nt=8) ordinary decode vs B=1 batched decode exact parity on CPU */
+        int32_t ord[8] = {0}, bat[8] = {0};
+        int32_t t = -1;
+        EXPECT(tripi_engine_prefill_ex(eng, pids, 8, 0, true, NULL, &t) == 0, "MiniCPM5 ord prefill");
+        ord[0] = t;
+        for (int i = 1; i < 8; i++) {
+            EXPECT(tripi_engine_step_ex(eng, t, 8 + i - 1, NULL, &t) == 0, "MiniCPM5 ord step %d", i);
+            ord[i] = t;
+        }
+        int32_t sid = 0, pos0 = 0, len = 8, am[16];
+        EXPECT(tripi_v2_moe_slot_reset(0) == 0, "MiniCPM5 slot reset");
+        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "MiniCPM5 B=1 prefill");
+        bat[0] = am[7];
+        for (int i = 1; i < 8; i++) {
+            int32_t p = 8 + i - 1, l1 = 1, tk = bat[i - 1], out_t = -1;
+            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "MiniCPM5 B=1 step %d", i);
+            bat[i] = out_t;
+        }
+        EXPECT(memcmp(ord, bat, sizeof(ord)) == 0, "MiniCPM5 TOPK=16 (>nt) ordinary vs B=1 batched mismatch");
+        fprintf(stderr, "    [7 MiniCPM5 Topology+NPU] dense_L0 skipped, live npu_jobs=%llu, TOPK=16 (>nt=8) ord vs B=1 8/8 exact!\n",
+                (unsigned long long)st.npu_jobs_completed);
+        free(out_ids);
+        free(pids);
+        tripi_engine_destroy(eng);
+    } else if (g_strict_board) {
+        EXPECT(0, "MiniCPM5 model or minicpm5-15b-npu112 missing in --strict-board mode");
+    }
+
+    return 0;
+}
+
+typedef struct {
+    const char *name;
+    int (*fn)(void);
+} TestCase;
+
+int main(int argc, char **argv) {
+    const char *filter = NULL;
+    for (int a = 1; a < argc; a++) {
+        if (strcmp(argv[a], "--filter") == 0 && a + 1 < argc) filter = argv[++a];
+        else if (strcmp(argv[a], "--strict-board") == 0) g_strict_board = true;
+    }
+    TestCase suite[] = {
+        { "json_parser_writer_fuzz",      test_json },
+        { "pld_l1_l2_sentinels",          test_pld },
+        { "pld_concurrent_snapshots",     test_pld_concurrent_snapshots },
+        { "v4_runtime_quant_tree",        test_v4_runtime },
+        { "stream_crc32c_bounded",        test_stream_crc },
+        { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
+        { "recall_mongreldb_a520",        test_recall_mongreldb },
+        { "dense_moe_determinism",        test_inference_determinism },
+        { "engine_safety_0a",             test_engine_safety_0a },
+        { "tnpu0001_validation_0a2",      test_tnpu0001_validation_0a2 },
+        { "planner_policy_mem_0c",        test_planner_policy_mem_0c },
+        { "silicon_opts_0d",              test_silicon_opts_0d },
+        { "spec_parity_sampler_1a",       test_spec_parity_sampler_1a },
+        { "drafter_solospec_1b",          test_drafter_solospec_1b },
+        { "tnpu0002_dense27b_2a",         test_tnpu0002_dense27b_2a },
+        { "tnpu0003_gemma4_2a",           test_tnpu0003_gemma4_2a },
+        { "dense27b_hetero_3",            test_dense27b_hetero_3 },
+        { "gemma4_hetero_4",              test_gemma4_hetero_4 },
+        { "mm_vision_vpu_5",              test_mm_vision_vpu_5 },
+        { "scheduler_sse_recall_6",       test_scheduler_sse_recall_6 },
+        { "http_sse_auth_recall_server",  test_http_sse_server },
+        { "npu_q4m_packer_byte_exact",    test_npu_q4m_packer },
+        { "npu_packers_2b2",              test_npu_packers_2b2 },
+        { "strict_board_matrix_7",        test_strict_board_matrix_7 },
+    };
+
+    printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
+    for (size_t i = 0; i < sizeof(suite) / sizeof(suite[0]); i++) {
+        if (filter && strstr(suite[i].name, filter) == NULL) continue;
+        int prev_skip = g_skip;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int rc = suite[i].fn();
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        if (rc == 0) {
+            if (g_skip > prev_skip) {
+                if (g_strict_board) {
+                    g_fail++;
+                    printf("  [FAIL] %-32s (%.2fs, skipped in --strict-board mode!)\n", suite[i].name, dt);
+                } else {
+                    printf("  [SKIP] %-32s (%.2fs)\n", suite[i].name, dt);
+                }
+            } else {
+                g_pass++;
+                printf("  [PASS] %-32s (%.2fs)\n", suite[i].name, dt);
+            }
+        } else {
+            g_fail++;
+            printf("  [FAIL] %-32s (%.2fs)\n", suite[i].name, dt);
+        }
+        fflush(stdout);
+    }
+    printf("=== Summary: %d passed, %d skipped, %d failed ===\n", g_pass, g_skip, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

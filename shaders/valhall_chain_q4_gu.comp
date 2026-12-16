@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// TriPi CIX P1 Engine Production 3-Way Chain Shader (gu / SK=1): Valhall V10_8x2_LR (452 GOPS!).
+// Writes directly in exact Zhouyi V3 NPU C-tile layout [g_loc, rb, s3, rq, q4, r4, c4] so
+// CPU performs a pure linear 64B-burst memcpy into NPU DDR ct (zero strided uncached reads!).
+// Uses 1 Valhall subgroup (local_size_x = 16 -> 32 cols/WG) for 4x finer 10-core load balancing
+// and zero wasted lanes on narrow 3-way slices (768, 864, 960, 1536, 1920 cols!).
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf  { uvec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf  { float16_t ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf  { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf  { vec2 xs[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf { float out_ct[]; };
+
+layout(push_constant) uniform PC {
+    uint wq_off;    // uvec4 base offset in WqBuf
+    uint ws_off;    // float16_t base offset in WsBuf
+    uint N_stride;  // registered slot N_max stride
+    uint N_run;     // active columns to compute (multiple of 48)
+    uint K;
+    uint M;
+    uint gstride;   // float stride per 48-col group in ct (e.g., 2304 for M=48, 1152 for M=24, 576 for M<=12)
+    uint col_off;   // starting column inside this slot
+};
+
+uint ct_addr(uint c, uint m) {
+    uint gl = c / 48u;
+    uint cm = c - gl * 48u;
+    uint s3 = cm >> 4;
+    uint c16 = cm & 15u;
+    uint q4 = c16 >> 2;
+    uint c4 = c16 & 3u;
+    uint rb = m / 12u;
+    uint mm = m - rb * 12u;
+    uint rq = mm >> 2;
+    uint r4 = mm & 3u;
+    return gl * gstride + rb * 576u + s3 * 192u + rq * 64u + q4 * 16u + r4 * 4u + c4;
+}
+
+void main() {
+    uint sg_id = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint c0 = sg_id * 32u + lane;
+    uint c1 = c0 + 16u;
+    uint m_base = gl_WorkGroupID.y * 8u;
+    if (m_base >= M) return;
+
+    uint n_g128 = K >> 7;
+    uint row_v4 = K >> 4;
+
+    uint w0_c = col_off + min(c0, N_run - 1u);
+    uint w1_c = col_off + min(c1, N_run - 1u);
+    uint my_m = min(m_base + (lane & 7u), M - 1u);
+    uint my_xrow = my_m * row_v4 + (lane >> 3);
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    for (uint g = 0u; g < n_g128; g++) {
+        uint ws_g = ws_off + g * N_stride;
+        vec2 wsc = vec2(float(ws[ws_g + w0_c]), float(ws[ws_g + w1_c]));
+        vec2 my_xs = xs[my_m * n_g128 + g];
+        a0 = fma(vec2(subgroupBroadcast(my_xs.y, 0u)), wsc, a0);
+        a1 = fma(vec2(subgroupBroadcast(my_xs.y, 1u)), wsc, a1);
+        a2 = fma(vec2(subgroupBroadcast(my_xs.y, 2u)), wsc, a2);
+        a3 = fma(vec2(subgroupBroadcast(my_xs.y, 3u)), wsc, a3);
+        a4 = fma(vec2(subgroupBroadcast(my_xs.y, 4u)), wsc, a4);
+        a5 = fma(vec2(subgroupBroadcast(my_xs.y, 5u)), wsc, a5);
+        a6 = fma(vec2(subgroupBroadcast(my_xs.y, 6u)), wsc, a6);
+        a7 = fma(vec2(subgroupBroadcast(my_xs.y, 7u)), wsc, a7);
+
+        uint xbase = g * 8u;
+        for (uint s = 0u; s < 4u; s++) {
+            uint wb = wq_off + (g * 4u + s) * N_stride;
+            uvec4 wp0 = wq[wb + w0_c];
+            uvec4 wp1 = wq[wb + w1_c];
+            ivec4 my_x = xq[my_xrow + xbase + s * 2u];
+
+            ivec4 l0 = ivec4(wp0 & uvec4(0x0F0F0F0Fu));
+            ivec4 l1 = ivec4(wp1 & uvec4(0x0F0F0F0Fu));
+            ivec4 h0 = ivec4((wp0 >> 4u) & uvec4(0x0F0F0F0Fu));
+            ivec4 h1 = ivec4((wp1 >> 4u) & uvec4(0x0F0F0F0Fu));
+
+            #define STEP32(LN0, LN1, AV) { \
+                ivec4 xv0 = subgroupBroadcast(my_x, (LN0)); \
+                ivec4 xv1 = subgroupBroadcast(my_x, (LN1)); \
+                int d0 = dotPacked4x8EXT(l0.x, xv0.x); d0 = dotPacked4x8EXT(l0.y, xv0.y) + d0; \
+                d0 = dotPacked4x8EXT(l0.z, xv0.z) + d0; d0 = dotPacked4x8EXT(l0.w, xv0.w) + d0; \
+                d0 = dotPacked4x8EXT(h0.x, xv1.x) + d0; d0 = dotPacked4x8EXT(h0.y, xv1.y) + d0; \
+                d0 = dotPacked4x8EXT(h0.z, xv1.z) + d0; d0 = dotPacked4x8EXT(h0.w, xv1.w) + d0; \
+                int d1 = dotPacked4x8EXT(l1.x, xv0.x); d1 = dotPacked4x8EXT(l1.y, xv0.y) + d1; \
+                d1 = dotPacked4x8EXT(l1.z, xv0.z) + d1; d1 = dotPacked4x8EXT(l1.w, xv0.w) + d1; \
+                d1 = dotPacked4x8EXT(h1.x, xv1.x) + d1; d1 = dotPacked4x8EXT(h1.y, xv1.y) + d1; \
+                d1 = dotPacked4x8EXT(h1.z, xv1.z) + d1; d1 = dotPacked4x8EXT(h1.w, xv1.w) + d1; \
+                (AV) = fma(vec2(float(d0), float(d1)) * subgroupBroadcast(my_xs.x, (LN0)), wsc, (AV)); \
+            }
+            STEP32(0u, 8u,  a0) STEP32(1u, 9u,  a1)
+            STEP32(2u, 10u, a2) STEP32(3u, 11u, a3)
+            STEP32(4u, 12u, a4) STEP32(5u, 13u, a5)
+            STEP32(6u, 14u, a6) STEP32(7u, 15u, a7)
+        }
+    }
+
+    if (c0 < N_run) {
+        #define ST_CT(MOFF, AV) if (m_base + (MOFF) < M) { \
+            uint mm = m_base + (MOFF); \
+            out_ct[ct_addr(c0, mm)] = (AV).x; \
+            if (c1 < N_run) out_ct[ct_addr(c1, mm)] = (AV).y; \
+        }
+        ST_CT(0u, a0) ST_CT(1u, a1) ST_CT(2u, a2) ST_CT(3u, a3)
+        ST_CT(4u, a4) ST_CT(5u, a5) ST_CT(6u, a6) ST_CT(7u, a7)
+    }
+}

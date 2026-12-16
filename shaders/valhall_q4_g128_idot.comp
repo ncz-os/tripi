@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// TriPi CIX P1 Engine: Mali-G720 (Valhall 5th-Gen) Shared-Memory Weight-Stationary Q4_g128 GEMM
+// using native INT8 dotPacked4x8EXT (u4 in [1..15] x s8 in [-127..127] -> exact signed dot!).
+// Workgroup: 64x4 = 256 threads (16 subgroups of 16) computes BM=48 tokens x BN=64 output cols.
+// Weights are read ONCE from DRAM for all 48 tokens (96 MACs/byte DRAM intensity!).
+// Supports Split-K via gl_WorkGroupID.z (SK=1 writes directly to out_y, SK>1 writes partials).
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf  { uvec4 wq[]; };       // [(K/128)*4, N] coalesced N-major
+layout(std430, binding = 1) readonly buffer WsBuf  { float16_t ws[]; };   // [K/128, N] fp16 scales
+layout(std430, binding = 2) readonly buffer XqBuf  { ivec4 xq[]; };       // [M, K/16] int8 activations
+layout(std430, binding = 3) readonly buffer XsBuf  { vec2 xs[]; };        // [M, K/128] (x_scale, -8*x_sum*x_scale)
+layout(std430, binding = 4) writeonly buffer OutBuf { float out_y[]; };   // [SK, M, N]
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+    uint M;
+    uint SK;
+};
+
+shared uvec4 sh_w[4][64];     // 4 KB: 64 cols x 128 nibbles
+shared float sh_ws[64];       // 256 B: fp16->fp32 scale for 64 cols
+shared ivec4 sh_x[48][8];     // 6 KB: up to 48 tokens x 128 int8
+shared vec2  sh_xs[48];       // 384 B: (x_scale, -8*x_sum*x_scale)
+
+#define DOT8(w0, w1, x0, x1) \
+    (dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y) + \
+     dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w) + \
+     dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y) + \
+     dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w))
+
+void main() {
+    uint lx = gl_LocalInvocationID.x; // 0..63 (col)
+    uint ly = gl_LocalInvocationID.y; // 0..3  (12-token block)
+    uint tid = ly * 64u + lx;         // 0..255
+    uint col = gl_WorkGroupID.x * 64u + lx;
+    uint sk_id = gl_WorkGroupID.z;
+
+    uint n_g128 = K >> 7;
+    uint row_v4 = K >> 4;
+    uint g0 = (n_g128 * sk_id) / SK;
+    uint g1 = (n_g128 * (sk_id + 1u)) / SK;
+
+    uint m_base = ly * 12u;
+    bool col_ok = (col < N);
+    bool row_ok = (m_base < M);
+
+    float a0  = 0.0, a1  = 0.0, a2  = 0.0, a3  = 0.0;
+    float a4  = 0.0, a5  = 0.0, a6  = 0.0, a7  = 0.0;
+    float a8  = 0.0, a9  = 0.0, a10 = 0.0, a11 = 0.0;
+
+    for (uint g = g0; g < g1; g++) {
+        // 1. Cooperative coalesced weight load: each thread loads 1 uvec4 (sub-block ly, col)
+        if (col_ok) {
+            sh_w[ly][lx] = wq[(g * 4u + ly) * N + col];
+            if (ly == 0u) sh_ws[lx] = float(ws[g * N + col]);
+        }
+        // 2. Cooperative activation load: 48 * 8 = 384 ivec4 across 256 threads
+        uint m_ld0 = tid >> 3;
+        uint k_ld0 = tid & 7u;
+        if (m_ld0 < M) sh_x[m_ld0][k_ld0] = xq[m_ld0 * row_v4 + g * 8u + k_ld0];
+        if (tid < 128u) {
+            uint idx1 = 256u + tid;
+            uint m_ld1 = idx1 >> 3;
+            uint k_ld1 = idx1 & 7u;
+            if (m_ld1 < M) sh_x[m_ld1][k_ld1] = xq[m_ld1 * row_v4 + g * 8u + k_ld1];
+        }
+        if (tid < M) {
+            sh_xs[tid] = xs[tid * n_g128 + g];
+        }
+
+        barrier();
+
+        if (col_ok && row_ok) {
+            int d0=0, d1=0, d2=0, d3=0, d4=0, d5=0, d6=0, d7=0, d8=0, d9=0, d10=0, d11=0;
+            for (uint s = 0u; s < 4u; s++) {
+                uvec4 wp = sh_w[s][lx];
+                ivec4 w0 = ivec4(wp & uvec4(0x0F0F0F0Fu));
+                ivec4 w1 = ivec4((wp >> 4u) & uvec4(0x0F0F0F0Fu));
+                uint k0 = s * 2u;
+                uint k1 = k0 + 1u;
+                d0  += DOT8(w0, w1, sh_x[m_base + 0u][k0],  sh_x[m_base + 0u][k1]);
+                d1  += DOT8(w0, w1, sh_x[m_base + 1u][k0],  sh_x[m_base + 1u][k1]);
+                d2  += DOT8(w0, w1, sh_x[m_base + 2u][k0],  sh_x[m_base + 2u][k1]);
+                d3  += DOT8(w0, w1, sh_x[m_base + 3u][k0],  sh_x[m_base + 3u][k1]);
+                d4  += DOT8(w0, w1, sh_x[m_base + 4u][k0],  sh_x[m_base + 4u][k1]);
+                d5  += DOT8(w0, w1, sh_x[m_base + 5u][k0],  sh_x[m_base + 5u][k1]);
+                d6  += DOT8(w0, w1, sh_x[m_base + 6u][k0],  sh_x[m_base + 6u][k1]);
+                d7  += DOT8(w0, w1, sh_x[m_base + 7u][k0],  sh_x[m_base + 7u][k1]);
+                d8  += DOT8(w0, w1, sh_x[m_base + 8u][k0],  sh_x[m_base + 8u][k1]);
+                d9  += DOT8(w0, w1, sh_x[m_base + 9u][k0],  sh_x[m_base + 9u][k1]);
+                d10 += DOT8(w0, w1, sh_x[m_base + 10u][k0], sh_x[m_base + 10u][k1]);
+                d11 += DOT8(w0, w1, sh_x[m_base + 11u][k0], sh_x[m_base + 11u][k1]);
+            }
+            float wsc = sh_ws[lx];
+            vec2 s0  = sh_xs[m_base + 0u];  a0  += (float(d0)  * s0.x  + s0.y)  * wsc;
+            vec2 s1  = sh_xs[m_base + 1u];  a1  += (float(d1)  * s1.x  + s1.y)  * wsc;
+            vec2 s2  = sh_xs[m_base + 2u];  a2  += (float(d2)  * s2.x  + s2.y)  * wsc;
+            vec2 s3  = sh_xs[m_base + 3u];  a3  += (float(d3)  * s3.x  + s3.y)  * wsc;
+            vec2 s4  = sh_xs[m_base + 4u];  a4  += (float(d4)  * s4.x  + s4.y)  * wsc;
+            vec2 s5  = sh_xs[m_base + 5u];  a5  += (float(d5)  * s5.x  + s5.y)  * wsc;
+            vec2 s6  = sh_xs[m_base + 6u];  a6  += (float(d6)  * s6.x  + s6.y)  * wsc;
+            vec2 s7  = sh_xs[m_base + 7u];  a7  += (float(d7)  * s7.x  + s7.y)  * wsc;
+            vec2 s8  = sh_xs[m_base + 8u];  a8  += (float(d8)  * s8.x  + s8.y)  * wsc;
+            vec2 s9  = sh_xs[m_base + 9u];  a9  += (float(d9)  * s9.x  + s9.y)  * wsc;
+            vec2 s10 = sh_xs[m_base + 10u]; a10 += (float(d10) * s10.x + s10.y) * wsc;
+            vec2 s11 = sh_xs[m_base + 11u]; a11 += (float(d11) * s11.x + s11.y) * wsc;
+        }
+        barrier();
+    }
+
+    if (col_ok && row_ok) {
+        uint base = sk_id * M * N + m_base * N + col;
+        if (m_base + 0u  < M) out_y[base + 0u  * N] = a0;
+        if (m_base + 1u  < M) out_y[base + 1u  * N] = a1;
+        if (m_base + 2u  < M) out_y[base + 2u  * N] = a2;
+        if (m_base + 3u  < M) out_y[base + 3u  * N] = a3;
+        if (m_base + 4u  < M) out_y[base + 4u  * N] = a4;
+        if (m_base + 5u  < M) out_y[base + 5u  * N] = a5;
+        if (m_base + 6u  < M) out_y[base + 6u  * N] = a6;
+        if (m_base + 7u  < M) out_y[base + 7u  * N] = a7;
+        if (m_base + 8u  < M) out_y[base + 8u  * N] = a8;
+        if (m_base + 9u  < M) out_y[base + 9u  * N] = a9;
+        if (m_base + 10u < M) out_y[base + 10u * N] = a10;
+        if (m_base + 11u < M) out_y[base + 11u * N] = a11;
+    }
+}

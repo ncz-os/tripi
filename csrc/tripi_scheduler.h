@@ -1,0 +1,139 @@
+/*
+ * tripi_scheduler.h - Single-Owner Continuous Batching Scheduler (B=1..8),
+ *                     Split-Prefix Checkpoint Cache, and Non-Blocking Backpressured SSE Queues.
+ */
+#ifndef TRIPI_SCHEDULER_H
+#define TRIPI_SCHEDULER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "tripi_engine_c.h"
+#include "tripi_hash.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TRIPI_SCHED_MAX_BATCH      8
+#define TRIPI_SCHED_MAX_SLOTS      16
+#define TRIPI_SCHED_MAX_FLAT_ROWS  512
+#define TRIPI_SCHED_MAX_VERIFY_ROW 16   /* draft_k + 1 <= 16 */
+
+typedef struct {
+    int    max_batch;             /* Requested max batch B (1..8; clamped to backend cap) */
+    int    max_total_slots;       /* Backend slot pool budget (default 16 on MoE/Qwen4, 1 otherwise) */
+    int    max_prefix_slots;      /* Max slots usable for immutable split-prefix checkpoints (default 8) */
+    size_t kv_mem_budget_bytes;   /* 0 = auto from physical RAM headroom */
+    size_t sse_high_water_bytes;  /* Pause scheduling client above this queued byte threshold (default 64 KiB) */
+    size_t sse_hard_water_bytes;  /* Cancel stalled client above this byte threshold (default 256 KiB) */
+    int    sse_stall_deadline_ms; /* Cancel client paused continuously past deadline (default 5000 ms) */
+    int    coalesce_us;           /* Adaptive coalescing cap in us (default 0 = zero idle stall) */
+    bool   force_batch_path;      /* Always route batch-capable text requests through multi-slot batcher */
+} TriPiSchedulerConfig;
+
+typedef struct {
+    char template_id[64];
+    bool enable_thinking;
+    char media_digest[TRIPI_SHA256_HEX];
+    char tenant_id[64];
+    char conversation_id[128];
+    char recall_digest[TRIPI_SHA256_HEX]; /* "" for split-prefix checkpoint boundary */
+} TriPiPrefixIdentity;
+
+typedef struct {
+    const int32_t       *prompt_ids;
+    const float         *prompt_embeds;    /* Optional [n_prompt, H] for multimodal (forces B=1) */
+    int32_t              n_prompt;
+    int32_t              prefix_len;       /* Stable prefix boundary (0 = no checkpoint attempt) */
+    TriPiPrefixIdentity  prefix_id;
+    bool                 pin_checkpoint;   /* Hold checkpoint pin while active (also testable) */
+    bool                 stream;
+    TriPiGenParams       gp;
+    /* Optional custom stop strings copied internally by submit() */
+} TriPiSchedSubmit;
+
+typedef struct {
+    int      effective_batch_cap;
+    int      compat_batch_cap;
+    int      mem_batch_cap;
+    int      slot_pool_cap;
+    int      active_requests;
+    int      queued_requests;
+    int      spec_k_current;
+    uint64_t total_submitted;
+    uint64_t total_completed;
+    uint64_t total_cancelled;
+    uint64_t batched_steps;
+    uint64_t batched_tokens;
+    int      max_observed_batch;
+    uint64_t prefix_hits;
+    uint64_t prefix_misses;
+    uint64_t prefix_saves;
+    uint64_t prefix_evictions;
+    uint64_t prefix_evict_blocked;
+    int      prefix_entries;
+    int      prefix_pinned;
+    uint64_t sse_pauses;
+    uint64_t sse_cancels;
+    uint64_t req_gen_last;
+} TriPiSchedStats;
+
+typedef struct TriPiScheduler TriPiScheduler;
+typedef struct TriPiSchedReq  TriPiSchedReq;
+
+void tripi_scheduler_config_default(TriPiSchedulerConfig *cfg);
+
+/* Create scheduler that exclusively owns `eng` on its single inference thread. */
+TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerConfig *cfg);
+void            tripi_scheduler_destroy(TriPiScheduler *sched);
+
+/* Signal shutdown, cancel all queued/active requests cleanly, and join the inference thread. */
+void            tripi_scheduler_stop(TriPiScheduler *sched);
+
+/* Run an exclusive callback on the scheduler thread (e.g. Mali-G720 vision encode) so
+ * GPU/NPU hardware never contends with language inference. */
+int             tripi_scheduler_run_exclusive(TriPiScheduler *sched, int (*fn)(void *ctx), void *ctx);
+
+/* Submit an inference request. Returns a refcounted handle (caller holds 1 ref and MUST
+ * release it via tripi_sched_req_release()). Returns NULL on shutdown or OOM. */
+TriPiSchedReq  *tripi_scheduler_submit(TriPiScheduler *sched, const TriPiSchedSubmit *sub);
+
+/* Request handle API (thread-safe, dual-refcounted between network worker and inference thread) */
+uint64_t        tripi_sched_req_gen(const TriPiSchedReq *req);
+int             tripi_sched_req_wake_fd(const TriPiSchedReq *req);
+bool            tripi_sched_req_is_done(const TriPiSchedReq *req);
+bool            tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
+bool            tripi_sched_req_was_prefix_hit(const TriPiSchedReq *req);
+const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
+
+/* Pop the next complete UTF-8 token fragment from the non-blocking SSE queue.
+ * Returns:
+ *   1 if a fragment was popped (caller frees *out_data),
+ *   0 if queue is currently empty and request is still running,
+ *  -1 if queue is empty and request is finished (check tripi_sched_req_result()).
+ */
+int             tripi_sched_req_pop_chunk(TriPiSchedReq *req, int32_t *out_tok,
+                                          char **out_data, size_t *out_len);
+
+/* Signal client disconnect or server shutdown from network thread. */
+void            tripi_sched_req_cancel(TriPiSchedReq *req, const char *reason);
+
+/* Block until request finishes (for non-streaming callers or final usage/stats collection). */
+int             tripi_sched_req_wait_done(TriPiSchedReq *req, int32_t **out_ids_opt,
+                                          int *out_n_ids_opt, TriPiGenStats *out_stats_opt);
+
+/* Decrement caller refcount; frees request + remaining buffers when both sides release. */
+void            tripi_sched_req_release(TriPiSchedReq *req);
+
+/* Prefix checkpoint pin/unpin controls (for active restoration & deterministic pressure tests) */
+int             tripi_scheduler_pin_prefix(TriPiScheduler *sched, const char *key_hex);
+int             tripi_scheduler_unpin_prefix(TriPiScheduler *sched, const char *key_hex);
+void            tripi_scheduler_stats(TriPiScheduler *sched, TriPiSchedStats *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRIPI_SCHEDULER_H */

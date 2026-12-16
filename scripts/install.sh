@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# TriPi CIX P1 Pure-C Engine - Idempotent Native Build & Hardware Preflight Script
+#
+# Builds all native C shared libraries, SPIR-V compute shaders, and Pure-C binaries:
+#   - build/libtripi_v2.so     (ARMv9.2 Dense/MoE/ShortConv/GDN/Qwen4/gpt-oss CPU runtime)
+#   - build/libtripi_v4.so     (ARMv9.2 v4 universal engine runtime + quantized KV + MLA)
+#   - build/libtripi_npu.so    (Direct-C /dev/aipu Zhouyi V3 NPU .tnpu replay runtime)
+#   - build/libtripi_cix.so    (ARMv9.2 + Mali-G720 PanVK Vulkan compute runtime)
+#   - build/libtripi_recall.so (Cortex-A520 MongrelDB v0.70.0 C ABI recall fast path)
+#   - build/libtripi_vision.so (ARMv9.2 + Mali-G720 GPU multi-arch ViT encoder)
+#   - build/libtripi_vpu.so    (Linlon VPU /dev/video0 amvx V4L2 M2M DMA-BUF decoder)
+#   - build/tripi-cli          (Standalone Pure-C inference & inspection CLI)
+#   - build/tripi-server       (Standalone Pure-C OpenAI HTTP/1.1 + SSE + Recall server)
+#   - build/tripi-pack-stream  (Pure-C offline GGUF -> .tstream NVMe expert repacker)
+#   - build/tripi-pack-npu     (Pure-C offline GGUF -> Zhouyi V3 q4m NPU weight packer)
+#   - build/tripi-bench        (Pure-C fleet benchmark runner)
+#   - build/tripi-test         (Pure-C end-to-end test suite)
+#
+# Usage:
+#   ./scripts/install.sh                # Build all native libraries, shaders & binaries + run make test
+#   ./scripts/install.sh --check-only   # Inspect hardware, devices & toolchain without building
+#   ./scripts/install.sh --skip-test    # Build without running make test
+#   ./scripts/install.sh --clean        # Clean build/ before rebuilding
+#   ./scripts/install.sh -j 8           # Parallel compile jobs (default: nproc)
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CC="${CC:-gcc}"
+GLSLC="${GLSLC:-glslc}"
+JOBS="$(nproc 2>/dev/null || echo 4)"
+CHECK_ONLY=0
+SKIP_TEST=0
+CLEAN_BUILD=0
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/install.sh [OPTIONS]
+
+Options:
+  --check-only   Verify toolchain, CIX P1 devices, and existing artifacts without building
+  --skip-test    Skip running `make test` after building
+  --clean        Run `make clean` before building
+  -j, --jobs N   Number of parallel build jobs (default: nproc)
+  -h, --help     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check-only) CHECK_ONLY=1; shift ;;
+        --skip-test)  SKIP_TEST=1; shift ;;
+        --clean)      CLEAN_BUILD=1; shift ;;
+        -j|--jobs)    JOBS="$2"; shift 2 ;;
+        -h|--help)    usage; exit 0 ;;
+        *)            echo "[err] Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+log_info() { printf '[info] %s\n' "$*"; }
+log_ok()   { printf '[ok]   %s\n' "$*"; }
+log_warn() { printf '[warn] %s\n' "$*"; }
+log_err()  { printf '[err]  %s\n' "$*" >&2; }
+
+ARCH="$(uname -m)"
+log_info "Host: $(uname -s) ${ARCH} ($(nproc 2>/dev/null || echo '?') CPUs)"
+
+if command -v "$CC" >/dev/null 2>&1; then
+    log_ok "C compiler: $($CC --version | head -n 1)"
+else
+    log_err "C compiler not found: $CC"
+    exit 1
+fi
+
+if command -v "$GLSLC" >/dev/null 2>&1; then
+    log_ok "SPIR-V compiler: $($GLSLC --version | head -n 1)"
+else
+    log_warn "glslc not found (Vulkan SPIR-V shaders require shaderc/glslc)"
+fi
+
+if [[ -f /usr/include/liburing.h ]]; then
+    log_ok "liburing headers detected (io_uring + O_DIRECT NVMe streaming enabled)"
+else
+    log_warn "liburing headers not found (falling back to pread + O_DIRECT)"
+fi
+
+[[ -e /dev/aipu ]]   && log_ok "Zhouyi V3 NPU device present: /dev/aipu"   || log_warn "/dev/aipu not present"
+[[ -e /dev/dri/renderD128 ]] && log_ok "Mali-G720 DRM render node present" || log_warn "/dev/dri/renderD128 not present"
+[[ -e /dev/video0 ]] && log_ok "Linlon VPU device present: /dev/video0"    || log_warn "/dev/video0 not present"
+
+if [[ -f "${REPO_ROOT}/vendor/mongreldb/libmongreldb.so" || -f "${TRIPI_MONGRELDB_LIB:-}" ]]; then
+    log_ok "MongrelDB C ABI library detected (Cortex-A520 recall ready)"
+else
+    log_warn "libmongreldb.so not found (set TRIPI_MONGRELDB_LIB or place in vendor/mongreldb/)"
+fi
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    exit 0
+fi
+
+cd "$REPO_ROOT"
+if [[ "$CLEAN_BUILD" -eq 1 ]]; then
+    log_info "Cleaning build/ ..."
+    make clean
+fi
+
+log_info "Building TriPi Pure-C engine with make -j${JOBS} ..."
+make -j"${JOBS}" all
+log_ok "Build complete:"
+ls -lh build/tripi-* build/libtripi_*.so
+
+if [[ "$SKIP_TEST" -eq 0 ]]; then
+    log_info "Running Pure-C test suite (make test) ..."
+    make test
+fi

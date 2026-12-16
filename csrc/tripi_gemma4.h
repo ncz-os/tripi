@@ -1,0 +1,168 @@
+/*
+ * tripi_gemma4.h - Pure-C 4-Complex Heterogeneous Gemma-4 E2B Engine
+ * (Zhouyi V3 NPU TNPU0003 + 7x Cortex-A720 + Mali-G720 GPU + Bounded-KV + DSpark).
+ */
+#ifndef TRIPI_GEMMA4_H
+#define TRIPI_GEMMA4_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "tripi_gguf.h"
+#include "tripi_npu.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TriPiGemma4Runner TriPiGemma4Runner;
+
+typedef struct {
+    int32_t  nl;
+    int32_t  H;
+    int32_t  PLE;
+    int32_t  vocab;
+    int32_t  max_m;
+    int32_t  ple_rows;
+    int32_t  global_kv_window;
+    int32_t  global_kv_sinks;
+    int32_t  local_kv_ring;
+    int32_t  global_kv_ring;
+    int32_t  tmax_rope;
+    int32_t  n_aux_layers;
+    int32_t  aux_layers[8];
+    uint64_t kv_payload_bytes;     /* Exact 20,054,016 B = 19.125 MiB FP16 KV rings */
+    uint64_t chain_pack_bytes;
+    uint64_t head_pack_bytes;
+    bool     is_split;
+    bool     has_gpu_chain;
+    bool     has_gpu_head;
+    bool     chain_mmap_hit;
+    bool     head_mmap_hit;
+    double   load_s;
+} TriPiGemma4Info;
+
+typedef struct {
+    uint64_t npu_jobs_submitted;
+    uint64_t npu_jobs_completed;
+    uint64_t gpu_head_dispatches;
+    uint64_t gpu_chain_steps;
+    uint64_t kv_only_chunks;
+    uint64_t l14_continuations;
+    uint64_t full_chunks;
+    uint64_t n_rebases;
+    double   npu_exec_s;
+    double   head_exec_s;
+    double   rebase_s;
+} TriPiGemma4Stats;
+
+/* Open Pure-C 4-complex Gemma-4 E2B runner from <npu_cache_dir> + base GGUF (embeddings/fallback).
+ * Prefers tripi_gemma4_split.tnpu (4-complex NPU+CPU+GPU); falls back to tripi_gemma4.tnpu if unavailable. */
+TriPiGemma4Runner *tripi_gemma4_open(
+    const char *npu_cache_dir,
+    const TriPiGguf *gguf,
+    const char *spv_dir,
+    bool allow_split,
+    char *err_buf,
+    size_t err_cap
+);
+
+void tripi_gemma4_close(TriPiGemma4Runner *r);
+void tripi_gemma4_info(const TriPiGemma4Runner *r, TriPiGemma4Info *out);
+void tripi_gemma4_stats(const TriPiGemma4Runner *r, TriPiGemma4Stats *out);
+void tripi_gemma4_reset_stats(TriPiGemma4Runner *r);
+
+/* Reset logical/physical sequence position and Bounded-KV rebase counters. */
+void tripi_gemma4_reset(TriPiGemma4Runner *r);
+
+/* Expose current logical and physical KV positions + rebase count. */
+int32_t tripi_gemma4_phys_pos(const TriPiGemma4Runner *r);
+int32_t tripi_gemma4_phys_offset(const TriPiGemma4Runner *r);
+int32_t tripi_gemma4_rebase_count(const TriPiGemma4Runner *r);
+
+/* Override RoPE rebase threshold (default 36864; > global_kv_window + 128) for multi-rebase verification. */
+void tripi_gemma4_set_rebase_limit(TriPiGemma4Runner *r, int32_t limit);
+
+/* Explicit DP KV-chunk planner (exposed for unit/strict-board testing).
+ * Emits chunk sizes into out_chunks[]; sentinel -1 indicates standalone M=1 full tail. */
+int tripi_gemma4_plan_kv_chunks(
+    const TriPiGemma4Runner *r,
+    int n_tokens,
+    int pos0,
+    int max_pm,
+    bool use_cont,
+    int *out_chunks,
+    int max_chunks
+);
+
+/* Prefill `n` tokens (starting from current logical/physical position).
+ * - If `return_aux == false`, uses DP KV-only (L0..14) + validated L14->L34 continuation when all
+ *   contract prerequisites hold, with automatic Bounded-KV RoPE rebasing across arbitrary lengths.
+ * - If `return_aux == true`, runs FULL_35L (or hybrid KV-only prefix + FULL_35L tail when
+ *   `tail_aux_keep > 0 && n > tail_aux_keep`) and writes `[aux_n_rows, n_aux, H]` f32 into `out_aux`.
+ * - If `do_head == true`:
+ *     - When `out_logits_opt == NULL`, runs 3-way NPU+GPU+CPU argmax head -> `*out_tok`.
+ *     - When `out_logits_opt != NULL`, computes exact `[vocab]` f32 logits for canonical sampling.
+ * Returns 0 on success, <0 on error/quarantine. */
+int tripi_gemma4_prefill(
+    TriPiGemma4Runner *r,
+    const int32_t *ids,
+    int n,
+    bool do_head,
+    bool return_aux,
+    int tail_aux_keep,
+    float *out_aux,
+    int *out_aux_rows,
+    float *out_logits_opt,
+    int32_t *out_tok
+);
+
+/* Prefill with caller-provided float embeddings `[n, H]` and token IDs `[n]` (for multimodal vision splice). */
+int tripi_gemma4_prefill_embeds(
+    TriPiGemma4Runner *r,
+    const float *embeds_f32,
+    const int32_t *ids_for_ple,
+    int n,
+    bool do_head,
+    bool return_aux,
+    float *out_aux,
+    int *out_aux_rows,
+    float *out_logits_opt,
+    int32_t *out_tok
+);
+
+/* Single-token decode step (M=1 FULL_35L + 3-way HEAD or full logits). Automatically rebases if needed. */
+int tripi_gemma4_step(
+    TriPiGemma4Runner *r,
+    int32_t tok,
+    bool capture_aux,
+    float *out_aux_1row,
+    float *out_logits_opt,
+    int32_t *out_tok
+);
+
+/* Speculative verification batch (`1 <= m_ver <= 12`, padded into nearest supported geom `{1,4,8,12}`).
+ * Executes FULL_35L + 3-way HEAD on `[toks[0..m_ver-1]]`, returning `m_ver` target argmax tokens
+ * (and optional `[m_ver, n_aux, H]` aux hidden states). Caller commits `n_commit` tokens via
+ * `tripi_gemma4_commit_pos(r, n_commit)` (zero stale KV rollback!). */
+int tripi_gemma4_verify_batch(
+    TriPiGemma4Runner *r,
+    const int32_t *toks,
+    int m_ver,
+    int32_t *out_ids,
+    float *out_aux_opt,
+    float *out_logits_opt
+);
+
+/* Advance physical KV position by `n_commit` after `tripi_gemma4_verify_batch()`. */
+void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n_commit);
+
+int tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r);
+int tripi_gemma4_last_error(const TriPiGemma4Runner *r);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRIPI_GEMMA4_H */

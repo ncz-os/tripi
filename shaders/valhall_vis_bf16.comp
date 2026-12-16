@@ -1,0 +1,117 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Mali-G720 Valhall Subgroup-Broadcast BF16-Weight x BF16-Act -> FP32 Vision GEMM.
+// Exact bit-exact BF16->FP32 decode via shift/mask (zero FP16 overflow, zero quantization loss!).
+// Layout:
+//   W: uvec4[(K/8) * N_slice]  (transposed [K/8, N_slice] for 100% coalesced 16-lane warp loads!)
+//   X: uvec4[M * (K/8)]        (row-major [M, K] BF16, 8 BF16s per uvec4)
+//   B: float[N_slice]          (bias, optional via flags & 1u)
+//   Y: float[M * N_total]      (writes directly to columns [col_off .. col_off + N_slice))
+// Tile per subgroup (16 lanes): TM=8 tokens x TN=2 cols/lane (32 cols/SG, 128 cols/WG).
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly  buffer WBuf { uvec4 w_buf[]; };
+layout(std430, binding = 1) readonly  buffer XBuf { uvec4 x_buf[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float b_buf[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float y_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off_v4;   // offset in uvec4 into w_buf for this layer's weight matrix
+    uint b_off_f;    // offset in float into b_buf for this layer's bias
+    uint N_slice;    // columns computed by GPU
+    uint N_total;    // total output stride of Y
+    uint col_off;    // starting output column in Y
+    uint K;          // input dim (multiple of 16)
+    uint M;          // token count
+    uint flags;      // bit 0: has_bias, bit 1: has_clamp
+    float out_min;
+    float out_max;
+};
+
+void main() {
+    uint sg_id = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint lane  = gl_SubgroupInvocationID; // 0..15
+    uint c0 = sg_id * 32u + lane;
+    uint c1 = c0 + 16u;
+    uint m_base = gl_WorkGroupID.y * 8u;
+    if (m_base >= M || c0 >= N_slice) return;
+
+    uint c0s = c0;
+    uint c1s = min(c1, N_slice - 1u);
+    uint k_v4 = K >> 3;          // K / 8
+    uint n_g16 = K >> 4;         // K / 16
+
+    // Lanes 0..7 load first half (k..k+7) of tokens m_base + 0..7;
+    // Lanes 8..15 load second half (k+8..k+15) of tokens m_base + 0..7.
+    uint my_m = min(m_base + (lane & 7u), M - 1u);
+    uint my_half = lane >> 3;
+    uint my_xbase = my_m * k_v4 + my_half;
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    for (uint g = 0u; g < n_g16; g++) {
+        uvec4 my_x = x_buf[my_xbase + g * 2u];
+        vec4 x_ev_my = uintBitsToFloat(my_x << 16u);
+        vec4 x_od_my = uintBitsToFloat(my_x & uvec4(0xFFFF0000u));
+
+        // First 8 K elements (lanes 0..7)
+        uint wb0 = w_off_v4 + (g * 2u) * N_slice;
+        uvec4 wp0 = w_buf[wb0 + c0s];
+        uvec4 wp1 = w_buf[wb0 + c1s];
+        vec4 w0_ev = uintBitsToFloat(wp0 << 16u);
+        vec4 w0_od = uintBitsToFloat(wp0 & uvec4(0xFFFF0000u));
+        vec4 w1_ev = uintBitsToFloat(wp1 << 16u);
+        vec4 w1_od = uintBitsToFloat(wp1 & uvec4(0xFFFF0000u));
+
+        #define ACC_TOK(LN, AV) { \
+            vec4 xe = subgroupBroadcast(x_ev_my, (LN)); \
+            vec4 xo = subgroupBroadcast(x_od_my, (LN)); \
+            (AV).x += dot(w0_ev, xe) + dot(w0_od, xo); \
+            (AV).y += dot(w1_ev, xe) + dot(w1_od, xo); \
+        }
+        ACC_TOK(0u, a0) ACC_TOK(1u, a1) ACC_TOK(2u, a2) ACC_TOK(3u, a3)
+        ACC_TOK(4u, a4) ACC_TOK(5u, a5) ACC_TOK(6u, a6) ACC_TOK(7u, a7)
+
+        // Next 8 K elements (lanes 8..15)
+        uint wb1 = wb0 + N_slice;
+        wp0 = w_buf[wb1 + c0s];
+        wp1 = w_buf[wb1 + c1s];
+        w0_ev = uintBitsToFloat(wp0 << 16u);
+        w0_od = uintBitsToFloat(wp0 & uvec4(0xFFFF0000u));
+        w1_ev = uintBitsToFloat(wp1 << 16u);
+        w1_od = uintBitsToFloat(wp1 & uvec4(0xFFFF0000u));
+
+        ACC_TOK(8u,  a0) ACC_TOK(9u,  a1) ACC_TOK(10u, a2) ACC_TOK(11u, a3)
+        ACC_TOK(12u, a4) ACC_TOK(13u, a5) ACC_TOK(14u, a6) ACC_TOK(15u, a7)
+        #undef ACC_TOK
+    }
+
+    vec2 bv = vec2(0.0);
+    if ((flags & 1u) != 0u) {
+        bv = vec2(b_buf[b_off_f + c0s], b_buf[b_off_f + c1s]);
+    }
+    a0 += bv; a1 += bv; a2 += bv; a3 += bv;
+    a4 += bv; a5 += bv; a6 += bv; a7 += bv;
+
+    if ((flags & 2u) != 0u) {
+        vec2 lo = vec2(out_min), hi = vec2(out_max);
+        a0 = clamp(a0, lo, hi); a1 = clamp(a1, lo, hi); a2 = clamp(a2, lo, hi); a3 = clamp(a3, lo, hi);
+        a4 = clamp(a4, lo, hi); a5 = clamp(a5, lo, hi); a6 = clamp(a6, lo, hi); a7 = clamp(a7, lo, hi);
+    }
+
+    uint g_c0 = col_off + c0;
+    uint g_c1 = col_off + c1;
+    bool has_c1 = (c1 < N_slice);
+
+    #define STORE_M(MI, AV) \
+        if (m_base + (MI) < M) { \
+            uint row = (m_base + (MI)) * N_total; \
+            y_buf[row + g_c0] = (AV).x; \
+            if (has_c1) y_buf[row + g_c1] = (AV).y; \
+        }
+    STORE_M(0u, a0) STORE_M(1u, a1) STORE_M(2u, a2) STORE_M(3u, a3)
+    STORE_M(4u, a4) STORE_M(5u, a5) STORE_M(6u, a6) STORE_M(7u, a7)
+    #undef STORE_M
+}

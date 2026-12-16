@@ -1,0 +1,219 @@
+#ifndef TRIPI_STREAM_H
+#define TRIPI_STREAM_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// TriPi Tiered NVMe Expert & N-Gram Weight Store (csrc/tripi_stream.h)
+//
+// Correctness-first, zero-OOM out-of-core weight store for CIX P1 (32 GiB RAM):
+//   Tier A (Pinned):  Attention/GDN/QSA, routers, norms, shared experts, LM head
+//   Tier B (Cache):   Strictly RAM-budgeted LFU+LRU hybrid expert arena (THP)
+//   Tier C (NVMe):    Expert-major .tstream pack (4 KiB or 2 MiB aligned) or raw
+//                     GGUF fallback, read via A520-pinned io_uring + O_DIRECT
+//                     (or mmap + madvise for head-to-head A/B benchmarking).
+// ============================================================================
+
+#define TRIPI_STREAM_MAGIC      "TSTRM001"
+#define TRIPI_STREAM_VERSION    1
+
+typedef enum {
+    TRIPI_STREAM_IO_URING_DIRECT   = 0,  // io_uring + O_DIRECT + registered bufs on A520
+    TRIPI_STREAM_IO_PREAD_DIRECT   = 1,  // pread + O_DIRECT worker pool on A520
+    TRIPI_STREAM_IO_PREAD_BUFFERED = 2,  // pread buffered (POSIX_FADV_RANDOM)
+    TRIPI_STREAM_IO_MMAP_MADVISE   = 3,  // mmap + madvise(WILLNEED/DONTNEED) for A/B
+} TriPiStreamIoBackend;
+
+// On-disk & in-memory descriptor for one (layer, expert) unit.
+// Supports either a single contiguous extent (.tstream) or 3 separate GGUF extents.
+typedef struct {
+    int      fd_gate;      // fd for contiguous bundle (or gate tensor in raw GGUF)
+    int      fd_up;        // -1 when contiguous bundle; else up tensor fd
+    int      fd_down;      // -1 when contiguous bundle; else down tensor fd
+    uint64_t off_bundle;   // contiguous 4K/2M-aligned offset in .tstream
+    uint32_t aligned_bytes;// padded O_DIRECT read size of bundle
+    uint32_t total_bytes;  // exact useful bytes in bundle
+    uint64_t off_gate;     // offset within bundle (if fd_up < 0) or absolute GGUF offset
+    uint32_t gate_bytes;
+    uint64_t off_up;
+    uint32_t up_bytes;
+    uint64_t off_down;
+    uint32_t down_bytes;
+    // Optional expert biases (e.g. gpt-oss-120b)
+    uint64_t off_gb;
+    uint32_t gb_bytes;
+    uint64_t off_ub;
+    uint32_t ub_bytes;
+    uint64_t off_db;
+    uint32_t db_bytes;
+    uint32_t crc32c;       // 0 if unverified (raw GGUF), else CRC32C of bundle payload
+    uint32_t flags;        // bit 0: contiguous .tstream bundle
+} TriPiExpertDesc;
+
+#define TRIPI_EXP_FLAG_CONTIGUOUS 1u
+
+// Pinned view handed to A720 MoE kernels; valid until tripi_stream_release().
+typedef struct {
+    const uint8_t *gate;
+    const uint8_t *up;
+    const uint8_t *down;
+    const uint8_t *gate_b;
+    const uint8_t *up_b;
+    const uint8_t *down_b;
+    int32_t        layer;
+    int32_t        expert;
+    int32_t        slot_id;     // internal cache/staging slot index (-1 for mmap)
+    int32_t        is_staging;  // 1 if backed by prefill staging ring
+    int32_t        was_hit;     // 1 if already READY in cache before acquire
+    int32_t        status;      // 0 = OK, <0 = I/O or checksum error
+} TriPiExpertView;
+
+// Telemetry snapshot for bench/<model>_streaming_results.json
+typedef struct {
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t prefetch_issued;
+    uint64_t prefetch_hits;
+    uint64_t prefetch_wasted;
+    uint64_t nvme_bytes_read;
+    uint64_t nvme_read_ops;
+    uint64_t io_stall_ns;
+    uint64_t io_submit_ns;
+    uint64_t qd_sum;
+    uint64_t qd_samples;
+    uint64_t checksum_errors;
+    uint64_t io_errors;
+    uint64_t ple_hits;
+    uint64_t ple_misses;
+    uint64_t ple_bytes_read;
+    uint64_t ple_io_ns;
+    uint64_t arena_bytes;
+    uint64_t staging_bytes;
+    uint64_t ple_cache_bytes;
+    int32_t  arena_slots;
+    int32_t  staging_slots;
+    int32_t  active_backend;
+    uint64_t prefetch_ready_hits;
+    uint64_t prefetch_inflight_hits;
+    uint64_t prefetch_residual_wait_ns;
+    uint64_t prefetch_bytes_wasted;
+    uint64_t quarantine_drops;
+    /* Milestone 0D: explicit byte exposure & foreground I/O wait telemetry */
+    uint64_t prefetch_requested_bytes;
+    uint64_t prefetch_completed_bytes;
+    uint64_t prefetch_useful_bytes;
+    uint64_t prefetch_late_bytes;
+    uint64_t prefetch_evicted_unused_bytes;
+    uint64_t foreground_io_wait_ns;
+} TriPiStreamStats;
+
+typedef struct {
+    int32_t  n_layers;
+    int32_t  n_experts;
+    uint32_t max_expert_bytes;   // max aligned bundle size across all layers
+    uint64_t cache_budget_bytes; // strictly bounded RAM budget for Tier B expert cache
+    uint64_t staging_bytes;      // bounded staging ring for prefill bypass (e.g. 64 MiB)
+    uint64_t ple_cache_bytes;    // bounded exact raw-row cache for n-gram PLE (0 to disable)
+    int32_t  io_backend;         // TriPiStreamIoBackend
+    int32_t  io_queue_depth;     // io_uring QD (default 32)
+    int32_t  io_cpu_mask;        // bitmask of A520 cores for I/O thread (default 0x1C = cpu2..4)
+    int32_t  use_hugepages;      // 1 = MADV_HUGEPAGE on 2 MiB-aligned arena
+    int32_t  verify_crc32c;      // 1 = verify per-expert CRC32C on every NVMe read
+    int32_t  quarantine_pct;     // % of cache reserved for speculative prefetch quarantine (default 10)
+    int32_t  mmap_fd;            // optional fd for TRIPI_STREAM_IO_MMAP_MADVISE backend
+    uint64_t mmap_file_size;     // file size for mmap backend
+} TriPiStreamConfig;
+
+typedef struct TriPiStreamStore TriPiStreamStore;
+
+// Lifecycle
+TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg);
+void              tripi_stream_destroy(TriPiStreamStore *st);
+
+// Register per-(layer, expert) descriptor table (length = n_layers * n_experts)
+int tripi_stream_set_descs(TriPiStreamStore *st, const TriPiExpertDesc *descs, int count);
+
+// Seed LFU prior frequencies from Phase 0 routing stats (length = n_layers * n_experts)
+int tripi_stream_seed_freq(TriPiStreamStore *st, const uint32_t *freq, int count);
+
+// Pre-warm the top-N hottest (layer, expert) pairs sequentially at startup
+int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int32_t *experts, int count);
+
+// Asynchronous prefetch (non-blocking; submits to A520 io_uring thread).
+// is_speculative=1 places misses into quarantine slots so proven hot experts are never evicted.
+int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *experts, int n_exp, int is_speculative);
+
+// Acquire a batch of unique or repeated expert IDs for `layer`.
+// Splits hits (immediately READY) vs misses (submitted as one LBA-sorted high-QD batch).
+// If bypass_cache=1 (prefill), uncached experts stream into the staging ring without evicting decode hot set.
+// Returns 0 on success, <0 on fatal I/O or checksum failure (FAIL-CLOSED).
+int tripi_stream_acquire_batch(
+    TriPiStreamStore *st,
+    int layer,
+    const int32_t *experts,
+    int n_exp,
+    int bypass_cache,
+    TriPiExpertView *views_out
+);
+
+// Async split API: kick off misses immediately without blocking, execute hits/shared expert first,
+// then call tripi_stream_wait_batch() before executing the missed experts.
+int tripi_stream_begin_batch(
+    TriPiStreamStore *st,
+    int layer,
+    const int32_t *experts,
+    int n_exp,
+    int bypass_cache,
+    TriPiExpertView *views_out,
+    int *n_hits_out
+);
+int tripi_stream_wait_batch(
+    TriPiStreamStore *st,
+    TriPiExpertView *views,
+    int n_exp
+);
+
+// Release pinned views back to the arena / staging ring
+void tripi_stream_release_batch(TriPiStreamStore *st, const TriPiExpertView *views, int n_exp);
+
+// Reset / read telemetry
+void tripi_stream_reset_stats(TriPiStreamStore *st);
+void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out);
+
+// ============================================================================
+// Phase 3: Exact N-Gram PLE Async Storage & Bounded Raw-Row Cache
+// ============================================================================
+int tripi_stream_ple_init(
+    TriPiStreamStore *st,
+    int ple_fd,
+    uint64_t ple_file_off,
+    uint32_t ple_row_bytes,
+    uint64_t ple_n_rows,
+    int use_o_direct
+);
+
+// Submit async T=0 batch prefetch for row_ids[0..n_rows-1] on A520 io_uring.
+int tripi_stream_ple_prefetch(TriPiStreamStore *st, const uint32_t *row_ids, int n_rows);
+
+// Fetch exact raw quantized bytes for row_ids[0..n_rows-1] into out_raw [n_rows * ple_row_bytes].
+// Uses exact row cache + deduplicated io_uring reads; FAIL-CLOSED on any I/O error.
+int tripi_stream_ple_fetch_raw(
+    TriPiStreamStore *st,
+    const uint32_t *row_ids,
+    int n_rows,
+    uint8_t *out_raw
+);
+
+// CRC32C utility (ARMv8 hardware CRC32C when available)
+uint32_t tripi_crc32c(uint32_t crc, const void *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // TRIPI_STREAM_H

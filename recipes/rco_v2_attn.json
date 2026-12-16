@@ -1,0 +1,13 @@
+{
+  "name": "rco_v2_attn",
+  "default": "q4t",
+  "head": "q4t",
+  "ple": "q8",
+  "by_linear": {
+    "pg": "q8",
+    "pp": "q8",
+    "qkv": "q8",
+    "q": "q8",
+    "o": "q8"
+  }
+}

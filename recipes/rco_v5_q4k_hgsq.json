@@ -1,0 +1,16 @@
+{
+  "name": "rco_v5_q4k_hgsq",
+  "description": "Hybrid Unsloth imatrix Q4_K (head, o, q) + Q8 (qkv, pg, pp) + HGSQ25-q4t (gu, dn): ultra-high fidelity at ~1.34 GB and M<=4 speed",
+  "default": "q4t",
+  "head": "q4m",
+  "ple": "q8",
+  "by_linear": {
+    "o": "q4m",
+    "q": "q4m",
+    "qkv": "q8",
+    "pg": "q8",
+    "pp": "q8",
+    "gu": "q4t",
+    "dn": "q4t"
+  }
+}

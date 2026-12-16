@@ -1,0 +1,14 @@
+{
+  "name": "rco_v6_tern5",
+  "description": "2.125 bpw Ternary (tern) on the 5 least-sensitive gu layers (L15, L23, L25, L26, L27) + HGSQ0-q4t elsewhere",
+  "default": "q4t",
+  "head": "q4t",
+  "ple": "q8",
+  "overrides": {
+    "L15_gu": "tern",
+    "L23_gu": "tern",
+    "L25_gu": "tern",
+    "L26_gu": "tern",
+    "L27_gu": "tern"
+  }
+}

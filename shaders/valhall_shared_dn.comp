@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// TriPi v4.3: Valhall Register-Tiled (M_TILE=8) Shared-Expert Down Q8_0 Projection + optional gate scale.
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly  buffer WdQBuf  { ivec4     wd_q[]; };
+layout(std430, binding = 1) readonly  buffer WdSBuf  { float16_t wd_s[]; };
+layout(std430, binding = 2) readonly  buffer MQBuf   { ivec4     m_q[]; };
+layout(std430, binding = 3) readonly  buffer MSBuf   { float     m_s[]; };
+layout(std430, binding = 4) readonly  buffer GateSc  { float     row_scale[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf  { float     out_y[]; };
+
+layout(push_constant) uniform PC {
+    uint H;
+    uint FF;
+    uint M;
+    uint use_scale;
+};
+
+int dot8(ivec4 w0, ivec4 w1, ivec4 x0, ivec4 x1) {
+    return dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y)
+         + dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w)
+         + dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y)
+         + dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint m0  = gl_WorkGroupID.y * 8u;
+    if (row >= H || m0 >= M) return;
+
+    uint n_blks = FF >> 5;
+    uint m_v4_stride = FF >> 4;
+
+    if (m0 + 7u < M) {
+        float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
+        uint b0 = m0 * m_v4_stride, s0 = m0 * n_blks;
+
+        for (uint blk = 0u; blk < n_blks; blk++) {
+            uint vi = blk * 2u;
+            ivec4 w0 = wd_q[vi * H + row];
+            ivec4 w1 = wd_q[(vi + 1u) * H + row];
+            float wsc = float(wd_s[blk * H + row]);
+
+            a0 += float(dot8(w0, w1, m_q[b0 + vi],                      m_q[b0 + vi + 1u]))                      * (wsc * m_s[s0 + blk]);
+            a1 += float(dot8(w0, w1, m_q[b0 + m_v4_stride + vi],        m_q[b0 + m_v4_stride + vi + 1u]))        * (wsc * m_s[s0 + n_blks + blk]);
+            a2 += float(dot8(w0, w1, m_q[b0 + 2u * m_v4_stride + vi],   m_q[b0 + 2u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 2u * n_blks + blk]);
+            a3 += float(dot8(w0, w1, m_q[b0 + 3u * m_v4_stride + vi],   m_q[b0 + 3u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 3u * n_blks + blk]);
+            a4 += float(dot8(w0, w1, m_q[b0 + 4u * m_v4_stride + vi],   m_q[b0 + 4u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 4u * n_blks + blk]);
+            a5 += float(dot8(w0, w1, m_q[b0 + 5u * m_v4_stride + vi],   m_q[b0 + 5u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 5u * n_blks + blk]);
+            a6 += float(dot8(w0, w1, m_q[b0 + 6u * m_v4_stride + vi],   m_q[b0 + 6u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 6u * n_blks + blk]);
+            a7 += float(dot8(w0, w1, m_q[b0 + 7u * m_v4_stride + vi],   m_q[b0 + 7u * m_v4_stride + vi + 1u]))   * (wsc * m_s[s0 + 7u * n_blks + blk]);
+        }
+        if (use_scale != 0u) {
+            a0 *= row_scale[m0 + 0u]; a1 *= row_scale[m0 + 1u];
+            a2 *= row_scale[m0 + 2u]; a3 *= row_scale[m0 + 3u];
+            a4 *= row_scale[m0 + 4u]; a5 *= row_scale[m0 + 5u];
+            a6 *= row_scale[m0 + 6u]; a7 *= row_scale[m0 + 7u];
+        }
+        out_y[(m0 + 0u) * H + row] = a0; out_y[(m0 + 1u) * H + row] = a1;
+        out_y[(m0 + 2u) * H + row] = a2; out_y[(m0 + 3u) * H + row] = a3;
+        out_y[(m0 + 4u) * H + row] = a4; out_y[(m0 + 5u) * H + row] = a5;
+        out_y[(m0 + 6u) * H + row] = a6; out_y[(m0 + 7u) * H + row] = a7;
+    } else {
+        uint rem = M - m0;
+        for (uint dm = 0u; dm < rem; dm++) {
+            uint m = m0 + dm;
+            uint mb = m * m_v4_stride, sb = m * n_blks;
+            float acc = 0.0;
+            for (uint blk = 0u; blk < n_blks; blk++) {
+                uint vi = blk * 2u;
+                ivec4 x0 = m_q[mb + vi], x1 = m_q[mb + vi + 1u];
+                ivec4 w0 = wd_q[vi * H + row], w1 = wd_q[(vi + 1u) * H + row];
+                acc += float(dot8(w0, w1, x0, x1)) * (float(wd_s[blk * H + row]) * m_s[sb + blk]);
+            }
+            if (use_scale != 0u) acc *= row_scale[m];
+            out_y[m * H + row] = acc;
+        }
+    }
+}

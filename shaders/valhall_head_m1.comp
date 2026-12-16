@@ -1,0 +1,60 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// TriPi CIX P1 Engine: Valhall-native M=1 Q8_0 LM-Head GEMV + fused subgroup-16 argmax.
+// 16 warp lanes = 16 contiguous N rows -> 100% coalesced [K/16, N] ivec4 weight loads,
+// 100% uniform X broadcast, zero shared memory, <= 24 registers/lane.
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf { ivec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf { float16_t ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf { float xs[]; };
+layout(std430, binding = 4) writeonly buffer OutMax { float out_val[]; };
+layout(std430, binding = 5) writeonly buffer OutId  { uint  out_id[]; };
+
+layout(push_constant) uniform PC {
+    uint N_stride;   // allocated row stride in WqBuf/WsBuf
+    uint K;
+    uint row_off;    // global token ID of row 0 in this slice
+    uint M;
+    uint slice_off;  // starting local row inside WqBuf/WsBuf
+    uint slice_N;    // active rows in this dispatch
+};
+
+void main() {
+    uint local_row = gl_GlobalInvocationID.x;
+    uint n_blks = K >> 5;
+    float acc = -3.4e38;
+
+    if (local_row < slice_N) {
+        uint w_row = slice_off + local_row;
+        acc = 0.0;
+        for (uint blk = 0u; blk < n_blks; blk++) {
+            uint vi = blk * 2u;
+            ivec4 x0 = xq[vi];
+            ivec4 x1 = xq[vi + 1u];
+            float xsc = xs[blk];
+            ivec4 w0 = wq[vi * N_stride + w_row];
+            ivec4 w1 = wq[(vi + 1u) * N_stride + w_row];
+            float wsc = float(ws[blk * N_stride + w_row]);
+            int d = dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y)
+                  + dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w)
+                  + dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y)
+                  + dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w);
+            acc += float(d) * (wsc * xsc);
+        }
+    }
+
+    float smax = subgroupMax(acc);
+    uint winner = subgroupBallotFindLSB(subgroupBallot(acc == smax));
+    if (gl_SubgroupInvocationID == winner) {
+        uint sg_idx = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+        out_val[sg_idx] = smax;
+        out_id[sg_idx]  = row_off + local_row;
+    }
+}

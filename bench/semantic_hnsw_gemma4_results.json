@@ -1,0 +1,295 @@
+{
+  "mode": "gemma4",
+  "model": {
+    "cache": "gemma4-e2b-npu-q4t-hgsq0",
+    "hidden_dim": 1536,
+    "hidden_source": "full_last",
+    "load_s": 33.38,
+    "prefill_32k_s": 217.58,
+    "prefill_32k_tps": 150.6,
+    "pool_chunks_ms": 2431.55,
+    "proj_debias_ms": 145.7,
+    "query_encode_avg_ms": 68.83
+  },
+  "config": {
+    "base_len_tokens": 32768,
+    "n_chunks": 1638,
+    "chunk_tokens": 40,
+    "chunk_stride": 20,
+    "embed_dim": 256,
+    "projection": "jl_orthogonal",
+    "debias_pcs": 4,
+    "ann_m": 16,
+    "ann_ef_construction": 64,
+    "ann_ef_search": 48,
+    "ann_quantization": "dense",
+    "ann_rerank": false,
+    "sparse_weight": 1.0,
+    "ann_weight": 1.0,
+    "rrf_k": 60,
+    "w_global": 2048,
+    "sinks": 64,
+    "evict_max_pos": 30784
+  },
+  "storage": {
+    "backend": "mongreldb_c(hybrid)",
+    "a520_affinity": [
+      2,
+      3,
+      4
+    ],
+    "chunks_indexed": 1638,
+    "ingest_s": 2.194,
+    "ingest_chunks_per_s": 746.6,
+    "disk_mb": 3.586,
+    "wal_bytes": 62,
+    "cold_reopen_7queries_ms": 155.43,
+    "cold_reopen_hit_at_3": "2/7"
+  },
+  "paraphrase_zero_overlap": {
+    "modes": {
+      "sparse": {
+        "hit_at_1": "0/7",
+        "hit_at_3": "0/7",
+        "hit_at_5": "0/7",
+        "hit_at_1_rate": 0.0,
+        "hit_at_3_rate": 0.0,
+        "hit_at_5_rate": 0.0,
+        "mrr_at_5": 0.0,
+        "query_avg_ms": 0.972,
+        "query_p50_ms": 0.824,
+        "query_p95_ms": 1.214,
+        "ranks": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "ann": {
+        "hit_at_1": "2/7",
+        "hit_at_3": "3/7",
+        "hit_at_5": "5/7",
+        "hit_at_1_rate": 0.2857,
+        "hit_at_3_rate": 0.4286,
+        "hit_at_5_rate": 0.7143,
+        "mrr_at_5": 0.3976,
+        "query_avg_ms": 2.441,
+        "query_p50_ms": 2.423,
+        "query_p95_ms": 2.583,
+        "ranks": [
+          1,
+          null,
+          3,
+          null,
+          5,
+          4,
+          1
+        ]
+      },
+      "hybrid": {
+        "hit_at_1": "1/7",
+        "hit_at_3": "2/7",
+        "hit_at_5": "3/7",
+        "hit_at_1_rate": 0.1429,
+        "hit_at_3_rate": 0.2857,
+        "hit_at_5_rate": 0.4286,
+        "mrr_at_5": 0.2429,
+        "query_avg_ms": 2.528,
+        "query_p50_ms": 2.522,
+        "query_p95_ms": 2.69,
+        "ranks": [
+          1,
+          null,
+          5,
+          null,
+          null,
+          null,
+          2
+        ]
+      }
+    },
+    "per_needle": [
+      {
+        "domain": "biology",
+        "is_paraphrase": true,
+        "target_pos": 2000,
+        "expected_marker": "crimson amphibian",
+        "rank_sparse": null,
+        "rank_ann": 1,
+        "rank_hybrid": 1,
+        "exact_cos_rank": 1,
+        "needle_cosine": 0.4999,
+        "max_corpus_cosine": 0.4999
+      },
+      {
+        "domain": "finance",
+        "is_paraphrase": true,
+        "target_pos": 6000,
+        "expected_marker": "eighteen percent",
+        "rank_sparse": null,
+        "rank_ann": null,
+        "rank_hybrid": null,
+        "exact_cos_rank": 7,
+        "needle_cosine": 0.3259,
+        "max_corpus_cosine": 0.41
+      },
+      {
+        "domain": "medicine",
+        "is_paraphrase": true,
+        "target_pos": 10000,
+        "expected_marker": "cardiac troponin",
+        "rank_sparse": null,
+        "rank_ann": 3,
+        "rank_hybrid": 5,
+        "exact_cos_rank": 3,
+        "needle_cosine": 0.4714,
+        "max_corpus_cosine": 0.4984
+      },
+      {
+        "domain": "geography",
+        "is_paraphrase": true,
+        "target_pos": 14000,
+        "expected_marker": "alkali salt flats",
+        "rank_sparse": null,
+        "rank_ann": null,
+        "rank_hybrid": null,
+        "exact_cos_rank": 177,
+        "needle_cosine": 0.1701,
+        "max_corpus_cosine": 0.4839
+      },
+      {
+        "domain": "engineering",
+        "is_paraphrase": true,
+        "target_pos": 18000,
+        "expected_marker": "stainless impellers",
+        "rank_sparse": null,
+        "rank_ann": 5,
+        "rank_hybrid": null,
+        "exact_cos_rank": 5,
+        "needle_cosine": 0.3749,
+        "max_corpus_cosine": 0.5426
+      },
+      {
+        "domain": "astronomy",
+        "is_paraphrase": true,
+        "target_pos": 22000,
+        "expected_marker": "neutron remnant",
+        "rank_sparse": null,
+        "rank_ann": 4,
+        "rank_hybrid": null,
+        "exact_cos_rank": 4,
+        "needle_cosine": 0.5037,
+        "max_corpus_cosine": 0.54
+      },
+      {
+        "domain": "cooking",
+        "is_paraphrase": true,
+        "target_pos": 26000,
+        "expected_marker": "marbled brisket",
+        "rank_sparse": null,
+        "rank_ann": 1,
+        "rank_hybrid": 2,
+        "exact_cos_rank": 1,
+        "needle_cosine": 0.6177,
+        "max_corpus_cosine": 0.6177
+      }
+    ]
+  },
+  "lexical_control": {
+    "modes": {
+      "sparse": {
+        "hit_at_1": "0/3",
+        "hit_at_3": "3/3",
+        "hit_at_5": "3/3",
+        "hit_at_1_rate": 0.0,
+        "hit_at_3_rate": 1.0,
+        "hit_at_5_rate": 1.0,
+        "mrr_at_5": 0.5,
+        "query_avg_ms": 1.004,
+        "query_p50_ms": 1.047,
+        "query_p95_ms": 1.198,
+        "ranks": [
+          2,
+          2,
+          2
+        ]
+      },
+      "ann": {
+        "hit_at_1": "1/3",
+        "hit_at_3": "1/3",
+        "hit_at_5": "2/3",
+        "hit_at_1_rate": 0.3333,
+        "hit_at_3_rate": 0.3333,
+        "hit_at_5_rate": 0.6667,
+        "mrr_at_5": 0.4,
+        "query_avg_ms": 2.51,
+        "query_p50_ms": 2.515,
+        "query_p95_ms": 2.579,
+        "ranks": [
+          null,
+          1,
+          5
+        ]
+      },
+      "hybrid": {
+        "hit_at_1": "0/3",
+        "hit_at_3": "3/3",
+        "hit_at_5": "3/3",
+        "hit_at_1_rate": 0.0,
+        "hit_at_3_rate": 1.0,
+        "hit_at_5_rate": 1.0,
+        "mrr_at_5": 0.4444,
+        "query_avg_ms": 2.684,
+        "query_p50_ms": 2.696,
+        "query_p95_ms": 2.799,
+        "ranks": [
+          3,
+          2,
+          2
+        ]
+      }
+    },
+    "per_needle": [
+      {
+        "domain": "lex_passkey",
+        "is_paraphrase": false,
+        "target_pos": 4000,
+        "expected_marker": "COBALT-7391-ZETA",
+        "rank_sparse": 2,
+        "rank_ann": null,
+        "rank_hybrid": 3,
+        "exact_cos_rank": 143,
+        "needle_cosine": 0.1413,
+        "max_corpus_cosine": 0.3831
+      },
+      {
+        "domain": "lex_port",
+        "is_paraphrase": false,
+        "target_pos": 12000,
+        "expected_marker": "48219",
+        "rank_sparse": 2,
+        "rank_ann": 1,
+        "rank_hybrid": 2,
+        "exact_cos_rank": 1,
+        "needle_cosine": 0.421,
+        "max_corpus_cosine": 0.421
+      },
+      {
+        "domain": "lex_token",
+        "is_paraphrase": false,
+        "target_pos": 20000,
+        "expected_marker": "A9-QUARTZ-8842",
+        "rank_sparse": 2,
+        "rank_ann": 5,
+        "rank_hybrid": 2,
+        "exact_cos_rank": 6,
+        "needle_cosine": 0.2851,
+        "max_corpus_cosine": 0.3528
+      }
+    ]
+  }
+}

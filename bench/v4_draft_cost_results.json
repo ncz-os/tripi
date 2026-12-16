@@ -1,0 +1,203 @@
+{
+  "target": "~/ai_models/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+  "draft": "~/ai_models/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q4_K_M.gguf",
+  "max_new": 48,
+  "k_draft": 4,
+  "kv_fmt": "f16",
+  "workloads": {
+    "code_edit": {
+      "prompt_tokens": 393,
+      "plain": {
+        "prefill_ms": 2135.435,
+        "decode_s": 0.5205,
+        "decode_tokens": 47,
+        "plain_tps": 90.3,
+        "avg_step_ms": 11.065,
+        "final_position": 440
+      },
+      "modes": [
+        {
+          "mode": "prompt_lookup",
+          "adaptive": false,
+          "k_draft": 4,
+          "plain_tps": 90.3,
+          "spec_tps": 84.97,
+          "speedup": 0.941,
+          "draft_ms": 0.01,
+          "verify_ms": 17.719,
+          "commit_ms": 0.013,
+          "sync_ms": 0.026,
+          "accepted_tokens_per_pass": 1.567,
+          "accept_rate": 0.5,
+          "passes": 30,
+          "skips": 0,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "prompt_lookup_adaptive",
+          "adaptive": true,
+          "k_draft": 4,
+          "plain_tps": 90.3,
+          "spec_tps": 94.71,
+          "speedup": 1.049,
+          "draft_ms": 0.006,
+          "verify_ms": 14.907,
+          "commit_ms": 0.01,
+          "sync_ms": 0.026,
+          "accepted_tokens_per_pass": 1.469,
+          "accept_rate": 0.75,
+          "passes": 32,
+          "skips": 9,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "external_gguf",
+          "adaptive": false,
+          "k_draft": 4,
+          "plain_tps": 90.3,
+          "spec_tps": 40.87,
+          "speedup": 0.453,
+          "draft_ms": 42.022,
+          "verify_ms": 33.508,
+          "commit_ms": 0.021,
+          "sync_ms": 0.078,
+          "accepted_tokens_per_pass": 3.133,
+          "accept_rate": 0.5614,
+          "passes": 15,
+          "skips": 0,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "external_gguf_adaptive",
+          "adaptive": true,
+          "k_draft": 4,
+          "plain_tps": 90.3,
+          "spec_tps": 59.01,
+          "speedup": 0.653,
+          "draft_ms": 4.463,
+          "verify_ms": 12.294,
+          "commit_ms": 0.002,
+          "sync_ms": 0.016,
+          "accepted_tokens_per_pass": 1.0,
+          "accept_rate": 0.0,
+          "passes": 47,
+          "skips": 44,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        }
+      ]
+    },
+    "open_ended": {
+      "prompt_tokens": 54,
+      "plain": {
+        "prefill_ms": 276.818,
+        "decode_s": 0.4863,
+        "decode_tokens": 47,
+        "plain_tps": 96.64,
+        "avg_step_ms": 10.339,
+        "final_position": 101
+      },
+      "modes": [
+        {
+          "mode": "prompt_lookup",
+          "adaptive": false,
+          "k_draft": 4,
+          "plain_tps": 96.64,
+          "spec_tps": 124.05,
+          "speedup": 1.284,
+          "draft_ms": 0.008,
+          "verify_ms": 14.325,
+          "commit_ms": 0.016,
+          "sync_ms": 0.021,
+          "accepted_tokens_per_pass": 1.808,
+          "accept_rate": 1.0,
+          "passes": 26,
+          "skips": 1,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "prompt_lookup_adaptive",
+          "adaptive": true,
+          "k_draft": 4,
+          "plain_tps": 96.64,
+          "spec_tps": 123.52,
+          "speedup": 1.278,
+          "draft_ms": 0.008,
+          "verify_ms": 14.33,
+          "commit_ms": 0.016,
+          "sync_ms": 0.022,
+          "accepted_tokens_per_pass": 1.808,
+          "accept_rate": 1.0,
+          "passes": 26,
+          "skips": 2,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "external_gguf",
+          "adaptive": false,
+          "k_draft": 4,
+          "plain_tps": 96.64,
+          "spec_tps": 66.45,
+          "speedup": 0.688,
+          "draft_ms": 41.392,
+          "verify_ms": 29.016,
+          "commit_ms": 0.019,
+          "sync_ms": 0.029,
+          "accepted_tokens_per_pass": 4.7,
+          "accept_rate": 1.0,
+          "passes": 10,
+          "skips": 0,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        },
+        {
+          "mode": "external_gguf_adaptive",
+          "adaptive": true,
+          "k_draft": 4,
+          "plain_tps": 96.64,
+          "spec_tps": 75.67,
+          "speedup": 0.783,
+          "draft_ms": 4.933,
+          "verify_ms": 11.718,
+          "commit_ms": 0.002,
+          "sync_ms": 0.01,
+          "accepted_tokens_per_pass": 1.27,
+          "accept_rate": 1.0,
+          "passes": 37,
+          "skips": 34,
+          "parity": {
+            "exact_parity": true,
+            "status": "EXACT",
+            "first_diff_index": null
+          }
+        }
+      ]
+    }
+  }
+}

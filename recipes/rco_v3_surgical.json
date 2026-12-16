@@ -1,0 +1,18 @@
+{
+  "name": "rco_v3_surgical",
+  "default": "q4t",
+  "head": "q4t",
+  "ple": "q8",
+  "by_linear": {
+    "pg": "q8",
+    "pp": "q8"
+  },
+  "overrides": {
+    "L0_dn": "q8", "L1_dn": "q8", "L2_dn": "q8", "L3_dn": "q8", "L4_dn": "q8",
+    "L5_dn": "q8", "L6_dn": "q8", "L7_dn": "q8", "L8_dn": "q8", "L9_dn": "q8",
+    "L10_dn": "q8", "L11_dn": "q8", "L12_dn": "q8", "L13_dn": "q8", "L14_dn": "q8",
+    "L15_dn": "q8", "L34_dn": "q8",
+    "L0_o": "q8", "L7_o": "q8", "L10_o": "q8", "L12_o": "q8", "L15_o": "q8", "L34_o": "q8",
+    "L0_qkv": "q8", "L14_qkv": "q8"
+  }
+}

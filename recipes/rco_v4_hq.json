@@ -1,0 +1,9 @@
+{
+  "name": "rco_v4_hq",
+  "default": "q8",
+  "head": "q4t",
+  "ple": "q8",
+  "by_linear": {
+    "gu": "q4t"
+  }
+}

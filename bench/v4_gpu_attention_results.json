@@ -1,0 +1,149 @@
+{
+  "caps": {
+    "available": true,
+    "device_name": "Mali-G720 MC10",
+    "api_version": "1.4.354",
+    "vendor_id": 5045,
+    "device_id": 3362783240,
+    "subgroup_size": 16,
+    "subgroup_ops": 1791,
+    "has_fp16": true,
+    "has_int8": true,
+    "has_storage_16bit": true,
+    "has_storage_8bit": true,
+    "has_dot_product": true,
+    "dot_4x8_signed_accel": true,
+    "has_timestamps": true,
+    "has_dmabuf": true,
+    "max_storage_buffer_range": 4294967295,
+    "min_storage_offset_align": 16,
+    "max_wg_invocations": 1024,
+    "coherent_heap_bytes": 24650973184,
+    "supports_valhall_head": true,
+    "supports_valhall_attn_f16": true,
+    "supports_valhall_attn_q8": true
+  },
+  "attention": {
+    "f16": {
+      "2048": {
+        "cpu_8a720_ms": 0.737,
+        "gpu_full_ms": 4.875,
+        "coop_50_50_ms": 4.24,
+        "gpu_speedup_vs_cpu": 0.151,
+        "coop_speedup_vs_cpu": 0.174,
+        "gpu_max_err": 0.0,
+        "coop_max_err": 0.0
+      },
+      "4096": {
+        "cpu_8a720_ms": 1.457,
+        "gpu_full_ms": 7.196,
+        "coop_50_50_ms": 4.913,
+        "gpu_speedup_vs_cpu": 0.203,
+        "coop_speedup_vs_cpu": 0.297,
+        "gpu_max_err": 0.0,
+        "coop_max_err": 0.0
+      },
+      "8192": {
+        "cpu_8a720_ms": 2.875,
+        "gpu_full_ms": 12.753,
+        "coop_50_50_ms": 7.367,
+        "gpu_speedup_vs_cpu": 0.225,
+        "coop_speedup_vs_cpu": 0.39,
+        "gpu_max_err": 0.0,
+        "coop_max_err": 0.0
+      },
+      "16384": {
+        "cpu_8a720_ms": 6.081,
+        "gpu_full_ms": 24.829,
+        "coop_50_50_ms": 13.022,
+        "gpu_speedup_vs_cpu": 0.245,
+        "coop_speedup_vs_cpu": 0.467,
+        "gpu_max_err": 0.0,
+        "coop_max_err": 0.0
+      },
+      "32768": {
+        "cpu_8a720_ms": 12.649,
+        "gpu_full_ms": 46.106,
+        "coop_50_50_ms": 25.375,
+        "gpu_speedup_vs_cpu": 0.274,
+        "coop_speedup_vs_cpu": 0.498,
+        "gpu_max_err": 0.0,
+        "coop_max_err": 0.0
+      }
+    },
+    "q8_0": {
+      "2048": {
+        "cpu_8a720_ms": 0.742,
+        "gpu_full_ms": 5.217,
+        "coop_50_50_ms": 4.671,
+        "gpu_speedup_vs_cpu": 0.142,
+        "coop_speedup_vs_cpu": 0.159,
+        "gpu_max_err": 9e-05,
+        "coop_max_err": 7e-05
+      },
+      "4096": {
+        "cpu_8a720_ms": 1.471,
+        "gpu_full_ms": 7.526,
+        "coop_50_50_ms": 5.37,
+        "gpu_speedup_vs_cpu": 0.195,
+        "coop_speedup_vs_cpu": 0.274,
+        "gpu_max_err": 7e-05,
+        "coop_max_err": 6e-05
+      },
+      "8192": {
+        "cpu_8a720_ms": 2.941,
+        "gpu_full_ms": 14.598,
+        "coop_50_50_ms": 7.617,
+        "gpu_speedup_vs_cpu": 0.201,
+        "coop_speedup_vs_cpu": 0.386,
+        "gpu_max_err": 6e-05,
+        "coop_max_err": 6e-05
+      },
+      "16384": {
+        "cpu_8a720_ms": 6.2,
+        "gpu_full_ms": 26.501,
+        "coop_50_50_ms": 14.904,
+        "gpu_speedup_vs_cpu": 0.234,
+        "coop_speedup_vs_cpu": 0.416,
+        "gpu_max_err": 3e-05,
+        "coop_max_err": 3e-05
+      },
+      "32768": {
+        "cpu_8a720_ms": 12.392,
+        "gpu_full_ms": 48.196,
+        "coop_50_50_ms": 27.009,
+        "gpu_speedup_vs_cpu": 0.257,
+        "coop_speedup_vs_cpu": 0.459,
+        "gpu_max_err": 3e-05,
+        "coop_max_err": 3e-05
+      }
+    }
+  },
+  "shared_expert": {
+    "1": {
+      "gpu_shared_ms": 0.477,
+      "rel_l2_err": 0.01399,
+      "tok_per_s": 2098.1
+    },
+    "4": {
+      "gpu_shared_ms": 0.62,
+      "rel_l2_err": 0.01422,
+      "tok_per_s": 6449.1
+    },
+    "12": {
+      "gpu_shared_ms": 1.551,
+      "rel_l2_err": 0.01488,
+      "tok_per_s": 7735.5
+    },
+    "24": {
+      "gpu_shared_ms": 2.9,
+      "rel_l2_err": 0.01526,
+      "tok_per_s": 8275.1
+    },
+    "48": {
+      "gpu_shared_ms": 5.461,
+      "rel_l2_err": 0.0152,
+      "tok_per_s": 8789.5
+    }
+  }
+}

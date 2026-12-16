@@ -1,0 +1,90 @@
+{
+  "timestamp": "2026-12-13T21:28:00-06:00",
+  "board": "Orange Pi 6 Plus (orange-pi-6-plus, CIX P1 / CD8180, perf_mode.sh on)",
+  "litert_lm_version": "0.20.1",
+  "model_cpu": "litert-community/gemma-4-E2B-it-litert-lm/gemma-4-E2B-it.litertlm (2/4/8-bit mixed quant)",
+  "model_gpu": "litert-community/gemma-4-E2B-it-litert-lm/gemma-4-E2B-it-gpu.litertlm",
+  "core_topology": {
+    "a720_2.6ghz": [0, 11],
+    "a720_2.5ghz": [9, 10],
+    "a720_2.3ghz": [5, 6],
+    "a720_2.2ghz": [7, 8],
+    "a520_1.8ghz": [1, 2, 3, 4]
+  },
+  "cli_benchmark_runs3": {
+    "cpu_4t_fastest_a720_p1024_spec_off": {
+      "cpus": "0,9,10,11",
+      "prefill_tps": 207.88,
+      "decode_tps": 21.35,
+      "ttft_s": 4.9727
+    },
+    "cpu_7t_ynnpack_p256_spec_off": {
+      "cpus": "0,5,6,7,9,10,11",
+      "prefill_tps": 483.28,
+      "decode_tps": 27.2,
+      "ttft_s": 0.5665
+    },
+    "cpu_7t_ynnpack_p1024_spec_off": {
+      "cpus": "0,5,6,7,9,10,11",
+      "prefill_tps": 549.28,
+      "decode_tps": 25.59,
+      "ttft_s": 1.9034
+    },
+    "cpu_7t_ynnpack_p256_spec_on_synthetic": {
+      "cpus": "0,5,6,7,9,10,11",
+      "prefill_tps": 478.89,
+      "decode_tps": 16.07,
+      "ttft_s": 0.597
+    },
+    "cpu_7t_ynnpack_p1024_spec_on_synthetic": {
+      "cpus": "0,5,6,7,9,10,11",
+      "prefill_tps": 549.81,
+      "decode_tps": 15.2,
+      "ttft_s": 1.9283
+    },
+    "cpu_8t_ynnpack_p256_spec_off": {
+      "cpus": "0,5-11",
+      "prefill_tps": 509.04,
+      "decode_tps": 26.98,
+      "ttft_s": 0.54
+    },
+    "cpu_8t_ynnpack_p256_spec_on_synthetic": {
+      "cpus": "0,5-11",
+      "prefill_tps": 507.2,
+      "decode_tps": 16.62,
+      "ttft_s": 0.5649
+    },
+    "cpu_8t_ynnpack_p1024_spec_on_synthetic": {
+      "cpus": "0,5-11",
+      "prefill_tps": 590.56,
+      "decode_tps": 15.71,
+      "ttft_s": 1.7976
+    },
+    "gpu_mali_g720_panvk": {
+      "status": "FAILED",
+      "error": "VK_ERROR_DEVICE_LOST / RuntimeError: ABORTED (10): The timeout was reached while processing input"
+    }
+  },
+  "real_text_python_api_7t_ynnpack_128tok": {
+    "spec_off": {
+      "fib_tps": 30.87,
+      "sky_tps": 30.99,
+      "math_tps": 30.75,
+      "gmean_tps": 30.87
+    },
+    "spec_on_mtp": {
+      "fib_tps": 46.68,
+      "sky_tps": 37.62,
+      "math_tps": 49.17,
+      "gmean_tps": 44.2,
+      "mtp_accept_rate": 0.4948
+    },
+    "spec_adaptive": {
+      "fib_tps": 45.95,
+      "sky_tps": 37.86,
+      "math_tps": 48.91,
+      "gmean_tps": 43.98,
+      "mtp_accept_rate": 0.5022
+    }
+  }
+}

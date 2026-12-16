@@ -1,0 +1,647 @@
+{
+  "tripi_version": "4.4.0",
+  "ctx_len": 131072,
+  "samples_per_task": 100,
+  "base_seed": 987654321,
+  "max_recall_tokens": 768,
+  "neighbor_tokens": 48,
+  "evaluation_mode": "blind_a520_retrieval_only_coverage_no_llm",
+  "tasks": {
+    "niah_single_1": {
+      "samples": 100,
+      "elapsed_s": 55.5,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 537.2,
+      "avg_query_b_ms": 7.29,
+      "p95_query_b_ms": 8.15,
+      "avg_query_c_ms": 7.29,
+      "avg_tokens_b": 73.8,
+      "avg_tokens_c": 73.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_2": {
+      "samples": 100,
+      "elapsed_s": 99.7,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 859.0,
+      "avg_query_b_ms": 65.73,
+      "p95_query_b_ms": 82.34,
+      "avg_query_c_ms": 65.73,
+      "avg_tokens_b": 674.7,
+      "avg_tokens_c": 674.7,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_3": {
+      "samples": 100,
+      "elapsed_s": 97.7,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 861.0,
+      "avg_query_b_ms": 54.8,
+      "p95_query_b_ms": 70.32,
+      "avg_query_c_ms": 54.8,
+      "avg_tokens_b": 461.6,
+      "avg_tokens_c": 461.6,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_1": {
+      "samples": 100,
+      "elapsed_s": 100.1,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 867.1,
+      "avg_query_b_ms": 63.1,
+      "p95_query_b_ms": 82.92,
+      "avg_query_c_ms": 63.1,
+      "avg_tokens_b": 667.4,
+      "avg_tokens_c": 667.4,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_2": {
+      "samples": 100,
+      "elapsed_s": 122.6,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 621.8,
+      "avg_query_b_ms": 67.45,
+      "p95_query_b_ms": 89.79,
+      "avg_query_c_ms": 67.45,
+      "avg_tokens_b": 687.1,
+      "avg_tokens_c": 687.1,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_3": {
+      "samples": 100,
+      "elapsed_s": 84.0,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 581.4,
+      "avg_query_b_ms": 49.22,
+      "p95_query_b_ms": 56.79,
+      "avg_query_c_ms": 49.22,
+      "avg_tokens_b": 713.1,
+      "avg_tokens_c": 713.1,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multivalue": {
+      "samples": 100,
+      "elapsed_s": 101.5,
+      "track_b_coverage_pct": 99.5,
+      "track_b_all_match_pct": 98.0,
+      "track_c_coverage_pct": 99.5,
+      "track_c_all_match_pct": 98.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 873.3,
+      "avg_query_b_ms": 66.62,
+      "p95_query_b_ms": 83.28,
+      "avg_query_c_ms": 66.62,
+      "avg_tokens_b": 712.8,
+      "avg_tokens_c": 712.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 73,
+          "question": "What are all the special magic numbers for hazel-monolith mentioned in the provided text?",
+          "expected": [
+            "7626600",
+            "3922340",
+            "8383286",
+            "4996622"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "no_new_evidence",
+          "spans": 5,
+          "tokens": 547,
+          "bridges": [
+            "Combina",
+            "Microsof",
+            "Trev"
+          ]
+        },
+        {
+          "sample_idx": 78,
+          "question": "What are all the special magic numbers for arctic-ravine mentioned in the provided text?",
+          "expected": [
+            "2795139",
+            "5313242",
+            "2192929",
+            "2852383"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "spans": 7,
+          "tokens": 754,
+          "bridges": [
+            "2795139",
+            "RFS",
+            "SDK",
+            "IBM",
+            "Apple",
+            "Apple's"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 73,
+          "question": "What are all the special magic numbers for hazel-monolith mentioned in the provided text?",
+          "expected": [
+            "7626600",
+            "3922340",
+            "8383286",
+            "4996622"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 78,
+          "question": "What are all the special magic numbers for arctic-ravine mentioned in the provided text?",
+          "expected": [
+            "2795139",
+            "5313242",
+            "2192929",
+            "2852383"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "niah_multiquery": {
+      "samples": 100,
+      "elapsed_s": 98.7,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 871.3,
+      "avg_query_b_ms": 53.81,
+      "p95_query_b_ms": 80.14,
+      "avg_query_c_ms": 53.81,
+      "avg_tokens_b": 623.2,
+      "avg_tokens_c": 623.2,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "vt": {
+      "samples": 100,
+      "elapsed_s": 58.0,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 548.1,
+      "avg_query_b_ms": 13.87,
+      "p95_query_b_ms": 14.75,
+      "avg_query_c_ms": 13.87,
+      "avg_tokens_b": 255.4,
+      "avg_tokens_c": 255.4,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "cwe": {
+      "samples": 100,
+      "elapsed_s": 381.6,
+      "track_b_coverage_pct": 0.8,
+      "track_b_all_match_pct": 0.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 100.0,
+      "avg_ingest_ms": 644.0,
+      "avg_query_b_ms": 26.69,
+      "p95_query_b_ms": 30.21,
+      "avg_query_c_ms": 16.98,
+      "avg_tokens_b": 174.5,
+      "avg_tokens_c": 134.9,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "barnett",
+            "natali",
+            "strathy",
+            "medianews",
+            "campaner"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 3,
+          "tokens": 174,
+          "bridges": [
+            "10011",
+            "10061",
+            "10190",
+            "10010",
+            "10012",
+            "10060"
+          ]
+        },
+        {
+          "sample_idx": 1,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "luxemburg",
+            "representing",
+            "tubby",
+            "hochrhein",
+            "segundo"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 2,
+          "tokens": 168,
+          "bridges": [
+            "10009",
+            "10016",
+            "10031",
+            "10008",
+            "10010",
+            "10015"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "bhutto",
+            "mitzvah",
+            "qarmatians",
+            "julieanne",
+            "miley"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 2,
+          "tokens": 165,
+          "bridges": [
+            "10133",
+            "10148",
+            "10191",
+            "10132",
+            "10134",
+            "10147"
+          ]
+        }
+      ],
+      "sample_failures_c": []
+    },
+    "fwe": {
+      "samples": 100,
+      "elapsed_s": 239.9,
+      "track_b_coverage_pct": 0.67,
+      "track_b_all_match_pct": 0.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 100.0,
+      "avg_ingest_ms": 559.6,
+      "avg_query_b_ms": 6.52,
+      "p95_query_b_ms": 6.74,
+      "avg_query_c_ms": 2.96,
+      "avg_tokens_b": 42.3,
+      "avg_tokens_c": 82.9,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "cqlldy",
+            "wlvhjt",
+            "qpqinh"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        },
+        {
+          "sample_idx": 1,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "dbtnhb",
+            "inthsp",
+            "nqmwnm"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        },
+        {
+          "sample_idx": 2,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "lcvufp",
+            "tuggbj",
+            "pklxrn"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        }
+      ],
+      "sample_failures_c": []
+    },
+    "qa_1": {
+      "samples": 100,
+      "elapsed_s": 106.2,
+      "track_b_coverage_pct": 39.0,
+      "track_b_all_match_pct": 39.0,
+      "track_c_coverage_pct": 39.0,
+      "track_c_all_match_pct": 39.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 885.0,
+      "avg_query_b_ms": 82.99,
+      "p95_query_b_ms": 111.0,
+      "avg_query_c_ms": 82.99,
+      "avg_tokens_b": 701.8,
+      "avg_tokens_c": 701.8,
+      "extra_metrics_b_pct": {
+        "answer_only_score": 44.0,
+        "gold_doc_score": 44.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 2,
+          "question": "What institution does Robert Barro hail from?",
+          "expected": [
+            "Harvard"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 5,
+          "tokens": 719,
+          "bridges": [
+            "East-Central Europe",
+            "Ren\u00e9-Robert Cavelier",
+            "Shing-Tung Yau",
+            "BPO",
+            "ITO",
+            "Shing-Tung"
+          ]
+        },
+        {
+          "sample_idx": 5,
+          "question": "A specific algorithm demonstrating T(n) represents what measure of time complexity?",
+          "expected": [
+            "upper and lower bounds",
+            "upper bound"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 8,
+          "tokens": 748,
+          "bridges": [
+            "RSA",
+            "co-UP",
+            "n-bit",
+            "Public-Private Partnering",
+            "Public-Private",
+            "thirty-one"
+          ]
+        },
+        {
+          "sample_idx": 7,
+          "question": "What type of amendments might members opposed to a bill put on the table?",
+          "expected": [
+            "\"wrecking amendments\"",
+            "wrecking"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 8,
+          "tokens": 694,
+          "bridges": [
+            "Airdrie-Bathgate Rail Link",
+            "cnidaria-eating",
+            "4-week",
+            "CFCL",
+            "NSW",
+            "Bakersfield-Stockton"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 2,
+          "question": "What institution does Robert Barro hail from?",
+          "expected": [
+            "Harvard"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 5,
+          "question": "A specific algorithm demonstrating T(n) represents what measure of time complexity?",
+          "expected": [
+            "upper and lower bounds",
+            "upper bound"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 7,
+          "question": "What type of amendments might members opposed to a bill put on the table?",
+          "expected": [
+            "\"wrecking amendments\"",
+            "wrecking"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "qa_2": {
+      "samples": 100,
+      "elapsed_s": 168.2,
+      "track_b_coverage_pct": 78.5,
+      "track_b_all_match_pct": 65.0,
+      "track_c_coverage_pct": 78.5,
+      "track_c_all_match_pct": 65.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 892.0,
+      "avg_query_b_ms": 83.86,
+      "p95_query_b_ms": 111.7,
+      "avg_query_c_ms": 83.86,
+      "avg_tokens_b": 724.2,
+      "avg_tokens_c": 724.2,
+      "extra_metrics_b_pct": {
+        "all_gold_docs_score": 65.0,
+        "answer_only_score": 45.0,
+        "all_docs_and_answer_score": 35.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 2,
+          "question": "In which city is the parent company of Sterlite Industries headquartered?",
+          "expected": [
+            "London"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 7,
+          "tokens": 712,
+          "bridges": [
+            "Life-Like Products",
+            "South Korea-based",
+            "Taiwan-made Subaru",
+            "Hanna-Barbera Productions",
+            "Kim Ki-bum",
+            "Minneapolis-based General Mills"
+          ]
+        },
+        {
+          "sample_idx": 3,
+          "question": "Sum 41 and Passion Pit have what in common?",
+          "expected": [
+            "Passion Pit is an American indietronica band"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 6,
+          "tokens": 692,
+          "bridges": [
+            "Michael Angelakos",
+            "10-year",
+            "co-lead",
+            "MSNBC",
+            "500-metre",
+            "Pac-10"
+          ]
+        },
+        {
+          "sample_idx": 6,
+          "question": "E! Hollywood Hold'em was hosted by a poker player of what nationality?",
+          "expected": [
+            "Irish"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 6,
+          "tokens": 718,
+          "bridges": [
+            "No-Limit Hold\u2019em",
+            "No-Limit Hold\u2019em Shoot-out",
+            "Stephen Au-Yeung",
+            "No-Limit Hold'em Event",
+            "10-game",
+            "224-player"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 2,
+          "question": "In which city is the parent company of Sterlite Industries headquartered?",
+          "expected": [
+            "London"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 3,
+          "question": "Sum 41 and Passion Pit have what in common?",
+          "expected": [
+            "Passion Pit is an American indietronica band"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 6,
+          "question": "E! Hollywood Hold'em was hosted by a poker player of what nationality?",
+          "expected": [
+            "Irish"
+          ],
+          "hits": 0,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    }
+  },
+  "summary": {
+    "total_tasks": 13,
+    "total_samples": 1300,
+    "total_elapsed_s": 1713.8,
+    "macro_track_b_coverage_pct": 78.34,
+    "macro_track_b_all_match_pct": 77.08,
+    "macro_track_c_coverage_pct": 93.62,
+    "macro_track_c_all_match_pct": 92.46
+  }
+}

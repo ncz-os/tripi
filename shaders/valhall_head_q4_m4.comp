@@ -1,0 +1,63 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// TriPi CIX P1 Engine: Valhall-native M<=4 Q4_g32 affine (exact Q4_K) LM-Head GEMM + fused subgroup-16 argmax.
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf { uvec4 wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf { f16vec2 ws[]; };
+layout(std430, binding = 2) readonly buffer XqBuf { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer XsBuf { vec2 xs[]; };
+layout(std430, binding = 4) writeonly buffer OutMax { float out_val[]; };
+layout(std430, binding = 5) writeonly buffer OutId  { uint  out_id[]; };
+
+layout(push_constant) uniform PC {
+    uint N_stride;
+    uint K;
+    uint row_off;
+    uint M;
+    uint slice_off;
+    uint slice_N;
+};
+
+#define DOT8(w0, w1, x0, x1) \
+    (dotPacked4x8EXT(w0.x, x0.x) + dotPacked4x8EXT(w0.y, x0.y) + \
+     dotPacked4x8EXT(w0.z, x0.z) + dotPacked4x8EXT(w0.w, x0.w) + \
+     dotPacked4x8EXT(w1.x, x1.x) + dotPacked4x8EXT(w1.y, x1.y) + \
+     dotPacked4x8EXT(w1.z, x1.z) + dotPacked4x8EXT(w1.w, x1.w))
+
+void main() {
+    uint local_row = gl_GlobalInvocationID.x;
+    uint n_blks = K >> 5;
+    uint row_v4 = K >> 4;
+    float a0=-3.4e38, a1=-3.4e38, a2=-3.4e38, a3=-3.4e38;
+
+    if (local_row < slice_N) {
+        uint w_row = slice_off + local_row;
+        a0=0.0; a1=0.0; a2=0.0; a3=0.0;
+        for (uint blk = 0u; blk < n_blks; blk++) {
+            uint vi = blk * 2u;
+            uvec4 wp = wq[blk * N_stride + w_row];
+            ivec4 w0 = ivec4(wp & uvec4(0x0F0F0F0Fu));
+            ivec4 w1 = ivec4((wp >> 4u) & uvec4(0x0F0F0F0Fu));
+            vec2 ab = vec2(ws[blk * N_stride + w_row]);
+            vec2 s0 = xs[0u*n_blks+blk]; a0 += float(DOT8(w0, w1, xq[0u*row_v4+vi], xq[0u*row_v4+vi+1u])) * (ab.x * s0.x) + ab.y * s0.y;
+            vec2 s1 = xs[1u*n_blks+blk]; a1 += float(DOT8(w0, w1, xq[1u*row_v4+vi], xq[1u*row_v4+vi+1u])) * (ab.x * s1.x) + ab.y * s1.y;
+            vec2 s2 = xs[2u*n_blks+blk]; a2 += float(DOT8(w0, w1, xq[2u*row_v4+vi], xq[2u*row_v4+vi+1u])) * (ab.x * s2.x) + ab.y * s2.y;
+            vec2 s3 = xs[3u*n_blks+blk]; a3 += float(DOT8(w0, w1, xq[3u*row_v4+vi], xq[3u*row_v4+vi+1u])) * (ab.x * s3.x) + ab.y * s3.y;
+        }
+    }
+
+    uint n_sg = gl_NumWorkGroups.x * 8u;
+    uint sg_idx = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    #define RED(m_idx, val) if (m_idx < M) { \
+        float sm = subgroupMax(val); \
+        uint w = subgroupBallotFindLSB(subgroupBallot(val == sm)); \
+        if (gl_SubgroupInvocationID == w) { out_val[m_idx * n_sg + sg_idx] = sm; out_id[m_idx * n_sg + sg_idx] = row_off + local_row; } \
+    }
+    RED(0u, a0) RED(1u, a1) RED(2u, a2) RED(3u, a3)
+}

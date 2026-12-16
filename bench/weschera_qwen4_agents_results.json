@@ -1,0 +1,86 @@
+{
+  "benchmark": "github.com/Weschera/qwen4-mac-agents (bench.py --generic, unmodified)",
+  "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+  "hardware": "Orange Pi 6 Plus (CIX P1 / Sky1 CD8180, 32 GB)",
+  "tripi_config": {
+    "backend": "3-way-hetero(split_e=128) + continuous batching (max_batch=4, coalesce=15ms) + NVMe streaming PLE + 8-slot prefix cache + 4 live decode slots (KV+QSA+GDN+Conv+PLE+MTP) + batched MTP blk.40 + lossless structured-output speculation",
+    "npu_min_n": 256,
+    "max_batch": 4,
+    "coalesce_ms": 15.0,
+    "mtp_k": 2
+  },
+  "wall_s": 47.49,
+  "counts": [
+    12,
+    12
+  ],
+  "expected": 24,
+  "accuracy": "24/24",
+  "speedup_vs_serialized": 1.12,
+  "health": {
+    "status": "ok",
+    "model": "tripi-qwen4",
+    "backend": "3-way-hetero(split_e=128)",
+    "max_batch": 4,
+    "rss_gb": 13.88,
+    "hwm_gb": 13.88,
+    "total_requests": 25,
+    "total_prompt_tokens": 11130,
+    "total_reused_tokens": 8700,
+    "reuse_pct": 78.2,
+    "batched_verify_steps": 31,
+    "avg_verify_batch": 1.87,
+    "batched_prefill_calls": 13,
+    "avg_prefill_batch": 1.92,
+    "active_slots": {
+      "0": {
+        "key": "sys:163:5423",
+        "n_pos": 163
+      },
+      "1": {
+        "key": "sess:alpha:t1",
+        "n_pos": 823
+      },
+      "2": {
+        "key": "sess:beta:t1",
+        "n_pos": 831
+      },
+      "3": {
+        "key": "sess:alpha:t0",
+        "n_pos": 740
+      },
+      "4": {
+        "key": "sess:beta:t0",
+        "n_pos": 749
+      }
+    }
+  },
+  "serialized_baseline": {
+    "wall_s": 53.17,
+    "accuracy": "24/24",
+    "reuse_pct": 76.7,
+    "hwm_gb": 13.425
+  },
+  "reference_mac_results": {
+    "m4_mac_mini_24gb_mlx_exl3": {
+      "wall_s": 33.42,
+      "accuracy": "24/24",
+      "note": "Weschera README (2.65bpw EXL3 + disk Engram)"
+    },
+    "m4_max_128gb_mlx_exl3": {
+      "wall_s": 9.77,
+      "accuracy": "24/24",
+      "peak_gib": 18.39
+    },
+    "m4_max_128gb_mlx_serve": {
+      "wall_s": 9.27,
+      "accuracy": "24/24",
+      "peak_gib": 37.16
+    },
+    "m4_max_128gb_omlx": {
+      "wall_s": 7.8,
+      "accuracy": "24/24",
+      "peak_gib": 36.98
+    }
+  }
+}

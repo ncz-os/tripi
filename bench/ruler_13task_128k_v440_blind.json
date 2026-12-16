@@ -1,0 +1,986 @@
+{
+  "tripi_version": "4.4.0",
+  "ctx_len": 131072,
+  "samples_per_task": 100,
+  "base_seed": 20261215,
+  "max_recall_tokens": 768,
+  "neighbor_tokens": 48,
+  "evaluation_mode": "blind_a520_retrieval_only_coverage_no_llm",
+  "tasks": {
+    "niah_single_1": {
+      "samples": 100,
+      "elapsed_s": 55.6,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 539.6,
+      "avg_query_b_ms": 6.15,
+      "p95_query_b_ms": 6.59,
+      "avg_query_c_ms": 6.15,
+      "avg_tokens_b": 74.0,
+      "avg_tokens_c": 74.0,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_2": {
+      "samples": 100,
+      "elapsed_s": 93.0,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 854.5,
+      "avg_query_b_ms": 35.09,
+      "p95_query_b_ms": 46.84,
+      "avg_query_c_ms": 35.09,
+      "avg_tokens_b": 448.2,
+      "avg_tokens_c": 448.2,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_single_3": {
+      "samples": 100,
+      "elapsed_s": 93.0,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 860.4,
+      "avg_query_b_ms": 32.11,
+      "p95_query_b_ms": 45.23,
+      "avg_query_c_ms": 32.11,
+      "avg_tokens_b": 399.4,
+      "avg_tokens_c": 399.4,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_1": {
+      "samples": 100,
+      "elapsed_s": 93.6,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 860.7,
+      "avg_query_b_ms": 34.95,
+      "p95_query_b_ms": 48.75,
+      "avg_query_c_ms": 34.95,
+      "avg_tokens_b": 532.8,
+      "avg_tokens_c": 532.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multikey_2": {
+      "samples": 100,
+      "elapsed_s": 112.9,
+      "track_b_coverage_pct": 40.0,
+      "track_b_all_match_pct": 40.0,
+      "track_c_coverage_pct": 40.0,
+      "track_c_all_match_pct": 40.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 594.0,
+      "avg_query_b_ms": 35.8,
+      "p95_query_b_ms": 40.8,
+      "avg_query_c_ms": 35.8,
+      "avg_tokens_b": 702.3,
+      "avg_tokens_c": 702.3,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "What is the special magic number for jade-island mentioned in the provided text?",
+          "expected": [
+            "4069233"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 3,
+          "tokens": 703,
+          "bridges": [
+            "1294847",
+            "2445315",
+            "2673016",
+            "6024032",
+            "1010053",
+            "1231617"
+          ]
+        },
+        {
+          "sample_idx": 1,
+          "question": "What is the special magic number for cobalt-monolith mentioned in the provided text?",
+          "expected": [
+            "6921499"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 5,
+          "tokens": 741,
+          "bridges": [
+            "1851076",
+            "1872878",
+            "2742488",
+            "4254707",
+            "1210246",
+            "1626354"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "What is the special magic number for azure-river mentioned in the provided text?",
+          "expected": [
+            "2050840"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "spans": 5,
+          "tokens": 744,
+          "bridges": [
+            "2255653",
+            "2887866",
+            "3405839",
+            "5640196",
+            "8024020",
+            "1180109"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 0,
+          "question": "What is the special magic number for jade-island mentioned in the provided text?",
+          "expected": [
+            "4069233"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 1,
+          "question": "What is the special magic number for cobalt-monolith mentioned in the provided text?",
+          "expected": [
+            "6921499"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 2,
+          "question": "What is the special magic number for azure-river mentioned in the provided text?",
+          "expected": [
+            "2050840"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        }
+      ]
+    },
+    "niah_multikey_3": {
+      "samples": 100,
+      "elapsed_s": 76.5,
+      "track_b_coverage_pct": 55.0,
+      "track_b_all_match_pct": 55.0,
+      "track_c_coverage_pct": 55.0,
+      "track_c_all_match_pct": 55.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 547.8,
+      "avg_query_b_ms": 30.64,
+      "p95_query_b_ms": 35.08,
+      "avg_query_c_ms": 30.64,
+      "avg_tokens_b": 685.8,
+      "avg_tokens_c": 685.8,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 3,
+          "question": "What is the special magic uuid for 8c647052-0e7f-436a-b8d6-06bb1e81f4fa mentioned in the provided text?",
+          "expected": [
+            "731b2d2b-86e8-42e6-bd03-19247ef5067d"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 2,
+          "tokens": 663,
+          "bridges": [
+            "a123d352-ce47-4e75-bdba-02896c925718",
+            "a9299cb4-8865-4fe1-8126-d0f604b77cec",
+            "aa72-4f68-a18e-93dc53089617",
+            "a9587cd-32f2-4fde-959f-f315a5c584ce",
+            "aca01820-b778-445e-8411-b577be37c8eb",
+            "b30a-d5fb4977248b"
+          ]
+        },
+        {
+          "sample_idx": 6,
+          "question": "What is the special magic uuid for 46fd9b62-2ed2-4196-8891-595f0820d7e4 mentioned in the provided text?",
+          "expected": [
+            "cee3d698-59d5-4d2b-b535-a515b02c9abf"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 3,
+          "tokens": 751,
+          "bridges": [
+            "a181760f-b59f-4cdc-a32d-a262fb9abf6e",
+            "b2f817a3-32a2-4d69-bea4-8e11f74dcdc9",
+            "be17cf21-5200-4faa-8d9e-14a8d0e617a5",
+            "ad3578df-4b19-4473-bf55-07a4ad0d8779",
+            "ad9d-90f0d8bbaa94",
+            "c94a-4490-97e9-9df3df3cf70b"
+          ]
+        },
+        {
+          "sample_idx": 8,
+          "question": "What is the special magic uuid for d1eceb4e-5bb0-4eea-9b21-d855fe52cca8 mentioned in the provided text?",
+          "expected": [
+            "74f345ae-b90e-4232-895c-47241a060d08"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 3,
+          "tokens": 689,
+          "bridges": [
+            "aaef3037-9109-4b28-b862-dcf880a2",
+            "a79bc9e0-2060-4c2a-823a-f631866fd1d2",
+            "af48-7ea32002c39b",
+            "a346-4bf1-9244-1dbac2d49863",
+            "a95b6373-fbcb-4629-a39f-8d68c889c4e5",
+            "b0e54f87-3d64-4eee-af12-3183af4cd20b"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 3,
+          "question": "What is the special magic uuid for 8c647052-0e7f-436a-b8d6-06bb1e81f4fa mentioned in the provided text?",
+          "expected": [
+            "731b2d2b-86e8-42e6-bd03-19247ef5067d"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 6,
+          "question": "What is the special magic uuid for 46fd9b62-2ed2-4196-8891-595f0820d7e4 mentioned in the provided text?",
+          "expected": [
+            "cee3d698-59d5-4d2b-b535-a515b02c9abf"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 8,
+          "question": "What is the special magic uuid for d1eceb4e-5bb0-4eea-9b21-d855fe52cca8 mentioned in the provided text?",
+          "expected": [
+            "74f345ae-b90e-4232-895c-47241a060d08"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "niah_multivalue": {
+      "samples": 100,
+      "elapsed_s": 93.2,
+      "track_b_coverage_pct": 100.0,
+      "track_b_all_match_pct": 100.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 858.8,
+      "avg_query_b_ms": 33.91,
+      "p95_query_b_ms": 45.32,
+      "avg_query_c_ms": 33.91,
+      "avg_tokens_b": 606.5,
+      "avg_tokens_c": 606.5,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [],
+      "sample_failures_c": []
+    },
+    "niah_multiquery": {
+      "samples": 100,
+      "elapsed_s": 95.1,
+      "track_b_coverage_pct": 99.5,
+      "track_b_all_match_pct": 98.0,
+      "track_c_coverage_pct": 99.5,
+      "track_c_all_match_pct": 98.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 865.2,
+      "avg_query_b_ms": 39.86,
+      "p95_query_b_ms": 49.74,
+      "avg_query_c_ms": 39.86,
+      "avg_tokens_b": 624.0,
+      "avg_tokens_c": 624.0,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 7,
+          "question": "What are all the special magic numbers for golden-fountain, winter-mill, arctic-glade, and autumn-grove mentioned in the provided text?",
+          "expected": [
+            "8698977",
+            "2393230",
+            "6968029",
+            "7746027"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "spans": 5,
+          "tokens": 725,
+          "bridges": [
+            "LLC",
+            "All-ConsumingThat",
+            "Austin",
+            "Oregon",
+            "Texas",
+            "6968029"
+          ]
+        },
+        {
+          "sample_idx": 38,
+          "question": "What are all the special magic numbers for sable-dune, polar-bridge, scarlet-valley, and distant-pillar mentioned in the provided text?",
+          "expected": [
+            "5332710",
+            "9338269",
+            "7127791",
+            "2122730"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "spans": 6,
+          "tokens": 637,
+          "bridges": [
+            "9338269",
+            "MSFT",
+            "SCO",
+            "Adaptive Path",
+            "Jeff Weiner",
+            "7127791"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 7,
+          "question": "What are all the special magic numbers for golden-fountain, winter-mill, arctic-glade, and autumn-grove mentioned in the provided text?",
+          "expected": [
+            "8698977",
+            "2393230",
+            "6968029",
+            "7746027"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 38,
+          "question": "What are all the special magic numbers for sable-dune, polar-bridge, scarlet-valley, and distant-pillar mentioned in the provided text?",
+          "expected": [
+            "5332710",
+            "9338269",
+            "7127791",
+            "2122730"
+          ],
+          "hits": 3,
+          "total": 4,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "vt": {
+      "samples": 100,
+      "elapsed_s": 57.2,
+      "track_b_coverage_pct": 81.0,
+      "track_b_all_match_pct": 5.0,
+      "track_c_coverage_pct": 81.0,
+      "track_c_all_match_pct": 5.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 547.8,
+      "avg_query_b_ms": 10.01,
+      "p95_query_b_ms": 11.15,
+      "avg_query_c_ms": 10.01,
+      "avg_tokens_b": 111.5,
+      "avg_tokens_c": 111.5,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "Find all variables that are assigned the value 32721 in the text above.",
+          "expected": [
+            "WBALO",
+            "JYOGA",
+            "ORWWB",
+            "FOWBT",
+            "DJWXN"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "spans": 4,
+          "tokens": 109,
+          "bridges": [
+            "WBALO",
+            "JYOGA",
+            "ORWWB"
+          ]
+        },
+        {
+          "sample_idx": 1,
+          "question": "Find all variables that are assigned the value 96581 in the text above.",
+          "expected": [
+            "TNNRL",
+            "VQJYQ",
+            "KIAYY",
+            "GVMPR",
+            "BSCOU"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "spans": 4,
+          "tokens": 111,
+          "bridges": [
+            "TNNRL",
+            "VQJYQ",
+            "KIAYY"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "Find all variables that are assigned the value 64695 in the text above.",
+          "expected": [
+            "NHTIC",
+            "HWHFB",
+            "CYDPT",
+            "KYLVI",
+            "XIQDX"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "spans": 4,
+          "tokens": 109,
+          "bridges": [
+            "NHTIC",
+            "HWHFB",
+            "CYDPT"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 0,
+          "question": "Find all variables that are assigned the value 32721 in the text above.",
+          "expected": [
+            "WBALO",
+            "JYOGA",
+            "ORWWB",
+            "FOWBT",
+            "DJWXN"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 1,
+          "question": "Find all variables that are assigned the value 96581 in the text above.",
+          "expected": [
+            "TNNRL",
+            "VQJYQ",
+            "KIAYY",
+            "GVMPR",
+            "BSCOU"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 2,
+          "question": "Find all variables that are assigned the value 64695 in the text above.",
+          "expected": [
+            "NHTIC",
+            "HWHFB",
+            "CYDPT",
+            "KYLVI",
+            "XIQDX"
+          ],
+          "hits": 4,
+          "total": 5,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    },
+    "cwe": {
+      "samples": 100,
+      "elapsed_s": 381.2,
+      "track_b_coverage_pct": 2.0,
+      "track_b_all_match_pct": 0.0,
+      "track_c_coverage_pct": 100.0,
+      "track_c_all_match_pct": 100.0,
+      "stats_activated_pct": 100.0,
+      "avg_ingest_ms": 642.0,
+      "avg_query_b_ms": 26.72,
+      "p95_query_b_ms": 29.5,
+      "avg_query_c_ms": 17.68,
+      "avg_tokens_b": 242.6,
+      "avg_tokens_c": 135.2,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "fyodorovich",
+            "exhibition",
+            "athol",
+            "vishnu",
+            "concord"
+          ],
+          "hits": 2,
+          "total": 10,
+          "stop_reason": "completed",
+          "spans": 3,
+          "tokens": 277,
+          "bridges": [
+            "10060",
+            "10124",
+            "10252",
+            "10131",
+            "10041",
+            "10042"
+          ]
+        },
+        {
+          "sample_idx": 1,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "babai",
+            "dodging",
+            "morlet",
+            "narendra",
+            "drafts"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "no_new_evidence",
+          "spans": 4,
+          "tokens": 296,
+          "bridges": [
+            "10002",
+            "10173",
+            "10188",
+            "10009",
+            "10000",
+            "10001"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "What are the 10 most common words in the above list?",
+          "expected": [
+            "lancing",
+            "cullimore",
+            "possession",
+            "rejuvenation",
+            "collapsing"
+          ],
+          "hits": 0,
+          "total": 10,
+          "stop_reason": "completed",
+          "spans": 1,
+          "tokens": 252,
+          "bridges": [
+            "10027",
+            "10034",
+            "10041",
+            "10069",
+            "10015",
+            "10016"
+          ]
+        }
+      ],
+      "sample_failures_c": []
+    },
+    "fwe": {
+      "samples": 100,
+      "elapsed_s": 240.2,
+      "track_b_coverage_pct": 0.67,
+      "track_b_all_match_pct": 0.0,
+      "track_c_coverage_pct": 0.67,
+      "track_c_all_match_pct": 0.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 561.9,
+      "avg_query_b_ms": 6.1,
+      "p95_query_b_ms": 6.94,
+      "avg_query_c_ms": 6.1,
+      "avg_tokens_b": 42.3,
+      "avg_tokens_c": 42.3,
+      "extra_metrics_b_pct": {},
+      "sample_failures_b": [
+        {
+          "sample_idx": 0,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "jndpcx",
+            "cfvsdh",
+            "xhdhnu"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        },
+        {
+          "sample_idx": 1,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "fqkedr",
+            "xdkhft",
+            "syiaxz"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        },
+        {
+          "sample_idx": 2,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "nfrmjk",
+            "fzaegy",
+            "uimsxx"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "spans": 1,
+          "tokens": 42,
+          "bridges": []
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 0,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "jndpcx",
+            "cfvsdh",
+            "xhdhnu"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 1,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "fqkedr",
+            "xdkhft",
+            "syiaxz"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 2,
+          "question": "Do not provide any explanation. Please ignore the dots '....'. What are the three most frequently appeared words in the above coded text?",
+          "expected": [
+            "nfrmjk",
+            "fzaegy",
+            "uimsxx"
+          ],
+          "hits": 0,
+          "total": 3,
+          "stop_reason": "no_candidate_bridges",
+          "stats_activated": false
+        }
+      ]
+    },
+    "qa_1": {
+      "samples": 100,
+      "elapsed_s": 98.5,
+      "track_b_coverage_pct": 66.0,
+      "track_b_all_match_pct": 66.0,
+      "track_c_coverage_pct": 66.0,
+      "track_c_all_match_pct": 66.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 888.6,
+      "avg_query_b_ms": 43.77,
+      "p95_query_b_ms": 55.55,
+      "avg_query_c_ms": 43.77,
+      "avg_tokens_b": 588.7,
+      "avg_tokens_c": 588.7,
+      "extra_metrics_b_pct": {
+        "answer_only_score": 67.0,
+        "gold_doc_score": 72.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 2,
+          "question": "Why must one be excluded in order to preserve the uniqueness of the fundamental theorem?",
+          "expected": [
+            "because one can include arbitrarily many instances of 1 in any factorization",
+            "can include arbitrarily many instances of 1 in any factorization",
+            "one can include arbitrarily many instances of 1 in any factorization"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "spans": 1,
+          "tokens": 167,
+          "bridges": [
+            "Lisburn",
+            "COO",
+            "COOH",
+            "DMF",
+            "DMSO",
+            "THF"
+          ]
+        },
+        {
+          "sample_idx": 3,
+          "question": "What was an additional projected effect of the attempted reform?",
+          "expected": [
+            "this would have also produced a single constitutional document",
+            "would have also produced a single constitutional document"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "spans": 7,
+          "tokens": 710,
+          "bridges": [
+            "Andr",
+            "Financi",
+            "Jumi"
+          ]
+        },
+        {
+          "sample_idx": 5,
+          "question": "What religion did the French spread along with their imperialism?",
+          "expected": [
+            "Catholicism"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "spans": 8,
+          "tokens": 701,
+          "bridges": [
+            "Cond",
+            "Solim",
+            "Gallicans"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 2,
+          "question": "Why must one be excluded in order to preserve the uniqueness of the fundamental theorem?",
+          "expected": [
+            "because one can include arbitrarily many instances of 1 in any factorization",
+            "can include arbitrarily many instances of 1 in any factorization",
+            "one can include arbitrarily many instances of 1 in any factorization"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 3,
+          "question": "What was an additional projected effect of the attempted reform?",
+          "expected": [
+            "this would have also produced a single constitutional document",
+            "would have also produced a single constitutional document"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 5,
+          "question": "What religion did the French spread along with their imperialism?",
+          "expected": [
+            "Catholicism"
+          ],
+          "hits": 0,
+          "total": 1,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        }
+      ]
+    },
+    "qa_2": {
+      "samples": 100,
+      "elapsed_s": 160.7,
+      "track_b_coverage_pct": 75.5,
+      "track_b_all_match_pct": 61.0,
+      "track_c_coverage_pct": 75.5,
+      "track_c_all_match_pct": 61.0,
+      "stats_activated_pct": 0.0,
+      "avg_ingest_ms": 880.6,
+      "avg_query_b_ms": 52.91,
+      "p95_query_b_ms": 60.78,
+      "avg_query_c_ms": 52.91,
+      "avg_tokens_b": 642.9,
+      "avg_tokens_c": 642.9,
+      "extra_metrics_b_pct": {
+        "all_gold_docs_score": 61.0,
+        "answer_only_score": 52.0,
+        "all_docs_and_answer_score": 42.0
+      },
+      "sample_failures_b": [
+        {
+          "sample_idx": 1,
+          "question": "Are Steve Perry and Dennis Lyxz\u00e9n both members of the same band ?",
+          "expected": [
+            "no"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "no_new_evidence",
+          "spans": 7,
+          "tokens": 702,
+          "bridges": [
+            "Corado\nGast",
+            "David Sandstr",
+            "Dennis Lyxz",
+            "Primera Divisi",
+            "Sandstr",
+            "Schauerm"
+          ]
+        },
+        {
+          "sample_idx": 2,
+          "question": "What were the nicknames for the companion of Nuna?",
+          "expected": [
+            "white fox, polar fox, or snow fox"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 6,
+          "tokens": 723,
+          "bridges": [
+            "Coraz",
+            "Graub",
+            "self-deprecating",
+            "MMF",
+            "Accredited Exemplary",
+            "Amphitheatre"
+          ]
+        },
+        {
+          "sample_idx": 3,
+          "question": "What does the goddess associated with the goddess frigg  consists of what tales?",
+          "expected": [
+            "various deities, beings, and heroes"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "spans": 1,
+          "tokens": 179,
+          "bridges": [
+            "Herm",
+            "Nanna Nepsd",
+            "Noise",
+            "Forseti",
+            "Portable",
+            "Baldr"
+          ]
+        }
+      ],
+      "sample_failures_c": [
+        {
+          "sample_idx": 1,
+          "question": "Are Steve Perry and Dennis Lyxz\u00e9n both members of the same band ?",
+          "expected": [
+            "no"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "no_new_evidence",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 2,
+          "question": "What were the nicknames for the companion of Nuna?",
+          "expected": [
+            "white fox, polar fox, or snow fox"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        },
+        {
+          "sample_idx": 3,
+          "question": "What does the goddess associated with the goddess frigg  consists of what tales?",
+          "expected": [
+            "various deities, beings, and heroes"
+          ],
+          "hits": 1,
+          "total": 2,
+          "stop_reason": "completed",
+          "stats_activated": false
+        }
+      ]
+    }
+  },
+  "summary": {
+    "total_tasks": 13,
+    "total_samples": 1300,
+    "total_elapsed_s": 1650.8,
+    "macro_track_b_coverage_pct": 70.74,
+    "macro_track_b_all_match_pct": 63.46,
+    "macro_track_c_coverage_pct": 78.28,
+    "macro_track_c_all_match_pct": 71.15
+  }
+}

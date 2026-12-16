@@ -1,0 +1,159 @@
+# Long context and recall on Gemma 4 E2B
+
+[TriPi documentation](../README.md)
+
+TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.0 using native C corpus-IDF weighting, canonical coordinate span stitching, salient sentence distillation, and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default).
+
+## Where the 19.12 MiB goes
+
+Only 15 layers own KV. The remaining 20 share it. Each FP16 key and value uses 2 bytes per element.
+
+| Layers | Physical allocation | Resident KV |
+| :--- | :--- | ---: |
+| 12 local, 1 KV head, window 512 | 12 × 576 rows × 256 × 2 × 2 B | 6.75 MiB |
+| 3 global (L4, L9, L14), 1 KV head | 3 × 2112 rows × 512 × 2 × 2 B | 12.38 MiB |
+
+Global KV costs 6 KiB/token. The 2112 rows include 64 extra slots for prefill, separate from the sinks inside the window. The exact sum is 6.75 + 12.375 = 19.125 MiB. The benchmark rounds the global allocation and total independently to 12.38 and 19.12 MiB. This is the KV allocation alone, 321x smaller than the reported unbounded 6.15 GiB at 1M tokens.
+
+### Automatic RoPE rebasing
+
+As the position approaches the 36,864-entry rotary embedding table, `tripi_kv_rebase_f16` rotates recent keys back by the position shift. It preserves the first 64 sinks and resets the physical position to 2048. The [architecture guide](ARCHITECTURE.md) records a 119.7 ms rebase. Logical positions can reach 1,048,576+ without expanding the ring.
+
+## Window and sink choices
+
+The eight window settings and four sink settings share one default point, giving 11 distinct configurations.
+
+Controlled 8-point resident FP16 KV RAM gamut (`8.62 → 204.75 MiB`) + 4-point sink ablation (`S in {0, 16, 64, 128}`) at real `32,768`-token non-repetitive codebase/docs context (isolated subprocess per point, exact full-vocab `262,144`-row softcapped `PPL` / `KL` / `Top-1` vs unbounded `32K`, and 7-depth needles from `-250t` to `-24,000t`). Full JSON in [`bench/bounded_kv_gamut_results.json`](../bench/bounded_kv_gamut_results.json).
+
+| Config (`W_global`, `Sinks`) | Resident KV (`@1M` bounded) | Cold 32K PF (`TTFT`) | Plain `M=1` | Spec Decode | Cont. PPL (`dPPL`) | KL vs 32K | Top-1 | Native 7-Needle | + MongrelDB A520 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `W256_S64` | `8.62 MiB` | `628.8 tok/s` (`52.1 s`) | `29.23 tok/s` | `54.99 tok/s` | `10.745` (`+354.3%`) | `1.553` | `69.3%` | `0/7` | **`7/7`** |
+| `W512_S64` | `10.12 MiB` | `594.6 tok/s` (`55.1 s`) | `28.89 tok/s` | `53.70 tok/s` | `10.515` (`+344.6%`) | `1.580` | `69.8%` | `1/7` | **`7/7`** |
+| `W1024_S64` | `13.12 MiB` | `538.5 tok/s` (`60.9 s`) | `28.45 tok/s` | `51.29 tok/s` | `6.680` (`+182.4%`) | `1.265` | `75.0%` | `2/7` | **`7/7`** |
+| **`W2048_S64` (Pareto Default)** | **`19.12 MiB`** | **`452.2 tok/s`** (`72.5 s`, **`3.37x`**) | **`27.93 tok/s`** (**`2.06x`**) | **`45.78 tok/s`** (**`3.42x`**) | **`2.682`** (**`+13.4%`**) | **`0.581`** | **`88.0%`** | `3/7` | **`7/7`** |
+| `W4096_S64` | `31.12 MiB` | `349.2 tok/s` (`93.9 s`) | `25.71 tok/s` | `39.11 tok/s` | `2.941` (`+24.4%`) | `0.379` | `90.6%` | `4/7` | **`7/7`** |
+| `W8192_S64` *(Quality Tier)* | `55.12 MiB` | `245.8 tok/s` (`133.4 s`) | `23.03 tok/s` | `30.05 tok/s` | `2.584` (`+9.3%`) | `0.296` | `91.7%` | `5/7` | **`7/7`** |
+| `W16384_S64` | `103.12 MiB` | `168.5 tok/s` (`194.6 s`) | `18.74 tok/s` | `20.43 tok/s` | `2.488` (`+5.2%`) | `0.094` | `94.8%` | `6/7` | **`7/7`** |
+| `unbounded_32k` *(Ref)* | `204.75 MiB` *(6.15 GiB @ 1M)* | `134.2 tok/s` (`244.3 s`) | `13.59 tok/s` | `13.38 tok/s` | `2.365` (`+0.0%`) | `0.000` | `100.0%` | `7/7` | **`7/7`** |
+
+### Below `19.12 MiB`
+
+Reducing the global window below `2048` increased continuation perplexity sharply (`dPPL = +182.4%` at `13.12 MiB`, `+344.6%` at `10.12 MiB`, `+354.3%` at `8.62 MiB`).
+
+Adding just **`+6.0 MiB`** from `13.12 → 19.12 MiB` drops `dPPL` by **`13.6x`** (`+182.4% → +13.4%`), halves `KL` (`1.265 → 0.581`), and lifts Top-1 agreement **`+13.0 pts`** (`75.0% → 88.0%`).
+
+### Above `19.12 MiB`
+
+Moving from `19.12 → 55.12 MiB` (`W=8192`, `2.88x` RAM) reduces prefill by **45.6%** (`452.2 → 245.8 tok/s`) and speculative decode by **34.4%** (`45.78 → 30.05 tok/s`, as `M=8` attention time rises from `72.2 → 139.9 ms`) to recover only `0.098` PPL (`2.682 → 2.584`).
+
+With unbounded `32K` (`204.75 MiB`), `M=8` verification takes `409.3 ms` (`5.67x` slower), reducing speculative decode to `13.38 tok/s`.
+
+### Sink ablation at W=2048
+
+| Sinks | PPL | Change | KL | Top-1 | Native | With recall |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3.341 | +41.3% | 0.838 | 83.8% | 3/7 | 7/7 |
+| 16 | 2.729 | +15.4% | 0.625 | 87.5% | 3/7 | 7/7 |
+| 64 | 2.682 | +13.4% | 0.581 | 88.0% | 3/7 | 7/7 |
+| 128 | 2.900 | +22.6% | 0.564 | 88.0% | 3/7 | 7/7 |
+
+Removing sinks roughly triples the perplexity penalty (+41.3% versus +13.4%). At 128 sinks, fewer positions remain for recent tokens. Among the tested settings, 64 sinks gave the lowest PPL and 88.0% Top-1 agreement.
+
+Keep the default for general sessions. Set `TRIPI_GLOBAL_KV_WINDOW=8192` for the 55.12 MiB tier if you need KL < 0.30, dPPL < 10% or 5/7 native recall without retrieval.
+
+## RULER 128K at 131,072 tokens
+
+The [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [historical v1 baseline](../bench/ruler_128k_results.json)) covers ten tasks across four NVIDIA RULER categories. Each test prefills 131,072 tokens once on `Gemma 4 E2B (fast)` with `thinking=False` and automatic RoPE rebasing (`3` rebases in `0.38-0.58 s`, ~`0.16%` overhead), then snapshots the exact `19.12 MiB` FP16 KV state (~12 ms) so all three tracks run from bit-identical 128K KV state:
+
+1. **Track A (Bounded-KV Only, `19.12 MiB`):** No recall. Tests what survives inside the 2,048-token global window plus 64 sinks.
+2. **Track B (Retrieval-Only A520):** `MongrelDB v0.70.0` with native C BM25 corpus-IDF weighting, domain-separated hyphenated compound/UUID hashing, canonical `uint32` coordinate stitching (`neighbor_tokens=48`), corpus-IDF salient sentence distillation, and budgeted multi-hop bridge planning (`enable_corpus_stats=False`).
+3. **Track C (Retrieval + Opt-In A520 Corpus Stats):** Track B plus the explicit single-pass A520 lexical counter (`enable_corpus_stats=True`), which activates only on explicit global frequency or count queries (`stats=False` on the other 9 tasks).
+
+**Sustained 128K Systems Performance:** **`453.8-456.8 tok/s`** prefill (`455.6 tok/s` mean, `286.9-288.8 s`), constant **`19.12 MiB`** resident FP16 KV (`+0.50 MiB` canonical `uint32` token store and ~2-3 MiB A520 DF/frequency tables at 128K), **`4.49 GiB`** peak RSS/HWM (unchanged from v1), **`158-267 ms`** exposed A520 flush after async overlap during prefill, **`8.2-29.6 ms`** A520 query latency, and **`39-59 tok/s`** DSpark decode on multi-token answers. Both substring and strict whole-token scoring agree identically across every task.
+
+| RULER 128K Category (`131,072` tokens) | Bounded-KV Only | v1 Baseline | Track B: Retrieval-Only A520 | Track C: + Opt-In A520 Stats | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Retrieval (NIAH, 7 tasks avg)** | `0.0%` | `85.7%` | **`100.0%`** (`7/7` strict) | **`100.0%`** (`7/7` strict) | Coordinate stitching fixed `d80` (`5274` → `5274018`) |
+| **Multi-Hop Variable Tracking (`vt_multihop`)** | `0.0%` | `25.0%` | **`100.0%`** (`4/4` strict) | **`100.0%`** (`4/4` strict) | Salient distillation cut recall noise `1,137` → `129` tokens (`thinking=False`) |
+| **Multi-Document 2-Hop QA (`qa_multihop`)** | `0.0%` | `100.0%` | **`100.0%`** (`1/1` strict) | **`100.0%`** (`1/1` strict) | Corpus-IDF 2-hop recall in `110` tokens (`15.6 ms`) with no distractor stoplists |
+| **Aggregation (`cwe_aggregation`)** | `0.0%` | `0.0%` | `0.0%` (`0/10` strict) | **`100.0%`** (`10/10` strict) | Single-pass C counter (`20.1 ms`, `136` tokens, `59.0 tok/s` decode) |
+| **Overall 10-Task Macro Average** | **`0.0%`** | `72.5%` | **`90.0%`** (`90.0%` strict) | **`100.0%`** (`100.0%` strict) | Constant `19.12 MiB` KV, `455.6 tok/s` prefill, `4.49 GiB` HWM |
+
+### What changed between v1 (`72.5%`) and v2 (`90.0%` / `100.0%`)
+
+- **Canonical coordinate stitching ([`csrc/tripi_recall_plan.c`](../csrc/tripi_recall_plan.c)):** Merges overlapping 128-token chunk hits into half-open token intervals clipped to document boundaries and decodes once from the canonical `uint32` token stream (`0.50 MiB` at 128K), eliminating mid-word and mid-number splits (`niah_single_2_d80`: `0/1` -> `1/1`).
+- **Native C BM25 corpus-IDF + salient distillation ([`csrc/tripi_recall.c`](../csrc/tripi_recall.c), [`csrc/tripi_recall_plan.c`](../csrc/tripi_recall_plan.c)):** Tracks per-term chunk document frequency in `libtripi_recall.so` for exact BM25 IDF query weighting, filters domain filler terms automatically by corpus DF (`>5%` of chunks) without benchmark-specific stoplists, and distills stitched spans to high-IDF anchor sentences plus novel adjacent prose sentences (`vt_multihop`: `1,137` -> `129` tokens, `25%` -> `100%` strict without enabling thought channels).
+- **Opt-in single-pass A520 corpus statistics (`tripi_stats_*` in [`csrc/tripi_recall.c`](../csrc/tripi_recall.c), [`csrc/tripi_recall_plan.c`](../csrc/tripi_recall_plan.c)):** Streams UTF-8 text once with a 128-byte boundary carry buffer for bit-exact, tenant-isolated global word-frequency and count queries (`cwe_aggregation`: `0/10` -> `10/10` strict when opted in, zero effect on non-frequency queries).
+
+### Individual task scores (131,072 tokens)
+
+| Task | Track A (KV Only) | Track B (Retrieval Only) | Track C (+ Opt-In Stats) | Recall Tokens | A520 Query | Prefill |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `niah_single_1` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 46 | 8.15 ms | 456.8 tok/s |
+| `niah_single_2_d20` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 46 | 12.74 ms | 456.6 tok/s |
+| `niah_single_2_d50` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 46 | 13.05 ms | 456.6 tok/s |
+| `niah_single_2_d80` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 49 | 13.10 ms | 456.6 tok/s |
+| `niah_multikey_2` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 647 | 29.55 ms | 456.6 tok/s |
+| `niah_multivalue` | 0.0% | 100.0% (4/4) | 100.0% (4/4) | 159 | 21.78 ms | 455.4 tok/s |
+| `niah_multiquery` | 0.0% | 100.0% (4/4) | 100.0% (4/4) | 161 | 20.37 ms | 453.9 tok/s |
+| `vt_multihop` | 0.0% | 100.0% (4/4) | 100.0% (4/4) | 129 | 13.74 ms | 453.8 tok/s |
+| `cwe_aggregation` | 0.0% | 0.0% (0/10) | 100.0% (10/10) | 152 / 136 | 27.73 / 20.12 ms | 454.9 tok/s |
+| `qa_multihop` | 0.0% | 100.0% (1/1) | 100.0% (1/1) | 110 | 15.56 ms | 455.2 tok/s |
+
+Historical 128K evaluation JSONs are archived in [`bench/ruler_128k_results_v2.json`](../bench/ruler_128k_results_v2.json).
+
+## Official 13-task blind 128K coverage (`1,300` unseen samples)
+
+To test generalization beyond the 10-task live suite, our blind 13-task coverage harness evaluated all 13 official NVIDIA/RULER task schemas (`100` fresh `131,072`-token samples per task = `1,300` total samples per run) using real Paul Graham essays, SQuAD v2, and HotpotQA supporting facts.
+
+After auditing the initial blind baseline ([`bench/ruler_13task_128k_v440_blind.json`](../bench/ruler_13task_128k_v440_blind.json)) and fixing all five TriPi-side retrieval gaps (domain-separated `0x1F`-prefixed compound-ID/UUID hashing in [`csrc/tripi_recall.c`](../csrc/tripi_recall.c), `pthread_rwlock_t` DF concurrency protection, atomic DF/stats sidecar persistence on reopen, Unicode proper-noun and FM-Index routing, direct-over-bridge ranking priority, intact compact paragraph retention, and cardinal-word `fwe` intent parsing), the code was locked and run once on a brand-new unseen seed (`20261216`, [`bench/ruler_13task_128k_p1_unseen_20261216.json`](../bench/ruler_13task_128k_p1_unseen_20261216.json)):
+
+| Metric (`1,300` fresh 128K samples, `13` official tasks) | Initial Blind Baseline (`seed=20261215`) | Locked Unseen Seed (`seed=20261216`) | Change |
+| :--- | ---: | ---: | ---: |
+| **Track B (Retrieval-Only A520) Macro Coverage** | `70.74%` (`63.46%` all-match) | **`84.64%`** (`82.08%` all-match) | **`+13.90 pts`** |
+| **Track B Non-Aggregation Tasks (`11/13` avg)** | `83.54%` | **`97.27%`** | **`+13.73 pts`** |
+| **Track C (+ Opt-In A520 Stats) Macro Coverage** | `78.28%` (`71.15%` all-match) | **`97.69%`** (`97.00%` all-match) | **`+19.41 pts`** |
+| `niah_multikey_2` / `niah_multikey_3` | `40.0%` / `55.0%` | **`100.0%`** / **`100.0%`** | `+60.0` / `+45.0 pts` |
+| `vt` (5-variable multi-hop tracking) | `81.0%` (`5.0%` all-5) | **`100.0%`** (**`100.0%` all-5**) | `+19.0 pts` (`+95%` all-5) |
+| `cwe` / `fwe` (Track C opt-in stats) | `98.7%` / `0.67%` | **`100.0%`** / **`100.0%`** | `+1.3` / `+99.33 pts` |
+| `qa_1` (SQuAD v2 128K, strict doc+answer) | `66.0%` | **`80.0%`** (`90.0%` gold-doc, `83.0%` ans) | `+14.0 pts` |
+| `qa_2` (HotpotQA 2-hop 128K, both docs) | `75.5%` (`61.0%` both) | **`90.5%`** (**`83.0%` both**) | `+15.0 pts` (`+22%` both) |
+
+## Persistent recall on three Cortex-A520 cores
+
+The [lexical benchmark](../bench/mongrel_v069_a520_results.json), [semantic benchmark](../bench/semantic_hnsw_gemma4_results.json), [SQuAD Hybrid HNSW A/B](../bench/squad_hybrid_hnsw_ab_results.json), and [fleet recall benchmark](../bench/phase2_3_fleet_recall_results.json) use MongrelDB v0.70.0 without SQLite.
+
+### Lexical Sparse/FM-Index
+
+Lexical search recovered **`7/7` needles across all 11 configurations** (`2.22 ms` median query) with Global Index v8 lazy `SparseIndex`/`FmIndex`, LZ4 `.sr` checkpoints, `history_retention_epochs=0` WAL pruning (`_wal/` = `62 B`), `32K → 512K` cold reopen `18-190 ms`, and `22k+ ch/s` native C ingest ([`csrc/tripi_recall.c`](../csrc/tripi_recall.c)).
+
+### Semantic HNSW Vector Recall (real Gemma 4 E2B hidden states on A520)
+
+TriPi stores mean-pooled, L2-normalized, PCA-debiased hidden states into MongrelDB's native HNSW index alongside Sparse/FM-Index (RRF hybrid fusion).
+
+On live 32K Gemma 4 E2B Layer-34 (`--debias-pcs 4`) zero-keyword-overlap paraphrase needles: **`sparse 0/7 → ann 5/7 @5` (`3/7 @3`, `2/7 @1`, `100%` exact-cosine HNSW fidelity)** in **`2.42 ms` p50** on Cortex-A520 (`3.59 MiB` disk, `62 B` WAL), plus `3/3 @3` lexical controls (`7/7 @1` on synthetic 32K semantic clusters in `2.75 ms`). On a live 32K real SQuAD v2 A/B ([`bench/squad_hybrid_hnsw_ab_results.json`](../bench/squad_hybrid_hnsw_ab_results.json), 203 documents, 20 questions), both Lexical-Only (`43.4 ms`) and Hybrid HNSW (`91.3 ms`) achieve **`100.0%` gold-doc recall** and **`90.0%` strict doc+answer match**.
+
+## Fleet-wide repository indexing and HTTP recall (`tripi-server`)
+
+Pure-C Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`:
+
+```bash
+# Start the Pure-C server with persistent MongrelDB v0.70.0 recall on Cortex-A520
+./build/tripi-server -m /path/to/model.gguf --recall-dir ~/.cache/tripi/recall_db --host 127.0.0.1 --port 8000
+
+# Ingest documents and query via HTTP
+curl -s http://127.0.0.1:8000/v1/recall/ingest \
+  -H "Content-Type: application/json" \
+  -d '{"doc_id":"architecture","text":"TriPi runs Pure C11 with Direct-C NPU replay."}'
+
+curl -s http://127.0.0.1:8000/v1/recall/query \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Direct-C NPU replay","top_k":3}'
+```
+
+Measured on Orange Pi 6 Plus ([`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
+- **Pure-C `v1.0.0` A520 recall microbench (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`20.44 ms`**, FM-Index query **`0.068 ms`** (`20/20`), Sparse BM25 query **`0.111 ms`** (`20/20`).
+- **Codebase indexing (`MongrelDB v0.70.0`):** `123` files (`2,242` chunks, `4.3 MB`) indexed in **`1.679 s`** (`4.4x` faster than pre-compaction baseline), **`4.703 MB`** on disk (`-59.7%`), cold reopen + first query **`227.25 ms`** (`9.0x` faster), read-only close **`3.03 ms`**, and **`8/8`** exact symbol accuracy.
+- **Local GGUF semantic hybrid recall:** Embedding chunks and queries locally with `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (`0.328 s` load, `256`-dim) lifted paraphrase + exact-symbol recall from `3/4` sparse-only to **`4/4` hybrid** while keeping exact symbol queries protected (`2/2` top-1).
+- **A520 tool-output compression:** **`94.63%`** character reduction (`49,810 -> 2,675 chars`) in **`14.16 ms`** average archive + ingest, keeping `3/3` failure/traceback lines and `3/3` exact line-range recoveries.
+- **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.0`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).

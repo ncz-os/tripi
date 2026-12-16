@@ -1,0 +1,75 @@
+{
+  "timestamp": "2026-12-14T21:13:16Z",
+  "models": {
+    "qwen4": {
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+      "bank_load_s": 0.337,
+      "modes": {
+        "cpu_off": {
+          "pp512_tps": 86.95,
+          "pp512_cos": 1.0,
+          "m1_plain_tps": 10.08,
+          "m4_verify_ms": 139.02,
+          "mtp_k3_code_tps": 14.38,
+          "greedy_prefix_match": "48/48",
+          "exact_greedy_match": true
+        },
+        "gpu_all_m1": {
+          "pp512_tps": 59.44,
+          "pp512_cos": 0.866445,
+          "m1_plain_tps": 11.34,
+          "m4_verify_ms": 157.77,
+          "mtp_k3_code_tps": 15.92,
+          "greedy_prefix_match": "4/48",
+          "exact_greedy_match": false
+        },
+        "gpu_pf_m16": {
+          "pp512_tps": 59.55,
+          "pp512_cos": 0.927856,
+          "m1_plain_tps": 12.22,
+          "m4_verify_ms": 137.64,
+          "mtp_k3_code_tps": 19.05,
+          "greedy_prefix_match": "4/48",
+          "exact_greedy_match": false
+        }
+      },
+      "rss_gb": 11.1,
+      "hwm_gb": 11.1
+    },
+    "qwen35": {
+      "model": "Qwen3.5-35B-A3B-UD-IQ2_XXS",
+      "bank_load_s": 1.105,
+      "modes": {
+        "cpu_off": {
+          "pp512_tps": 112.02,
+          "pp512_cos": 1.0,
+          "m1_plain_tps": 11.09,
+          "m4_verify_ms": 104.39,
+          "dspark_k5_code_tps": 17.6,
+          "greedy_prefix_match": "48/48",
+          "exact_greedy_match": true
+        },
+        "gpu_all_m1": {
+          "pp512_tps": 70.7,
+          "pp512_cos": 0.978721,
+          "m1_plain_tps": 14.45,
+          "m4_verify_ms": 132.83,
+          "dspark_k5_code_tps": 15.33,
+          "greedy_prefix_match": "28/48",
+          "exact_greedy_match": false
+        },
+        "gpu_pf_m16": {
+          "pp512_tps": 70.74,
+          "pp512_cos": 0.978064,
+          "m1_plain_tps": 17.38,
+          "m4_verify_ms": 104.1,
+          "dspark_k5_code_tps": 19.79,
+          "greedy_prefix_match": "48/48",
+          "exact_greedy_match": true
+        }
+      },
+      "rss_gb": 9.72,
+      "hwm_gb": 9.72
+    }
+  }
+}

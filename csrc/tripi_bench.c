@@ -1,0 +1,782 @@
+/*
+ * tripi_bench.c - Reproducible Isolated 4-Config Pure-C Benchmark Harness (Milestone 0B).
+ *
+ * Features:
+ *   - Subprocess isolation (--child <target_id> via fork/exec) with strict exit-status checks
+ *   - Non-repeating 512-token multi-topic prompt + optional 3-prompt (code/math/prose) GeoMean suite
+ *   - Exact prompt_hash (SHA-256), real tokenization latency (zero extrapolation), matched baselines
+ *   - Cleanly separated configs: cpu-plain, cpu-spec, accel-plain, accel-spec
+ *   - Full telemetry: Cold TTFT, Warm median/mean/dispersion, ITL p50/p95/p99, NPU jobs/fallbacks/wait,
+ *     GPU head dispatches, est MB/committed tok, deduplicated RSS + NPU WBUF + DMA, clocks & thermals
+ */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tripi_engine_c.h"
+#include "tripi_hash.h"
+#include "tripi_json.h"
+#include "tripi_recall_plan.h"
+#include "tripi_tokenizer.h"
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static bool file_exists(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static bool path_exists(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0);
+}
+
+static void resolve_models_root(char *out, size_t cap) {
+    const char *env = getenv("TRIPI_MODELS_DIR");
+    if (env && env[0]) { snprintf(out, cap, "%s", env); return; }
+    const char *home = getenv("HOME");
+    snprintf(out, cap, "%s/ai_models", home ? home : ".");
+}
+
+static int read_sys_int(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static void sample_board_telemetry(int *cpu0_mhz, int *gpu_mhz, double *soc_temp_c) {
+    int c0 = read_sys_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq");
+    *cpu0_mhz = (c0 > 0) ? (c0 / 1000) : 0;
+    int g0 = read_sys_int("/sys/class/devfreq/15000000.gpu/cur_freq");
+    *gpu_mhz = (g0 > 0) ? (g0 / 1000000) : 0;
+    int t_max = 0;
+    for (int z = 0; z < 8; z++) {
+        char p[96];
+        snprintf(p, sizeof(p), "/sys/class/thermal/thermal_zone%d/temp", z);
+        int tv = read_sys_int(p);
+        if (tv > t_max) t_max = tv;
+    }
+    if (t_max <= 0) {
+        for (int h = 0; h < 6; h++) {
+            char p[96];
+            snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/temp1_input", h);
+            int tv = read_sys_int(p);
+            if (tv > t_max) t_max = tv;
+        }
+    }
+    *soc_temp_c = (t_max > 0) ? ((double)t_max / 1000.0) : 0.0;
+}
+
+static int cmp_dbl(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+static double median_dbl(const double *arr, int n) {
+    if (n <= 0) return 0.0;
+    double tmp[64];
+    int m = (n < 64) ? n : 64;
+    memcpy(tmp, arr, (size_t)m * sizeof(double));
+    qsort(tmp, (size_t)m, sizeof(double), cmp_dbl);
+    return (m & 1) ? tmp[m / 2] : 0.5 * (tmp[m / 2 - 1] + tmp[m / 2]);
+}
+
+/* Diverse non-repeating multi-topic ~560-token technical text */
+static const char *PROMPT_DIVERSE =
+    "You are reviewing a systems architecture specification for a heterogeneous ARMv9.2 edge inference "
+    "engine targeting a twelve-core SoC with eight Cortex-A720 performance cores, four Cortex-A520 "
+    "efficiency cores, a ten-core Vulkan 1.4 GPU, a dedicated neural processing unit equipped with four "
+    "megabytes of on-chip global memory SRAM, a hardware video decoder, and thirty-two gigabytes of "
+    "unified LPDDR5-6400 memory delivering roughly seventy gigabytes per second of sustained empirical "
+    "bandwidth.\n\n"
+    "In sparse Mixture-of-Experts language models, prompt prefill and autoregressive token decode operate "
+    "in distinct hardware regimes. During single-stream decode, latency is bound by DRAM bandwidth: each "
+    "generated token touches only a small fraction of routed experts together with shared feed-forward "
+    "layers, attention projections, RMS normalization weights, and the output vocabulary projection. "
+    "Minimizing effective bytes transferred per committed token through quantized layouts, cache-friendly "
+    "row tiling, and verified speculative decoding directly controls steady-state token rate.\n\n"
+    "During prompt prefill across hundreds or thousands of input tokens, grouping token activations by "
+    "selected expert transforms scattered vector lookups into dense batched matrix multiplications. When "
+    "the neural accelerator executes a calibrated partition of routed experts concurrently with multi-threaded "
+    "Cortex-A720 execution of the remaining experts and shared layers, wall-clock layer latency follows the "
+    "slower branch rather than the sum of both branches, provided shared bus contention stays bounded and "
+    "descriptor staging avoids dynamic heap allocations.\n\n"
+    "Memory accounting on unified-memory boards must track host anonymous allocations, file-backed model "
+    "pages, unmapped DMA weight buffers, contiguous memory allocator reservations, Vulkan device buffers, "
+    "and KV cache state without double-counting shared imports. Quantizing KV caches to 8-bit blocks or "
+    "using an explicit bounded ring buffer with fixed attention sinks keeps long-context sessions within "
+    "budget, while an efficiency-core retrieval index supplies out-of-window exact substring and sparse "
+    "BM25 matches.\n\n"
+    "Every speculative path, quantization kernel, and accelerator partition must satisfy strict numerical "
+    "and transactional invariants before becoming default behavior. Failed submissions or uncertain DMA "
+    "waits must quarantine the accelerator cleanly instead of reusing active buffers or leaking stale "
+    "hidden states into the sampler. Likewise, continuous batching schedulers must respect per-backend "
+    "slot capacities, streaming exclusions, and per-client SSE backpressure limits.\n\n"
+    "Provide a clear, structured engineering breakdown covering:\n"
+    "1. Why prefill and decode hit different bottlenecks on unified LPDDR5 hardware.\n"
+    "2. How balanced NPU and CPU partitioning hides layer latency without saturating shared memory.\n"
+    "3. Concrete verification and failure-containment safeguards required before enabling auto-acceleration.\n"
+    "4. How bounded KV rings and A520 retrieval cooperate across long-context coding sessions.\n";
+
+static const char *PROMPT_GM_PROSE =
+    "Explain how unified LPDDR5 memory bandwidth limits autoregressive token decode differently from "
+    "prompt prefill on edge ARM64 SoCs, and why lossless speculative decoding raises decode throughput. "
+    "Write a clear, multi-paragraph technical explanation.\n";
+
+static const char *PROMPT_CODE =
+    "Write a clean, allocation-free C11 ring buffer module for a single-producer, single-consumer "
+    "telemetry channel with power-of-two capacity, acquire/release atomic head and tail indices, "
+    "explicit wrap-around memcpy handling, and bounded non-blocking push/pop helpers. Explain why "
+    "memory_order_acquire on the opposite index and memory_order_release on the local index are "
+    "sufficient on ARM64 weakly-ordered memory without requiring full seq_cst barriers.\n";
+
+static const char *PROMPT_MATH =
+    "A Mixture-of-Experts transformer has 28 layers: layer 0 is dense and layers 1 through 27 each have "
+    "160 experts with top-16 routing plus 1 shared expert. At 70 GB/s sustained memory bandwidth, suppose "
+    "each decode token reads 1.64 GB of weights on average. Derive the theoretical decode ceiling in "
+    "tokens per second, and compute the effective speedup if speculative drafting achieves an average "
+    "acceptance length of tau = 1.65 tokens per pass with 18% verification overhead per pass.\n";
+
+typedef struct {
+    const char *id;
+    const char *config_class;  /* cpu-plain | cpu-spec | accel-plain | accel-spec */
+    const char *rel_gguf;
+    const char *rel_npu;
+    const char *rel_eagle3;
+    const char *rel_drafter;
+    int         n_threads;
+    int         tmax;
+    int         kv_type;       /* 0=f16, 1=q8_0 */
+    float       gpu_head_frac;
+    int         split_e;
+    bool        use_mtp;
+    bool        use_pld;
+    bool        use_eagle3;
+    bool        stream_mode;
+    double      cache_gib;
+    int         prefetch_mode;
+    int         ple_cache_mib;
+    int         n_decode;
+} BenchTarget;
+
+/* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
+static int32_t *make_exact_prompt(const TriPiTokenizer *tok, const char *base_text,
+                                  int n_target, double *out_tok_us, char out_hash[TRIPI_SHA256_HEX]) {
+    size_t blen = strlen(base_text);
+    size_t cap = blen * 4u + 256u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    int32_t *ids = NULL;
+    int32_t got = 0;
+
+    for (int rep = 0; rep < 32; rep++) {
+        if (pos + blen + 64u >= cap) {
+            cap = (pos + blen + 64u) * 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); free(ids); return NULL; }
+            buf = nb;
+        }
+        memcpy(buf + pos, base_text, blen);
+        pos += blen;
+        buf[pos] = '\0';
+        free(ids);
+        ids = NULL;
+        got = tripi_tok_encode(tok, buf, pos, -1, true, &ids);
+        if (got >= n_target) break;
+    }
+    free(buf);
+    if (!ids || got < n_target) {
+        free(ids);
+        return NULL;
+    }
+
+    int32_t *exact = (int32_t *)malloc((size_t)n_target * sizeof(int32_t));
+    if (!exact) { free(ids); return NULL; }
+    memcpy(exact, ids, (size_t)n_target * sizeof(int32_t));
+    free(ids);
+
+    /* Measure real tokenization latency on the exact decoded n_target-token prompt */
+    size_t dec_len = 0;
+    char *dec_text = tripi_tok_decode(tok, exact, n_target, false, &dec_len);
+    if (dec_text && dec_len > 0) {
+        int32_t *re_ids = NULL;
+        double t0 = mono_sec();
+        (void)tripi_tok_encode(tok, dec_text, dec_len, -1, true, &re_ids);
+        if (out_tok_us) *out_tok_us = (mono_sec() - t0) * 1e6;
+        free(re_ids);
+    } else if (out_tok_us) {
+        *out_tok_us = 0.0;
+    }
+    free(dec_text);
+
+    if (out_hash) tripi_sha256_bytes_hex(exact, (size_t)n_target * sizeof(int32_t), out_hash);
+    return exact;
+}
+
+static const BenchTarget TARGETS[] = {
+    /* 1. ERNIE-4.5-0.3B (tiny dense: 6T optimal) */
+    { "ernie-4.5-0.3b-cpu-plain",     "cpu-plain",   "bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+      NULL, NULL, NULL, 6, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 2. LFM2-8B-A1B */
+    { "lfm2-8b-a1b-cpu-plain",        "cpu-plain",   "bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 3. SmallThinker-21B-A3B */
+    { "smallthinker-21b-cpu-plain",   "cpu-plain",   "bench_models/smallthinker-21b-a3b/SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 4. MiniCPM5-15B-A2.5B (CPU vs Zhouyi V3 NPU split=64) */
+    { "minicpm5-15b-cpu-plain",       "cpu-plain",   "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "minicpm5-15b-accel-plain",     "accel-plain", "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, false, false, false, 0.0, 0, 0, 128 },
+    { "minicpm5-15b-accel-spec",      "accel-spec",  "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, true,  false, false, 0.0, 0, 0, 128 },
+    /* 5. Qwen3-30B-A3B (CPU plain, CPU+PLD adaptive backoff, CPU+DSpark) */
+    { "qwen3-30b-a3b-cpu-plain",      "cpu-plain",   "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "qwen3-30b-a3b-cpu-spec",       "cpu-spec",    "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
+      NULL, NULL, "drafters/qwen3-30b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 6. Qwen3.5-35B-A3B (CPU plain, CPU+DSpark, NPU plain, NPU+DSpark) */
+    { "qwen3.5-35b-a3b-cpu-plain",    "cpu-plain",   "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "qwen3.5-35b-a3b-cpu-spec",     "cpu-spec",    "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      NULL, NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "qwen3.5-35b-a3b-accel-plain",  "accel-plain", "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      "qwen35-35b-a3b-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "qwen3.5-35b-a3b-accel-spec",   "accel-spec",  "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 7. Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (with 64 MiB resident PLE cache + MTP + NPU) */
+    { "qwen4-35b-rco-cpu-plain",      "cpu-plain",   "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+    { "qwen4-35b-rco-cpu-spec",       "cpu-spec",    "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+    { "qwen4-35b-rco-accel-plain",    "accel-plain", "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+    { "qwen4-35b-rco-accel-spec",     "accel-spec",  "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+    /* 8. Qwen4-35B-A3B UD-IQ2_S */
+    { "qwen4-35b-iq2s-cpu-plain",     "cpu-plain",   "bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+    { "qwen4-35b-iq2s-accel-spec",    "accel-spec",  "bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+      "qwen4-35b-a3b-iq2s-npu160", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+    /* 9. Qwen4-35B-A3B UD-IQ4_NL */
+    { "qwen4-35b-iq4nl-cpu-plain",    "cpu-plain",   "bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+    { "qwen4-35b-iq4nl-accel-spec",   "accel-spec",  "bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+      "qwen4-35b-a3b-iq4nl-npu112", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+    /* 10. Qwen3.8-27B Dense (CPU vs 3-way NPU q4t + GPU head + DFlash2) */
+    { "qwen3.8-27b-cpu-plain",        "cpu-plain",   "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "qwen3.8-27b-cpu-spec",         "cpu-spec",    "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "qwen3.8-27b-accel-plain",      "accel-plain", "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "qwen3.8-27b-accel-spec",       "accel-spec",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "qwen3.8-27b-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    /* 11. Ternary-Bonsai-2.5-27B Dense (CPU vs NPU tern + MTP + DFlash2) */
+    { "bonsai-27b-cpu-plain",         "cpu-plain",   "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "bonsai-27b-cpu-spec",          "cpu-spec",    "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64 },
+    { "bonsai-27b-cpu-dflash2",       "cpu-spec",    "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "bonsai-27b-accel-plain",       "accel-plain", "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "bonsai-27b-accel-spec",        "accel-spec",  "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64 },
+    { "bonsai-27b-accel-dflash2",     "accel-spec",  "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+      "bonsai25-27b-npu-tern-v3", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    /* 11b. Loyal 6GB 27B Ternary TQ1_0 + explicit-post Hadamard (CPU vs NPU tern + DFlash2) */
+    { "loyal-6gb-cpu-plain",          "cpu-plain",   "loyal-6gb/loyal-6gb.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "loyal-6gb-cpu-spec",           "cpu-spec",    "loyal-6gb/loyal-6gb.gguf",
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "loyal-6gb-accel-plain",        "accel-plain", "loyal-6gb/loyal-6gb.gguf",
+      "loyal-6gb-npu-tern", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "loyal-6gb-accel-spec",         "accel-spec",  "loyal-6gb/loyal-6gb.gguf",
+      "loyal-6gb-npu-tern", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    /* 12. Gemma-4 E2B 4-Complex Hetero (fast / balanced / lossless x plain & DSpark) */
+    { "gemma4-fast-accel-plain",      "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "gemma4-fast-accel-spec",       "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "gemma4-balanced-accel-plain",  "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-rco-v5", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "gemma4-balanced-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-rco-v5", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "gemma4-lossless-accel-plain",  "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    { "gemma4-lossless-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+    /* 13. gpt-oss-120b MXFP4 (Tiered NVMe Streaming + Eagle3) */
+    { "gpt-oss-120b-stream-plain",    "cpu-plain",   "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64 },
+    { "gpt-oss-120b-stream-spec",     "cpu-spec",    "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
+      NULL, "streaming_models/gpt-oss-120b/eagle3-gpt-oss-120b-Q8_0.gguf", NULL, 8, 2048, 0, 0.0f, 0, false, false, true, true, 14.0, 2, 0, 64 },
+    /* 14. Qwen3.8-Flash-Next GSQ-RCO-Q2_0 (Tiered NVMe Streaming) */
+    { "qwen3.8-flash-stream-plain",   "cpu-plain",   "streaming_models/qwen38-flash-next/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, true,  14.0, 4, 64, 64 },
+};
+
+static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
+                               bool geomean_suite, TriPiJsonBuf *jb) {
+    char gguf_path[1024], npu_dir[1024], npu_bundle[1060], npu_d27[1060], npu_g4[1060], npu_g4s[1060], e3_path[1024], dr_path[1024];
+    snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
+    if (!file_exists(gguf_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (model not found)\n", bt->id);
+        return 2; /* skip */
+    }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path      = gguf_path;
+    cfg.n_threads      = bt->n_threads;
+    cfg.tmax           = bt->tmax;
+    cfg.kv_type        = bt->kv_type;
+    cfg.gpu_head_frac  = bt->gpu_head_frac;
+    cfg.gpu_head_policy = (bt->gpu_head_frac > 0.0f) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    cfg.split_e        = bt->split_e;
+    cfg.load_mtp       = bt->use_mtp ? 1 : 0;
+    cfg.stream_experts = bt->stream_mode ? 1 : 0;
+    cfg.cache_gib      = bt->cache_gib;
+    cfg.prefetch_mode  = bt->prefetch_mode;
+    cfg.ple_cache_mib  = bt->ple_cache_mib;
+    cfg.npu_policy     = (bt->rel_npu && bt->rel_npu[0]) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    cfg.eager_npu      = (bt->rel_npu && bt->rel_npu[0]) ? 1 : 0;
+
+    if (bt->rel_npu && bt->rel_npu[0]) {
+        snprintf(npu_dir, sizeof(npu_dir), "%s/%s", root, bt->rel_npu);
+        snprintf(npu_bundle, sizeof(npu_bundle), "%s/tripi_moe.tnpu", npu_dir);
+        snprintf(npu_d27,    sizeof(npu_d27),    "%s/tripi_dense27b.tnpu", npu_dir);
+        snprintf(npu_g4,     sizeof(npu_g4),     "%s/tripi_gemma4.tnpu", npu_dir);
+        snprintf(npu_g4s,    sizeof(npu_g4s),    "%s/tripi_gemma4_split.tnpu", npu_dir);
+        if (file_exists(npu_bundle) || file_exists(npu_d27) || file_exists(npu_g4) || file_exists(npu_g4s)) {
+            cfg.npu_cache_dir = npu_dir;
+        }
+    }
+    if (bt->rel_eagle3 && bt->rel_eagle3[0]) {
+        snprintf(e3_path, sizeof(e3_path), "%s/%s", root, bt->rel_eagle3);
+        if (file_exists(e3_path)) cfg.eagle3_path = e3_path;
+    }
+    if (bt->rel_drafter && bt->rel_drafter[0]) {
+        snprintf(dr_path, sizeof(dr_path), "%s/%s", root, bt->rel_drafter);
+        if (path_exists(dr_path)) cfg.drafter_path = dr_path;
+    }
+
+    double t_launch = mono_sec();
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    if (!eng) {
+        fprintf(stderr, "[bench] ERR  %-28s failed to load\n", bt->id);
+        return -1;
+    }
+    TriPiEngineInfo info;
+    tripi_engine_info(eng, &info);
+
+    double tok_us = 0.0;
+    char prompt_hash[TRIPI_SHA256_HEX];
+    int32_t *pids = make_exact_prompt(tripi_engine_tokenizer(eng), PROMPT_DIVERSE, n_prompt, &tok_us, prompt_hash);
+    if (!pids) { tripi_engine_destroy(eng); return -1; }
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new        = bt->n_decode;
+    gp.temperature    = 0.0f;
+    gp.use_mtp        = bt->use_mtp;
+    gp.use_pld        = bt->use_pld;
+    gp.use_eagle3     = bt->use_eagle3;
+    gp.use_drafter    = (cfg.drafter_path != NULL);
+    gp.mtp_policy     = bt->use_mtp ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.pld_policy     = bt->use_pld ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.drafter_policy = (cfg.drafter_path != NULL) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.drafter_k      = 0; /* auto: native drafter block_size - 1 */
+
+    /* Run 0 measures cold-process first-token latency (load + first prefill) */
+    TriPiGenStats cold_st;
+    memset(&cold_st, 0, sizeof(cold_st));
+    int rc0 = tripi_engine_generate_ids(eng, pids, n_prompt, &gp, NULL, NULL, NULL, NULL, &cold_st);
+    double cold_ttft_ms = (mono_sec() - t_launch - cold_st.decode_s) * 1e3;
+    if (rc0 != 0) {
+        fprintf(stderr, "[bench] ERR  %-28s cold run failed (rc=%d)\n", bt->id, rc0);
+        free(pids);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+
+    double pp_arr[64], dec_arr[64], ttft_arr[64], tau_arr[64], p50_arr[64], p95_arr[64], p99_arr[64];
+    int n_ok = 0;
+    TriPiGenStats last_st = cold_st;
+    for (int r = 0; r < runs && r < 64; r++) {
+        TriPiGenStats st;
+        if (tripi_engine_generate_ids(eng, pids, n_prompt, &gp, NULL, NULL, NULL, NULL, &st) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s warm run %d failed\n", bt->id, r);
+            free(pids);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+        pp_arr[n_ok]   = st.pp_tps;
+        dec_arr[n_ok]  = st.decode_tps;
+        ttft_arr[n_ok] = st.ttft_ms;
+        tau_arr[n_ok]  = st.toks_per_pass;
+        p50_arr[n_ok]  = st.itl_p50_ms;
+        p95_arr[n_ok]  = st.itl_p95_ms;
+        p99_arr[n_ok]  = st.itl_p99_ms;
+        last_st        = st;
+        n_ok++;
+    }
+
+    /* Optional 3-prompt chat GeoMean (prose, code, math, 128 tokens each, reasoning off) */
+    double geomean_dec = 0.0, geomean_tau = 0.0;
+    double gm_tps[3] = { 0.0, 0.0, 0.0 };
+    double gm_tau[3] = { 0.0, 0.0, 0.0 };
+    if (geomean_suite && n_ok > 0) {
+        const char *suite_p[3] = { PROMPT_GM_PROSE, PROMPT_CODE, PROMPT_MATH };
+        TriPiGenParams gp_gm = gp;
+        gp_gm.max_new = 128;
+        double prod = 1.0, sum_tau = 0.0;
+        int cnt = 0;
+        for (int s = 0; s < 3; s++) {
+            TriPiChatMessage msg = { "user", suite_p[s] };
+            size_t rlen = 0;
+            char *rend = tripi_chat_render(info.arch, NULL, &msg, 1, false, &rlen);
+            const char *txt = (rend && rlen > 0) ? rend : suite_p[s];
+            size_t tlen = (rend && rlen > 0) ? rlen : strlen(suite_p[s]);
+            int32_t *sp = NULL;
+            int32_t sn = tripi_tok_encode(tripi_engine_tokenizer(eng), txt, tlen, -1, true, &sp);
+            free(rend);
+            if (sp && sn > 0) {
+                TriPiGenStats sst;
+                memset(&sst, 0, sizeof(sst));
+                if (tripi_engine_generate_ids(eng, sp, sn, &gp_gm, NULL, NULL, NULL, NULL, &sst) == 0 && sst.decode_tps > 0.0) {
+                    gm_tps[s] = sst.decode_tps;
+                    gm_tau[s] = sst.toks_per_pass;
+                    prod *= sst.decode_tps;
+                    sum_tau += sst.toks_per_pass;
+                    cnt++;
+                }
+            }
+            free(sp);
+        }
+        if (cnt > 0) {
+            geomean_dec = pow(prod, 1.0 / (double)cnt);
+            geomean_tau = sum_tau / (double)cnt;
+        }
+    }
+
+    double sum_pp = 0, sum_dec = 0, sum_ttft = 0, best_pp = 0, best_dec = 0, min_dec = 1e9;
+    for (int i = 0; i < n_ok; i++) {
+        sum_pp   += pp_arr[i];
+        sum_dec  += dec_arr[i];
+        sum_ttft += ttft_arr[i];
+        if (pp_arr[i] > best_pp)   best_pp  = pp_arr[i];
+        if (dec_arr[i] > best_dec) best_dec = dec_arr[i];
+        if (dec_arr[i] < min_dec)  min_dec  = dec_arr[i];
+    }
+    double med_pp   = median_dbl(pp_arr, n_ok);
+    double med_dec  = median_dbl(dec_arr, n_ok);
+    double med_ttft = median_dbl(ttft_arr, n_ok);
+    double med_tau  = median_dbl(tau_arr, n_ok);
+    double med_p50  = median_dbl(p50_arr, n_ok);
+    double med_p95  = median_dbl(p95_arr, n_ok);
+    double med_p99  = median_dbl(p99_arr, n_ok);
+
+    double rss_mib = 0.0, hwm_mib = 0.0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    double temp_c = 0.0;
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "  %-28s [%s] load=%5.2fs cold_ttft=%6.1fms | pp%d med=%6.2f best=%6.2f | "
+            "tg%d med=%6.2f (tau=%.2f itl_p50=%.1fms) | npu_jobs=%llu fb=%llu wait=%.1fms | "
+            "rss=%.0f+wbuf=%.0fMiB | %dMHz %.1fC\n",
+            bt->id, bt->config_class, info.load_s, cold_ttft_ms, n_prompt, med_pp, best_pp,
+            bt->n_decode, med_dec, med_tau, med_p50,
+            (unsigned long long)last_st.npu_jobs_completed,
+            (unsigned long long)last_st.npu_fallback_layers,
+            last_st.npu_exposed_wait_s * 1e3,
+            rss_mib, (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
+            cpu0_mhz, temp_c);
+    if (geomean_suite && geomean_dec > 0.0) {
+        fprintf(stderr,
+                "    -> chat tg128 GeoMean=%6.2f (tau=%.2f) | prose=%5.2f (%.2f) code=%5.2f (%.2f) math=%5.2f (%.2f)\n",
+                geomean_dec, geomean_tau, gm_tps[0], gm_tau[0], gm_tps[1], gm_tau[1], gm_tps[2], gm_tau[2]);
+    }
+
+    tripi_jb_puts(jb, "{\"id\":");
+    tripi_jb_cstr(jb, bt->id);
+    tripi_jb_puts(jb, ",\"config_class\":");
+    tripi_jb_cstr(jb, bt->config_class);
+    tripi_jb_puts(jb, ",\"arch\":");
+    tripi_jb_cstr(jb, info.arch);
+    tripi_jb_puts(jb, ",\"prompt_hash\":");
+    tripi_jb_cstr(jb, prompt_hash);
+    tripi_jb_printf(jb,
+        ",\"prompt_tokens\":%d,\"runs\":%d,\"kv_type\":%d,\"threads\":%d"
+        ",\"load_ms\":%.2f,\"cold_ttft_ms\":%.2f,\"tok_us\":%.1f"
+        ",\"pp_med_tps\":%.2f,\"pp_avg_tps\":%.2f,\"pp_best_tps\":%.2f,\"ttft_med_ms\":%.2f,\"ttft_avg_ms\":%.2f"
+        ",\"tg_tokens\":%d,\"tg_med_tps\":%.2f,\"tg_avg_tps\":%.2f,\"tg_best_tps\":%.2f,\"tg_min_tps\":%.2f"
+        ",\"tg_geomean_tps\":%.2f,\"tg_prose_tps\":%.2f,\"tg_code_tps\":%.2f,\"tg_math_tps\":%.2f"
+        ",\"tau_med\":%.3f,\"tau_geomean\":%.3f,\"tau_prose\":%.3f,\"tau_code\":%.3f,\"tau_math\":%.3f"
+        ",\"itl_p50_ms\":%.2f,\"itl_p95_ms\":%.2f,\"itl_p99_ms\":%.2f"
+        ",\"est_mb_per_tok\":%.2f"
+        ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_map_ms\":%.2f,\"npu_exposed_wait_ms\":%.2f"
+        ",\"gpu_head_dispatches\":%llu"
+        ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"use_pld\":%s,\"stream\":%s"
+        ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"npu_wbuf_mib\":%.1f,\"npu_dma_mib\":%.1f"
+        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        n_prompt, n_ok, info.kv_type, bt->n_threads,
+        info.load_s * 1e3, cold_ttft_ms, tok_us,
+        med_pp, n_ok ? (sum_pp / n_ok) : 0.0, best_pp, med_ttft, n_ok ? (sum_ttft / n_ok) : 0.0,
+        bt->n_decode, med_dec, n_ok ? (sum_dec / n_ok) : 0.0, best_dec, n_ok ? min_dec : 0.0,
+        geomean_dec, gm_tps[0], gm_tps[1], gm_tps[2],
+        med_tau, geomean_tau, gm_tau[0], gm_tau[1], gm_tau[2],
+        med_p50, med_p95, med_p99,
+        last_st.est_active_bytes_per_tok / (1024.0 * 1024.0),
+        (unsigned long long)last_st.npu_jobs_completed,
+        (unsigned long long)last_st.npu_fallback_layers,
+        last_st.npu_exec_s * 1e3, last_st.npu_map_s * 1e3, last_st.npu_exposed_wait_s * 1e3,
+        (unsigned long long)last_st.gpu_head_dispatches,
+        info.has_npu ? "true" : "false",
+        info.has_gpu_head ? "true" : "false",
+        (info.has_mtp && bt->use_mtp) ? "true" : "false",
+        bt->use_pld ? "true" : "false",
+        bt->stream_mode ? "true" : "false",
+        (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
+        (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
+        (double)last_st.npu_dma_bytes / (1024.0 * 1024.0),
+        cpu0_mhz, gpu_mhz, temp_c);
+
+    free(pids);
+    tripi_engine_destroy(eng);
+    return 0;
+}
+
+static int run_child_isolated(const char *self_exe, const char *target_id, int runs,
+                              int n_prompt, bool geomean, char **out_json) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        char rbuf[32], pbuf[32];
+        snprintf(rbuf, sizeof(rbuf), "%d", runs);
+        snprintf(pbuf, sizeof(pbuf), "%d", n_prompt);
+        const char *argv_c[12];
+        int ac = 0;
+        argv_c[ac++] = self_exe;
+        argv_c[ac++] = "--child";
+        argv_c[ac++] = target_id;
+        argv_c[ac++] = "--runs";
+        argv_c[ac++] = rbuf;
+        argv_c[ac++] = "--prompt-tokens";
+        argv_c[ac++] = pbuf;
+        if (geomean) argv_c[ac++] = "--geomean";
+        argv_c[ac] = NULL;
+        execv(self_exe, (char *const *)argv_c);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    for (;;) {
+        if (len + 1024 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); close(pfd[0]); waitpid(pid, NULL, 0); return -1; }
+            buf = nb;
+        }
+        ssize_t got = read(pfd[0], buf + len, cap - len - 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        len += (size_t)got;
+    }
+    close(pfd[0]);
+    buf[len] = '\0';
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status)) {
+        free(buf);
+        return -1;
+    }
+    int code = WEXITSTATUS(status);
+    if (code == 2) { free(buf); return 2; } /* skipped cleanly */
+    if (code != 0) { free(buf); return -1; }
+    *out_json = buf;
+    return 0;
+}
+
+static void bench_recall(TriPiJsonBuf *jb) {
+    char db_dir[] = "/tmp/tripi_bench_recall_XXXXXX";
+    if (!mkdtemp(db_dir)) return;
+    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+    if (!rs) { rmdir(db_dir); return; }
+
+    size_t corp_cap = 262144;
+    char *corp = (char *)malloc(corp_cap + 1024);
+    size_t clen = 0;
+    for (int i = 0; i < 600 && clen < corp_cap; i++) {
+        clen += (size_t)snprintf(corp + clen, corp_cap + 1024 - clen,
+            "module_%03d: handler_fn_%03d manages buffer ring slot_%04d with alignment 4096 bytes "
+            "and CRC32C tag crc_id_%05d on Cortex-A520 cores.\n", i, i, i * 7, 10000 + i * 13);
+    }
+    double ti0 = mono_sec();
+    int n_ch = tripi_recall_store_ingest(rs, "synthetic_repo.c", corp, clen, NULL, NULL, 1200, 150);
+    double ing_ms = (mono_sec() - ti0) * 1e3;
+
+    double fq_sum = 0.0, sq_sum = 0.0;
+    int fm_ok = 0, sp_ok = 0;
+    for (int q = 0; q < 20; q++) {
+        char qbuf[128];
+        snprintf(qbuf, sizeof(qbuf), "Where is crc_id_%05d handled?", 10000 + (q * 25) * 13);
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        double t0 = mono_sec();
+        tripi_recall_store_query(rs, qbuf, strlen(qbuf), 4, true, &hits, &nh);
+        fq_sum += (mono_sec() - t0) * 1e3;
+        if (nh > 0) fm_ok++;
+        tripi_recall_hits_free(hits, nh);
+
+        snprintf(qbuf, sizeof(qbuf), "buffer ring alignment Cortex-A520 module_%03d", q * 25);
+        t0 = mono_sec();
+        tripi_recall_store_query(rs, qbuf, strlen(qbuf), 4, false, &hits, &nh);
+        sq_sum += (mono_sec() - t0) * 1e3;
+        if (nh > 0) sp_ok++;
+        tripi_recall_hits_free(hits, nh);
+    }
+
+    tripi_jb_printf(jb,
+        ",\"a520_recall\":{\"corpus_bytes\":%zu,\"chunks\":%d,\"ingest_ms\":%.2f"
+        ",\"fm_query_avg_ms\":%.3f,\"fm_hits\":%d,\"sparse_query_avg_ms\":%.3f,\"sparse_hits\":%d}",
+        clen, n_ch, ing_ms, fq_sum / 20.0, fm_ok, sq_sum / 20.0, sp_ok);
+
+    free(corp);
+    tripi_recall_store_close(rs);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", db_dir);
+    (void)system(cmd);
+}
+
+int main(int argc, char **argv) {
+    const char *out_path = "bench/v1_pure_c_full_scoreboard.json";
+    const char *filter   = NULL;
+    const char *child_id = NULL;
+    int runs             = 3;
+    int n_prompt         = 512;
+    bool include_stream  = false;
+    bool geomean         = false;
+    bool in_process      = false;
+
+    for (int i = 1; i < argc; i++) {
+        if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) out_path = argv[++i];
+        else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) filter = argv[++i];
+        else if (strcmp(argv[i], "--child") == 0 && i + 1 < argc) child_id = argv[++i];
+        else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) n_prompt = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--include-streaming") == 0) include_stream = true;
+        else if (strcmp(argv[i], "--geomean") == 0) geomean = true;
+        else if (strcmp(argv[i], "--in-process") == 0) in_process = true;
+        else if (strcmp(argv[i], "--quick") == 0) runs = 1;
+    }
+    if (runs < 1) runs = 1;
+    if (n_prompt < 16) n_prompt = 16;
+
+    char root[512];
+    resolve_models_root(root, sizeof(root));
+
+    /* Isolated child mode: execute exactly one target and emit single JSON object to stdout */
+    if (child_id) {
+        for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
+            if (strcmp(TARGETS[i].id, child_id) == 0) {
+                TriPiJsonBuf jb;
+                tripi_jb_init(&jb, 2048);
+                int rc = run_one_target_json(&TARGETS[i], root, runs, n_prompt, geomean, &jb);
+                if (rc == 0) fwrite(jb.buf, 1, jb.len, stdout);
+                tripi_jb_free(&jb);
+                return (rc == 0) ? 0 : ((rc == 2) ? 2 : 1);
+            }
+        }
+        fprintf(stderr, "[bench] unknown --child target '%s'\n", child_id);
+        return 1;
+    }
+
+    char self_exe[1024];
+    ssize_t sl = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
+    if (sl > 0) self_exe[sl] = '\0';
+    else snprintf(self_exe, sizeof(self_exe), "%s", argv[0]);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 16384);
+    tripi_jb_printf(&jb, "{\"engine\":\"tripi-pure-c\",\"timestamp\":%ld,\"runs_per_model\":%d,"
+                         "\"isolated_subprocesses\":%s,\"models\":[",
+                    (long)time(NULL), runs, in_process ? "false" : "true");
+
+    bool first = true;
+    int n_failed = 0;
+    for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
+        if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
+        if (filter && !strstr(TARGETS[i].id, filter)) continue;
+
+        if (in_process) {
+            TriPiJsonBuf item;
+            tripi_jb_init(&item, 2048);
+            int rc = run_one_target_json(&TARGETS[i], root, runs, n_prompt, geomean, &item);
+            if (rc == 0) {
+                if (!first) tripi_jb_putc(&jb, ',');
+                first = false;
+                tripi_jb_puts(&jb, "\n    ");
+                tripi_jb_puts(&jb, item.buf);
+            } else if (rc < 0) {
+                n_failed++;
+            }
+            tripi_jb_free(&item);
+        } else {
+            char *child_json = NULL;
+            int rc = run_child_isolated(self_exe, TARGETS[i].id, runs, n_prompt, geomean, &child_json);
+            if (rc == 0 && child_json && child_json[0]) {
+                if (!first) tripi_jb_putc(&jb, ',');
+                first = false;
+                tripi_jb_puts(&jb, "\n    ");
+                tripi_jb_puts(&jb, child_json);
+            } else if (rc < 0) {
+                fprintf(stderr, "[bench] FAIL isolated child %s failed!\n", TARGETS[i].id);
+                n_failed++;
+            }
+            free(child_json);
+        }
+    }
+
+    tripi_jb_puts(&jb, "\n  ]");
+    if (!filter) bench_recall(&jb);
+    tripi_jb_printf(&jb, ",\"failed_targets\":%d}\n", n_failed);
+
+    FILE *f = fopen(out_path, "wb");
+    if (f) {
+        fwrite(jb.buf, 1, jb.len, f);
+        fclose(f);
+        fprintf(stderr, "[bench] Saved scoreboard -> %s (failed=%d)\n", out_path, n_failed);
+    }
+    fwrite(jb.buf, 1, jb.len, stdout);
+    tripi_jb_free(&jb);
+    return (n_failed == 0) ? 0 : 1;
+}

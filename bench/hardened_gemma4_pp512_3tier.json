@@ -1,0 +1,20 @@
+{
+  "fast": {
+    "n_prompt": 512,
+    "ttft_s": 0.7333,
+    "tps": 698.18,
+    "tok0": 236832
+  },
+  "balanced": {
+    "n_prompt": 512,
+    "ttft_s": 0.7916,
+    "tps": 646.76,
+    "tok0": 236832
+  },
+  "lossless": {
+    "n_prompt": 512,
+    "ttft_s": 1.0607,
+    "tps": 482.69,
+    "tok0": 236832
+  }
+}

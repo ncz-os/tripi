@@ -1,0 +1,1386 @@
+{
+  "benchmark": "TriPi Bounded-KV Resident RAM Gamut A/B Sweep (Gemma 4 E2B q4t-hgsq0 @ 32,768t)",
+  "base_len": 32768,
+  "n_new": 64,
+  "gamut_by_ram": [
+    {
+      "tag": "W256_S64",
+      "w_global": 256,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 8.62,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 1.88,
+      "peak_vmhwm_gib": 5.272,
+      "speed_32k": {
+        "cold_ttft_s": 52.14,
+        "cold_prefill_tps": 628.8,
+        "warm_ttft_s": 3.045,
+        "plain_m1_tps": 29.23,
+        "raw_ms": {
+          "M1": 34.21,
+          "M4": 41.01,
+          "M8": 53.64
+        },
+        "spec_code_tps": 68.69,
+        "spec_prose_tps": 44.03,
+        "spec_gmean_tps": 54.99,
+        "rebase_1m_ms": null
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 2.37441,
+        "ppl": 10.7447,
+        "delta_nll_vs_unbounded": 1.51354,
+        "delta_ppl_pct": 354.28,
+        "kl_vs_unbounded": 1.55334,
+        "kl_p95_vs_unbounded": 7.51895,
+        "top1_agree_pct": 69.27,
+        "hidden_cos_vs_unbounded": 0.790264
+      },
+      "needles": {
+        "native_in_ram": "0/7",
+        "native_hits": 0,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "ACCESS_KEY_77B",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.78,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.75,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "Alex Chen",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.97,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "$\\text{100 bar}$",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.69,
+            "mongrel_ans": "312.5"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": false,
+            "native_ans": "token_alpha9_attestation_seed",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.62,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": false,
+            "native_ans": "$\\text{100 MHz}$",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.28,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": false,
+            "native_ans": "```\nEMERGENCY_MAINTENANCE_OVERRIDE_BADGE\n```",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W512_S64",
+      "w_global": 512,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 10.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 3.38,
+      "peak_vmhwm_gib": 5.361,
+      "speed_32k": {
+        "cold_ttft_s": 55.15,
+        "cold_prefill_tps": 594.6,
+        "warm_ttft_s": 3.054,
+        "plain_m1_tps": 28.89,
+        "raw_ms": {
+          "M1": 34.61,
+          "M4": 42.8,
+          "M8": 56.27
+        },
+        "spec_code_tps": 66.88,
+        "spec_prose_tps": 43.12,
+        "spec_gmean_tps": 53.7,
+        "rebase_1m_ms": 98.22
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 2.35281,
+        "ppl": 10.5151,
+        "delta_nll_vs_unbounded": 1.49194,
+        "delta_ppl_pct": 344.57,
+        "kl_vs_unbounded": 1.5797,
+        "kl_p95_vs_unbounded": 7.63505,
+        "top1_agree_pct": 69.79,
+        "hidden_cos_vs_unbounded": 0.805438
+      },
+      "needles": {
+        "native_in_ram": "1/7",
+        "native_hits": 1,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.82,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.71,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "The provided text does not contain information about the lea",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.29,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "1000 psi",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.2,
+            "mongrel_ans": "312.5"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.32,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": false,
+            "native_ans": "1000000000",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.28,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.64,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W1024_S64",
+      "w_global": 1024,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 13.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 6.38,
+      "peak_vmhwm_gib": 5.364,
+      "speed_32k": {
+        "cold_ttft_s": 60.88,
+        "cold_prefill_tps": 538.5,
+        "warm_ttft_s": 3.189,
+        "plain_m1_tps": 28.45,
+        "raw_ms": {
+          "M1": 35.15,
+          "M4": 45.6,
+          "M8": 61.42
+        },
+        "spec_code_tps": 60.16,
+        "spec_prose_tps": 43.73,
+        "spec_gmean_tps": 51.29,
+        "rebase_1m_ms": 104.43
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 1.89918,
+        "ppl": 6.6804,
+        "delta_nll_vs_unbounded": 1.03831,
+        "delta_ppl_pct": 182.44,
+        "kl_vs_unbounded": 1.2649,
+        "kl_p95_vs_unbounded": 6.72279,
+        "top1_agree_pct": 75.0,
+        "hidden_cos_vs_unbounded": 0.828576
+      },
+      "needles": {
+        "native_in_ram": "2/7",
+        "native_hits": 2,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.9,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.75,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "No information about the lead silicon verification architect",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.67,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.29,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.25,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.23,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.21,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W2048_S64",
+      "w_global": 2048,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 19.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 12.38,
+      "peak_vmhwm_gib": 5.362,
+      "speed_32k": {
+        "cold_ttft_s": 72.51,
+        "cold_prefill_tps": 452.2,
+        "warm_ttft_s": 3.056,
+        "plain_m1_tps": 27.93,
+        "raw_ms": {
+          "M1": 35.81,
+          "M4": 49.03,
+          "M8": 72.2
+        },
+        "spec_code_tps": 58.18,
+        "spec_prose_tps": 36.03,
+        "spec_gmean_tps": 45.78,
+        "rebase_1m_ms": 119.71
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 0.98642,
+        "ppl": 2.6816,
+        "delta_nll_vs_unbounded": 0.12555,
+        "delta_ppl_pct": 13.38,
+        "kl_vs_unbounded": 0.58149,
+        "kl_p95_vs_unbounded": 3.12634,
+        "top1_agree_pct": 88.02,
+        "hidden_cos_vs_unbounded": 0.886062
+      },
+      "needles": {
+        "native_in_ram": "3/7",
+        "native_hits": 3,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.48,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.31,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "Alex Chen",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.27,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "100 psi",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.56,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W4096_S64",
+      "w_global": 4096,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 31.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 24.38,
+      "peak_vmhwm_gib": 5.401,
+      "speed_32k": {
+        "cold_ttft_s": 93.9,
+        "cold_prefill_tps": 349.2,
+        "warm_ttft_s": 3.121,
+        "plain_m1_tps": 25.71,
+        "raw_ms": {
+          "M1": 38.9,
+          "M4": 59.07,
+          "M8": 94.47
+        },
+        "spec_code_tps": 47.49,
+        "spec_prose_tps": 32.21,
+        "spec_gmean_tps": 39.11,
+        "rebase_1m_ms": 152.87
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 1.07878,
+        "ppl": 2.9411,
+        "delta_nll_vs_unbounded": 0.21791,
+        "delta_ppl_pct": 24.35,
+        "kl_vs_unbounded": 0.379,
+        "kl_p95_vs_unbounded": 2.0998,
+        "top1_agree_pct": 90.62,
+        "hidden_cos_vs_unbounded": 0.912421
+      },
+      "needles": {
+        "native_in_ram": "4/7",
+        "native_hits": 4,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.71,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.33,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "The provided text does not contain information about the lea",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.25,
+            "mongrel_ans": "Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": true,
+            "native_ans": "312.5 bar",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.3,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.33,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W8192_S64",
+      "w_global": 8192,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 55.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 48.38,
+      "peak_vmhwm_gib": 5.445,
+      "speed_32k": {
+        "cold_ttft_s": 133.37,
+        "cold_prefill_tps": 245.8,
+        "warm_ttft_s": 3.22,
+        "plain_m1_tps": 23.03,
+        "raw_ms": {
+          "M1": 43.42,
+          "M4": 79.26,
+          "M8": 139.9
+        },
+        "spec_code_tps": 33.7,
+        "spec_prose_tps": 26.79,
+        "spec_gmean_tps": 30.05,
+        "rebase_1m_ms": 224.28
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 0.94933,
+        "ppl": 2.584,
+        "delta_nll_vs_unbounded": 0.08846,
+        "delta_ppl_pct": 9.25,
+        "kl_vs_unbounded": 0.29564,
+        "kl_p95_vs_unbounded": 1.39025,
+        "top1_agree_pct": 91.67,
+        "hidden_cos_vs_unbounded": 0.93026
+      },
+      "needles": {
+        "native_in_ram": "5/7",
+        "native_hits": 5,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.44,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.34,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": true,
+            "native_ans": "Elena Vance",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.17,
+            "mongrel_ans": "Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": true,
+            "native_ans": "312.5 bar",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.27,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.25,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.19,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W16384_S64",
+      "w_global": 16384,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 103.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 96.38,
+      "peak_vmhwm_gib": 5.548,
+      "speed_32k": {
+        "cold_ttft_s": 194.56,
+        "cold_prefill_tps": 168.5,
+        "warm_ttft_s": 3.475,
+        "plain_m1_tps": 18.74,
+        "raw_ms": {
+          "M1": 53.37,
+          "M4": 118.49,
+          "M8": 232.4
+        },
+        "spec_code_tps": 23.3,
+        "spec_prose_tps": 17.91,
+        "spec_gmean_tps": 20.43,
+        "rebase_1m_ms": 357.11
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 0.91158,
+        "ppl": 2.4882,
+        "delta_nll_vs_unbounded": 0.05071,
+        "delta_ppl_pct": 5.2,
+        "kl_vs_unbounded": 0.09421,
+        "kl_p95_vs_unbounded": 0.53711,
+        "top1_agree_pct": 94.79,
+        "hidden_cos_vs_unbounded": 0.967276
+      },
+      "needles": {
+        "native_in_ram": "6/7",
+        "native_hits": 6,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.94,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": true,
+            "native_ans": "48219",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.36,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": true,
+            "native_ans": "Elena Vance",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.26,
+            "mongrel_ans": "Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": true,
+            "native_ans": "312.5 bar",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.27,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.17,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "unbounded_32k",
+      "w_global": 0,
+      "sinks": 0,
+      "is_unbounded": true,
+      "logical_tmax": 33792,
+      "resident_kv_mib": 204.75,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 198.0,
+      "peak_vmhwm_gib": 4.461,
+      "speed_32k": {
+        "cold_ttft_s": 244.34,
+        "cold_prefill_tps": 134.2,
+        "warm_ttft_s": 4.011,
+        "plain_m1_tps": 13.59,
+        "raw_ms": {
+          "M1": 73.57,
+          "M4": 205.38,
+          "M8": 409.25
+        },
+        "spec_code_tps": 14.52,
+        "spec_prose_tps": 12.32,
+        "spec_gmean_tps": 13.38,
+        "rebase_1m_ms": null
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 0.86087,
+        "ppl": 2.3652,
+        "kl_vs_unbounded": 0.0,
+        "top1_agree_pct": 100.0,
+        "hidden_cos_vs_unbounded": 1.0
+      },
+      "needles": {
+        "native_in_ram": "7/7",
+        "native_hits": 7,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": true,
+            "native_ans": "COBALT-7391-ZETA",
+            "mongrel_hit": true,
+            "mongrel_ms": 7.03,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": true,
+            "native_ans": "48219",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.75,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": true,
+            "native_ans": "Elena Vance",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.57,
+            "mongrel_ans": "Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": true,
+            "native_ans": "312.5 bar",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.68,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.57,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.67,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.68,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    }
+  ],
+  "sink_ablation_w2048": [
+    {
+      "tag": "W2048_S0",
+      "w_global": 2048,
+      "sinks": 0,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 19.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 12.38,
+      "peak_vmhwm_gib": 5.373,
+      "speed_32k": {
+        "cold_ttft_s": 72.09,
+        "cold_prefill_tps": 454.8,
+        "warm_ttft_s": 3.063,
+        "plain_m1_tps": 27.53,
+        "raw_ms": {
+          "M1": 36.32,
+          "M4": 49.47,
+          "M8": 71.95
+        },
+        "spec_code_tps": 64.31,
+        "spec_prose_tps": 40.56,
+        "spec_gmean_tps": 51.07,
+        "rebase_1m_ms": 118.12
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 1.2062,
+        "ppl": 3.3408,
+        "delta_nll_vs_unbounded": 0.34533,
+        "delta_ppl_pct": 41.25,
+        "kl_vs_unbounded": 0.83777,
+        "kl_p95_vs_unbounded": 5.84698,
+        "top1_agree_pct": 83.85,
+        "hidden_cos_vs_unbounded": 0.867006
+      },
+      "needles": {
+        "native_in_ram": "3/7",
+        "native_hits": 3,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "PASSKEY",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.37,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 80",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.37,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "Lead Silicon Verification Architect",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.28,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.24,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W2048_S16",
+      "w_global": 2048,
+      "sinks": 16,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 19.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 12.38,
+      "peak_vmhwm_gib": 5.375,
+      "speed_32k": {
+        "cold_ttft_s": 72.01,
+        "cold_prefill_tps": 455.3,
+        "warm_ttft_s": 3.052,
+        "plain_m1_tps": 27.72,
+        "raw_ms": {
+          "M1": 36.08,
+          "M4": 48.97,
+          "M8": 72.56
+        },
+        "spec_code_tps": 58.09,
+        "spec_prose_tps": 41.08,
+        "spec_gmean_tps": 48.85,
+        "rebase_1m_ms": 120.45
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 1.00391,
+        "ppl": 2.7289,
+        "delta_nll_vs_unbounded": 0.14303,
+        "delta_ppl_pct": 15.38,
+        "kl_vs_unbounded": 0.62543,
+        "kl_p95_vs_unbounded": 4.07876,
+        "top1_agree_pct": 87.5,
+        "hidden_cos_vs_unbounded": 0.88168
+      },
+      "needles": {
+        "native_in_ram": "3/7",
+        "native_hits": 3,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.42,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.28,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "Alex Chen",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.33,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "The provided code snippet does not contain information about",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.16,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.62,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.21,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W2048_S64",
+      "w_global": 2048,
+      "sinks": 64,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 19.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 12.38,
+      "peak_vmhwm_gib": 5.362,
+      "speed_32k": {
+        "cold_ttft_s": 72.51,
+        "cold_prefill_tps": 452.2,
+        "warm_ttft_s": 3.056,
+        "plain_m1_tps": 27.93,
+        "raw_ms": {
+          "M1": 35.81,
+          "M4": 49.03,
+          "M8": 72.2
+        },
+        "spec_code_tps": 58.18,
+        "spec_prose_tps": 36.03,
+        "spec_gmean_tps": 45.78,
+        "rebase_1m_ms": 119.71
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 0.98642,
+        "ppl": 2.6816,
+        "delta_nll_vs_unbounded": 0.12555,
+        "delta_ppl_pct": 13.38,
+        "kl_vs_unbounded": 0.58149,
+        "kl_p95_vs_unbounded": 3.12634,
+        "top1_agree_pct": 88.02,
+        "hidden_cos_vs_unbounded": 0.886062
+      },
+      "needles": {
+        "native_in_ram": "3/7",
+        "native_hits": 3,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.48,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.31,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "Alex Chen",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.27,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "100 psi",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.15,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.56,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.22,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "W2048_S128",
+      "w_global": 2048,
+      "sinks": 128,
+      "is_unbounded": false,
+      "logical_tmax": 1048576,
+      "resident_kv_mib": 19.12,
+      "local_kv_mib": 6.75,
+      "global_kv_mib": 12.38,
+      "peak_vmhwm_gib": 5.376,
+      "speed_32k": {
+        "cold_ttft_s": 72.03,
+        "cold_prefill_tps": 455.2,
+        "warm_ttft_s": 3.059,
+        "plain_m1_tps": 27.92,
+        "raw_ms": {
+          "M1": 35.82,
+          "M4": 49.19,
+          "M8": 72.53
+        },
+        "spec_code_tps": 54.9,
+        "spec_prose_tps": 39.55,
+        "spec_gmean_tps": 46.6,
+        "rebase_1m_ms": 119.12
+      },
+      "quality_vs_unbounded_32k": {
+        "n_eval": 191,
+        "mean_nll": 1.06457,
+        "ppl": 2.8996,
+        "delta_nll_vs_unbounded": 0.2037,
+        "delta_ppl_pct": 22.59,
+        "kl_vs_unbounded": 0.56446,
+        "kl_p95_vs_unbounded": 3.32079,
+        "top1_agree_pct": 88.02,
+        "hidden_cos_vs_unbounded": 0.888674
+      },
+      "needles": {
+        "native_in_ram": "3/7",
+        "native_hits": 3,
+        "with_mongrel_a520": "7/7",
+        "mongrel_hits": 7,
+        "details": [
+          {
+            "dist": 24000,
+            "pos": 8768,
+            "label": "DIST_24000_COBALT",
+            "native_hit": false,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 4.53,
+            "mongrel_ans": "COBALT-7391-ZETA"
+          },
+          {
+            "dist": 12000,
+            "pos": 20768,
+            "label": "DIST_12000_PORT",
+            "native_hit": false,
+            "native_ans": "TCP port 8080",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.25,
+            "mongrel_ans": "48219"
+          },
+          {
+            "dist": 6000,
+            "pos": 26768,
+            "label": "DIST_6000_ENGINEER",
+            "native_hit": false,
+            "native_ans": "The provided text does not contain the name of the lead sili",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "Dr. Elena Vance"
+          },
+          {
+            "dist": 3000,
+            "pos": 29768,
+            "label": "DIST_3000_COOLANT",
+            "native_hit": false,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.18,
+            "mongrel_ans": "312.5 bar"
+          },
+          {
+            "dist": 1500,
+            "pos": 31268,
+            "label": "DIST_1500_CIPHER",
+            "native_hit": true,
+            "native_ans": "A9-QUARTZ-8842",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.25,
+            "mongrel_ans": "A9-QUARTZ-8842"
+          },
+          {
+            "dist": 700,
+            "pos": 32068,
+            "label": "DIST_700_FREQ",
+            "native_hit": true,
+            "native_ans": "19.440 MHz",
+            "mongrel_hit": true,
+            "mongrel_ms": 2.32,
+            "mongrel_ans": "19.440 MHz"
+          },
+          {
+            "dist": 250,
+            "pos": 32518,
+            "label": "DIST_250_BADGE",
+            "native_hit": true,
+            "native_ans": "EMERG-507-KYOTO",
+            "mongrel_hit": true,
+            "mongrel_ms": 1.58,
+            "mongrel_ans": "EMERG-507-KYOTO"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,416 @@
+/*
+ * tripi_dense27b.c - Pure-C 3-Way Cooperative Dense-27B Engine
+ * (Zhouyi V3 NPU TNPU0002 + 7x Cortex-A720 + Mali-G720 GPU Head).
+ */
+#define _GNU_SOURCE
+
+#include "tripi_dense27b.h"
+#include "tripi_v2.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+struct TriPiDense27BRunner {
+    TriPiNpuDense27B  *npu;
+    TriPiNpuDenseInfo  info;
+    int                geoms_asc[TRIPI_NPU_MAX_GEOMS];
+    int                geoms_desc[TRIPI_NPU_MAX_GEOMS];
+    int                n_geoms;
+    int                max_geom;
+    bool               m1_use_cpu;
+    int                last_error;
+    TriPiDense27BStats stats;
+};
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void set_err(char *buf, size_t cap, const char *fmt, ...) {
+    if (!buf || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+}
+
+static int cmp_int_asc(const void *a, const void *b) {
+    int ia = *(const int *)a, ib = *(const int *)b;
+    return (ia > ib) - (ia < ib);
+}
+
+TriPiDense27BRunner *tripi_dense27b_open(
+    const char *npu_cache_dir,
+    const TriPiGguf *gguf,
+    int model_nl,
+    int model_H,
+    int model_FF,
+    int m1_cpu_override,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!npu_cache_dir || !npu_cache_dir[0] || !gguf) {
+        set_err(err_buf, err_cap, "invalid arguments to tripi_dense27b_open");
+        return NULL;
+    }
+
+    TriPiDenseBundleHeader hdr;
+    if (tripi_npu_dense_validate_dir(npu_cache_dir, &hdr, err_buf, err_cap) != 0) {
+        return NULL;
+    }
+    if (hdr.nl != model_nl || hdr.H != model_H || hdr.FF != model_FF) {
+        set_err(err_buf, err_cap,
+                "TNPU0002 shape mismatch: bundle=(%d,%d,%d) vs GGUF=(%d,%d,%d)",
+                hdr.nl, hdr.H, hdr.FF, model_nl, model_H, model_FF);
+        return NULL;
+    }
+    if (hdr.fmt == TRIPI_NPU_DENSE_FMT_TERN) {
+        const TriPiGgufTensor *g0 = tripi_gguf_find_tensor(gguf, "blk.0.ffn_gate.weight");
+        const char *tname = NULL;
+        if (!g0 || tripi_ggml_type_info(g0->ggml_type, &tname, NULL, NULL) != 0 ||
+            !tname || (strcmp(tname, "PQ2_0") != 0 && strcmp(tname, "TQ1_0") != 0)) {
+            set_err(err_buf, err_cap,
+                    "refusing to pair native ternary TNPU0002 with non-ternary GGUF (%s)",
+                    tname ? tname : "unknown");
+            return NULL;
+        }
+    }
+
+    TriPiNpuDense27B *npu = tripi_npu_dense_open(npu_cache_dir, err_buf, err_cap);
+    if (!npu) return NULL;
+
+    TriPiDense27BRunner *r = (TriPiDense27BRunner *)calloc(1, sizeof(TriPiDense27BRunner));
+    if (!r) {
+        tripi_npu_dense_close(npu);
+        set_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    r->npu = npu;
+    tripi_npu_dense_info(npu, &r->info);
+    r->n_geoms = r->info.n_geoms;
+    if (r->n_geoms <= 0 || r->n_geoms > TRIPI_NPU_MAX_GEOMS) {
+        tripi_dense27b_close(r);
+        set_err(err_buf, err_cap, "TNPU0002 has no geometries");
+        return NULL;
+    }
+    for (int i = 0; i < r->n_geoms; i++) r->geoms_asc[i] = r->info.geoms[i];
+    qsort(r->geoms_asc, (size_t)r->n_geoms, sizeof(int), cmp_int_asc);
+    for (int i = 0; i < r->n_geoms; i++) r->geoms_desc[i] = r->geoms_asc[r->n_geoms - 1 - i];
+    r->max_geom = r->geoms_desc[0];
+
+    /* Independent M=1 policy: Bonsai PQ2_0 CPU (5.22 tok/s) beats hetero M=1 (4.59 tok/s). */
+    if (m1_cpu_override >= 0) {
+        r->m1_use_cpu = (m1_cpu_override != 0);
+    } else {
+        const char *env = getenv("TRIPI_D27_M1_CPU");
+        if (env && env[0]) r->m1_use_cpu = (atoi(env) != 0);
+        else               r->m1_use_cpu = (r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN);
+    }
+    return r;
+}
+
+void tripi_dense27b_close(TriPiDense27BRunner *r) {
+    if (!r) return;
+    if (r->npu) tripi_npu_dense_close(r->npu);
+    free(r);
+}
+
+void tripi_dense27b_info(const TriPiDense27BRunner *r, TriPiNpuDenseInfo *out) {
+    if (r && out) *out = r->info;
+}
+
+void tripi_dense27b_stats(const TriPiDense27BRunner *r, TriPiDense27BStats *out) {
+    if (!r || !out) return;
+    *out = r->stats;
+    if (r->npu) {
+        TriPiNpuMoeStats ns;
+        tripi_npu_dense_stats(r->npu, &ns);
+        out->npu_jobs_submitted = ns.jobs_submitted;
+        out->npu_jobs_completed = ns.jobs_completed;
+    }
+}
+
+void tripi_dense27b_reset_stats(TriPiDense27BRunner *r) {
+    if (!r) return;
+    memset(&r->stats, 0, sizeof(r->stats));
+    if (r->npu) tripi_npu_dense_reset_stats(r->npu);
+}
+
+bool tripi_dense27b_uses_cpu_m1(const TriPiDense27BRunner *r) {
+    return r ? r->m1_use_cpu : false;
+}
+
+void tripi_dense27b_set_cpu_m1(TriPiDense27BRunner *r, bool use_cpu_m1) {
+    if (r) r->m1_use_cpu = use_cpu_m1;
+}
+
+int tripi_dense27b_is_quarantined(const TriPiDense27BRunner *r) {
+    if (!r || !r->npu) return 1;
+    return tripi_npu_dense_is_quarantined(r->npu);
+}
+
+int tripi_dense27b_last_error(const TriPiDense27BRunner *r) {
+    if (!r) return -1;
+    int ne = r->npu ? tripi_npu_dense_last_error(r->npu) : -1;
+    return r->last_error ? r->last_error : ne;
+}
+
+int tripi_dense27b_plan_chunks(const TriPiDense27BRunner *r, int n, int *out_chunks, int max_chunks) {
+    if (!r || n <= 0 || !out_chunks || max_chunks <= 0) return -1;
+    int count = 0;
+    int rem = n;
+    while (rem > 0) {
+        if (count >= max_chunks) return -1;
+        int picked = 0;
+        for (int i = 0; i < r->n_geoms; i++) {
+            if (rem >= r->geoms_desc[i]) {
+                picked = r->geoms_desc[i];
+                break;
+            }
+        }
+        if (picked <= 0) picked = rem;
+        out_chunks[count++] = picked;
+        rem -= picked;
+    }
+    return count;
+}
+
+int tripi_dense27b_pick_verify_geom(const TriPiDense27BRunner *r, int n) {
+    if (!r || n <= 0) return -1;
+    for (int i = 0; i < r->n_geoms; i++) {
+        if (r->geoms_asc[i] >= n) return r->geoms_asc[i];
+    }
+    return -1;
+}
+
+static void zero_pad_hin(float *va_hin, int n, int m_geom, int stride) {
+    if (n >= m_geom) return;
+    size_t pad_bytes = (size_t)(m_geom - n) * (size_t)stride * sizeof(float);
+    memset(va_hin + (size_t)n * (size_t)stride, 0, pad_bytes);
+}
+
+int tripi_dense27b_forward_chunk(
+    TriPiDense27BRunner *r,
+    const int32_t *ids_opt,
+    const float *embeds_opt,
+    int n,
+    int pos0
+) {
+    if (!r || !r->npu || n <= 0 || (!ids_opt && !embeds_opt)) return -1;
+    if (tripi_npu_dense_is_quarantined(r->npu)) {
+        r->last_error = -2;
+        return -2;
+    }
+    int m_geom = tripi_dense27b_pick_verify_geom(r, n);
+    if (m_geom <= 0) return -1;
+    int gi = tripi_npu_dense_geom_index(r->npu, m_geom);
+    if (gi < 0) return -1;
+
+    const TriPiNpuDenseInfo *in = &r->info;
+    float *va_hin   = (float *)in->va_hin;
+    const float *va_dout  = (const float *)in->va_dout[gi];
+    const float *va_aout  = (const float *)in->va_aout[gi];
+    const float *va_woout = (const float *)in->va_woout[gi];
+    if (!va_hin || !va_dout) return -1;
+
+    const int nl     = in->nl;
+    const int H      = in->H;
+    const int FF     = in->FF;
+    const int ff_npu = in->ff_npu;
+    const int an_m   = (in->attn_npu > 0 && va_aout) ? in->attn_npu_m[gi] : 0;
+    const bool use_dual_attn = (an_m > 0);
+    const bool use_dual_wo   = (use_dual_attn && in->wo_npu > 0 && in->wo_enabled[gi] && va_woout != NULL);
+
+    if (embeds_opt) tripi_v2_moe_embed_override(embeds_opt, n);
+    else            tripi_v2_moe_embed_batch(ids_opt, n);
+
+    if (tripi_npu_dense_prefetch_async(r->npu, 0) != 0) {
+        r->last_error = -11;
+        return -11;
+    }
+
+    for (int l = 0; l < nl; l++) {
+        double ta0 = mono_sec();
+        if (use_dual_attn) {
+            tripi_v2_moe_dense_attn_start(l, n, pos0, va_hin);
+            zero_pad_hin(va_hin, n, m_geom, H);
+            if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_ATTN, l, m_geom) != 0) {
+                r->last_error = -12;
+                return -12;
+            }
+            tripi_v2_moe_dense_attn_cpu(l, n, pos0, an_m);
+            double tw0 = mono_sec();
+            double dt_na = tripi_npu_dense_wait(r->npu);
+            double tw1 = mono_sec();
+            if (dt_na < 0.0) {
+                r->last_error = -13;
+                return -13;
+            }
+            r->stats.npu_exec_s += dt_na;
+            r->stats.exposed_npu_wait_s += (tw1 - tw0);
+
+            if (use_dual_wo) {
+                double two0 = mono_sec();
+                tripi_v2_moe_dense_attn_finish_pre_wo(l, n, pos0, an_m, va_aout, va_hin);
+                zero_pad_hin(va_hin, n, m_geom, in->wo_k);
+                if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_WO, l, m_geom) != 0) {
+                    r->last_error = -12;
+                    return -12;
+                }
+                tripi_v2_moe_dense_attn_wo_cpu(l, n, in->wo_npu);
+                double tww0 = mono_sec();
+                double dt_wo = tripi_npu_dense_wait(r->npu);
+                double tww1 = mono_sec();
+                if (dt_wo < 0.0) {
+                    r->last_error = -13;
+                    return -13;
+                }
+                r->stats.npu_exec_s += dt_wo;
+                r->stats.exposed_npu_wait_s += (tww1 - tww0);
+                r->stats.wo_s += (tww1 - two0);
+                tripi_v2_moe_dense_attn_wo_merge_prep(l, n, in->wo_npu, va_woout, va_hin);
+            } else {
+                tripi_v2_moe_dense_attn_finish_prep(l, n, pos0, an_m, va_aout, va_hin);
+            }
+            zero_pad_hin(va_hin, n, m_geom, H);
+        } else {
+            tripi_v2_moe_dense_attn_prep(l, n, pos0, va_hin, NULL);
+            zero_pad_hin(va_hin, n, m_geom, H);
+        }
+        double ta1 = mono_sec();
+        r->stats.attn_s += (ta1 - ta0);
+
+        /* Phase 3: FFN (NPU [0..ff_npu) || 7x A720 [ff_npu..FF)) */
+        double tb0 = mono_sec();
+        if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_FFN, l, m_geom) != 0) {
+            r->last_error = -12;
+            return -12;
+        }
+        double tc0 = mono_sec();
+        tripi_v2_moe_dense_ffn_slice(l, n, ff_npu, FF);
+        double tc1 = mono_sec();
+        r->stats.cpu_ffn_s += (tc1 - tc0);
+
+        double dt_nf = tripi_npu_dense_wait(r->npu);
+        double tb1 = mono_sec();
+        if (dt_nf < 0.0) {
+            r->last_error = -13;
+            return -13;
+        }
+        r->stats.npu_exec_s += dt_nf;
+        r->stats.exposed_npu_wait_s += (tb1 - tc1);
+        r->stats.ffn_wall_s += (tb1 - tb0);
+
+        if (l + 1 < nl) {
+            if (tripi_npu_dense_prefetch_async(r->npu, l + 1) != 0) {
+                r->last_error = -11;
+                return -11;
+            }
+        }
+        tripi_v2_moe_dense_merge(n, va_dout, NULL);
+        r->stats.merge_s += (mono_sec() - tb1);
+        r->stats.layers_run++;
+
+        if (tripi_v2_moe_get_last_error() != 0) {
+            r->last_error = tripi_v2_moe_get_last_error();
+            return r->last_error;
+        }
+    }
+
+    tripi_v2_moe_capture_final_aux(n);
+    r->stats.chunks_run++;
+    return 0;
+}
+
+int tripi_dense27b_prefill(
+    TriPiDense27BRunner *r,
+    const int32_t *ids_opt,
+    const float *embeds_opt,
+    int n,
+    int pos0,
+    float *out_x_raw,
+    float *out_h_norm,
+    float *out_all_h_opt,
+    float *out_all_aux_opt,
+    int n_aux
+) {
+    if (!r || n <= 0 || (!ids_opt && !embeds_opt)) return -1;
+    int chunks[1024];
+    int nc = tripi_dense27b_plan_chunks(r, n, chunks, 1024);
+    if (nc <= 0) return -1;
+
+    const int H = r->info.H;
+    int done = 0;
+    int last_cur = 0;
+    for (int ci = 0; ci < nc; ci++) {
+        int cur = chunks[ci];
+        int rc = tripi_dense27b_forward_chunk(
+            r,
+            ids_opt    ? (ids_opt + done) : NULL,
+            embeds_opt ? (embeds_opt + (size_t)done * (size_t)H) : NULL,
+            cur,
+            pos0 + done
+        );
+        if (rc != 0) return rc;
+        if (out_all_h_opt) {
+            tripi_v2_moe_get_all_h_norm(cur, out_all_h_opt + (size_t)done * (size_t)H);
+        }
+        if (out_all_aux_opt && n_aux > 0) {
+            tripi_v2_moe_get_aux(out_all_aux_opt + (size_t)done * (size_t)n_aux * (size_t)H, cur);
+        }
+        done += cur;
+        last_cur = cur;
+    }
+
+    if (out_x_raw || out_h_norm) {
+        tripi_v2_moe_get_last_x(last_cur, out_x_raw, out_h_norm);
+    }
+    return 0;
+}
+
+int tripi_dense27b_body_step(
+    TriPiDense27BRunner *r,
+    int32_t tok,
+    int pos,
+    float *out_x_raw,
+    float *out_h_norm
+) {
+    if (!r) return -1;
+    if (r->m1_use_cpu) {
+        tripi_v2_moe_body_step(tok, pos, out_x_raw, out_h_norm);
+        return tripi_v2_moe_get_last_error();
+    }
+    int rc = tripi_dense27b_forward_chunk(r, &tok, NULL, 1, pos);
+    if (rc != 0) return rc;
+    if (out_x_raw || out_h_norm) {
+        tripi_v2_moe_get_last_x(1, out_x_raw, out_h_norm);
+    }
+    return 0;
+}
+
+int tripi_dense27b_verify_body(
+    TriPiDense27BRunner *r,
+    const int32_t *toks,
+    int m_ver,
+    int pos0,
+    float *out_h_all
+) {
+    if (!r || !toks || m_ver <= 0 || !out_h_all) return -1;
+    if (tripi_dense27b_pick_verify_geom(r, m_ver) < 0) return -1;
+
+    if (tripi_v2_moe_set_spec_capture(1, m_ver) != 0) {
+        r->last_error = -12;
+        return -12;
+    }
+    int rc = tripi_dense27b_forward_chunk(r, toks, NULL, m_ver, pos0);
+    (void)tripi_v2_moe_set_spec_capture(0, 0);
+    if (rc != 0) return rc;
+
+    tripi_v2_moe_get_all_h_norm(m_ver, out_h_all);
+    return 0;
+}

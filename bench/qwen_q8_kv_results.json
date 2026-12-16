@@ -1,0 +1,112 @@
+{
+  "hardware": "Orange Pi 6 Plus (CIX P1, 32 GiB LPDDR5)",
+  "timestamp": "2026-12-15T21:08:39Z",
+  "smallthinker_determinism": {
+    "plain_0_eq_1": true,
+    "m1_verify_eq_step": true,
+    "tokens_checked": 25
+  },
+  "qwen35_q8_kv": {
+    "kv_32k_f16_mib": 640.0,
+    "kv_32k_q8_mib": 340.0,
+    "kv_32k_q8_ring2048_mib": 26.56,
+    "q8_reduction_pct": 46.88,
+    "q8_ring_reduction_pct": 95.85,
+    "rss_32k_f16_mib": 12224.3,
+    "rss_32k_q8_mib": 11893.5,
+    "rss_32k_q8_ring_mib": 11564.2,
+    "f16": {
+      "label": "f16",
+      "kv_format": "f16",
+      "kv_mib": 80.0,
+      "pp512_tps": 66.8,
+      "tg128_tps": 13.58
+    },
+    "q8_0": {
+      "label": "q8_0",
+      "kv_format": "q8_0",
+      "kv_mib": 42.5,
+      "pp512_tps": 116.83,
+      "tg128_tps": 16.8
+    },
+    "q8_0_ring2048": {
+      "label": "q8_0_ring2048",
+      "kv_format": "q8_0",
+      "kv_mib": 26.56,
+      "pp512_tps": 116.47,
+      "tg128_tps": 17.07
+    },
+    "prefill_kl_f16_vs_q8": 0.000112,
+    "top1_match_first32": "32/32",
+    "top1_pf_match": true
+  },
+  "qwen4_q8_kv": {
+    "kv_32k_pre_ring_baseline_mib": 840.0,
+    "kv_32k_f16_with_idx_ring_mib": 748.35,
+    "kv_32k_q8_with_idx_ring_mib": 418.35,
+    "reduction_vs_pre_ring_pct": 50.2,
+    "rss_32k_f16_mib": 5701.9,
+    "rss_32k_q8_mib": 5979.1,
+    "f16": {
+      "label": "f16",
+      "kv_format": "f16",
+      "kv_mib": 93.85,
+      "pp512_tps": 52.16,
+      "tg128_tps": 11.42
+    },
+    "q8_0": {
+      "label": "q8_0",
+      "kv_format": "q8_0",
+      "kv_mib": 52.6,
+      "pp512_tps": 85.78,
+      "tg128_tps": 12.2
+    },
+    "prefill_kl_f16_vs_q8": 1.1e-05,
+    "top1_match_first32": "32/32",
+    "qsa_sparse_2100_kl_f16_vs_q8": 3.9e-05,
+    "qsa_sparse_2100_top1_match": "16/16"
+  },
+  "qwen4_hybrid_pld_mtp": {
+    "prompt_tokens": 768,
+    "bit_exact_parity": false,
+    "mtp_only": {
+      "prefill_s": 9.811,
+      "decode_s": 7.888,
+      "n_gen": 127,
+      "decode_tps": 16.1,
+      "passes": 46,
+      "tok_per_pass": 2.76,
+      "drafted": 136,
+      "accepted": 81,
+      "accept_rate": 0.596,
+      "avg_draft_ms": 16.71,
+      "avg_verify_ms": 152.19,
+      "avg_rollback_ms": 2.01,
+      "pld_hits": 0,
+      "pld_l1_accepted": 0,
+      "pld_l2_accepted": 0,
+      "mtp_accepted": 81,
+      "corpus_tokens": 0
+    },
+    "hybrid_pld_mtp": {
+      "prefill_s": 9.348,
+      "decode_s": 5.39,
+      "n_gen": 127,
+      "decode_tps": 23.56,
+      "passes": 25,
+      "tok_per_pass": 5.08,
+      "drafted": 129,
+      "accepted": 102,
+      "accept_rate": 0.791,
+      "avg_draft_ms": 7.95,
+      "avg_verify_ms": 204.42,
+      "avg_rollback_ms": 2.2,
+      "pld_hits": 11,
+      "pld_l1_accepted": 77,
+      "pld_l2_accepted": 0,
+      "mtp_accepted": 25,
+      "corpus_tokens": 0
+    },
+    "speedup_x": 1.463
+  }
+}

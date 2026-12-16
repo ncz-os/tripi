@@ -1,0 +1,9 @@
+#version 460
+// Minimal single-thread shader writing a sequence counter to HOST_COHERENT memory
+// to measure pure PanVK submit + wait latency (fence wait vs fence poll vs coherent flag poll).
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) coherent writeonly buffer FlagBuf { uint flag[]; };
+layout(push_constant) uniform PC { uint seq; };
+void main() {
+    flag[0] = seq;
+}

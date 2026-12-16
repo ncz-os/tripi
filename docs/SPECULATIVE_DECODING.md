@@ -1,0 +1,75 @@
+# Speculative decoding and SoloSpec
+
+[TriPi documentation](../README.md)
+
+A drafter proposes tokens. The target checks them in a batch and commits the accepted path. The gain depends on how much work each accepted token saves. On Qwen3.8-27B, DFlash2 reaches **7.70 tok/s**. With just a SoloSpec adapter, the best tested chain reaches **4.86 tok/s**, 2.01x plain generation.
+
+## Choosing a drafter
+
+| Method | How it proposes tokens |
+| :--- | :--- |
+| Prompt lookup decoding (PLD) | Pure-C Two-Level hash-indexed drafter (`csrc/tripi_pld.c`) reusing continuations from local prompt/output history (L1) and optional A520-indexed repo spans (L2). |
+| Native multi-token prediction (MTP) | Uses a built-in prediction head (`--mtp`), including Qwen4 `blk.40`, and combines seamlessly with PLD (`--mtp --pld` Hybrid mode). |
+| Eagle3 | Pure-C Eagle3 speculative verification path (`--eagle3-spec` in `csrc/tripi_engine_c.c` + `csrc/tripi_gptoss.inc`). |
+| DFlash2 | A separate lightweight drafter (`csrc/tripi_dflash2.inc`), including `z-lab/Qwen3.8-27B-DFlash2` for 27B models. |
+| DSpark | Gemma uses tree proposals with prompt lookup (`csrc/tripi_dflash2.inc`). Qwen3.5 uses `jinzex/DSpark`. |
+| Watch-Your-Norms (WYN) | Self-speculation skips selected layers for the draft. |
+| External GGUF | A second model shares the `libtripi_v4.so` runtime after tokenizer and memory checks. |
+| SoloSpec | A LoRA adapter lets the target generate its own proposals (available opt-in via `--solospec`; DFlash2 remains faster on LPDDR5). |
+
+## Verification and adaptive skipping
+
+Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc)) checks branching proposals and compacts the accepted KV path in `O(1)` for `f16`, `q8_0` and `q4_0`. The adaptive controller can skip drafting before paying its cost. See [batched stochastic verification](BENCHMARKS.md#neon-stochastic-verification) for sampling results.
+
+### Pure-C Two-Level PLD and Hybrid PLD+MTP
+
+[`csrc/tripi_pld.c`](../csrc/tripi_pld.c) and [`csrc/tripi_engine_c.c`](../csrc/tripi_engine_c.c) implement a zero-allocation Two-Level Prompt Lookup Drafter (L1 local context + L2 A520 corpus blocks separated by `-1` sentinels) and Hybrid PLD+MTP drafting:
+
+```bash
+# Pure-C PLD on Qwen3.5-35B-A3B
+./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B.gguf --kv-type q8_0 --pld --prompt "..." -n 128
+
+# Pure-C Hybrid PLD + Native MTP on Qwen4-35B-A3B
+./build/tripi-cli -m /path/to/Qwen4-35B-A3B-00001-of-00002.gguf --kv-type q8_0 --mtp --pld --prompt "..." -n 128
+```
+
+In Pure-C `v1.0.0` (`bench/v1_pure_c_full_scoreboard.json`), `Qwen4-35B-A3B` Hybrid PLD+MTP reaches **`17.26* tok/s` (`tau=2.95`)** on diverse prose (up to `18.64-21.08* tok/s` on structured prompts in `bench/pure_c_final_scoreboard.json`).
+
+Historical draft-cost and Repo-PLD measurements on Orange Pi 6 Plus:
+- **Draft-cost & Adaptive Skipping ([`bench/v4_draft_cost_results.json`](../bench/v4_draft_cost_results.json)):** `100% EXACT` greedy parity across all workloads; `PromptLookupDrafter` reaches **`124.05 tok/s` (`1.284x`)** on `open_ended` and **`94.71 tok/s` (`1.049x`)** with adaptive skipping on `code_edit`, while external draft verification (`ERNIE Q4_K_M -> Q8_0`) reaches `4.70 acc/pass` exact parity.
+- **Two-Level Repo-PLD ([`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), `min_ngram=3`, `k=6`, `96` tokens):** On `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, L2 indexed corpus tokens lifted the code mean from **`11.88 -> 13.18 tok/s` (`+11.0%`)** and jumped a bounded-outline implementation task (`bounded_kv_outline_edit`) from `12.21` plain / `11.76` L1-only to **`15.82 tok/s` (`1.295x` vs plain, `+34.5%` vs L1)** with `0` false L2 proposals on the negative prose control.
+
+## SoloSpec on Qwen3.8-27B (research evaluation)
+
+SoloSpec was evaluated against `nvidia/Qwen3.8-27B-SoloSpec` (184.5 MB BF16 LoRA adapter) with C, NEON, and Zhouyi V3 NPU kernels, automatically permuting GDN V-heads on `linear_attn.out_proj.lora_A` from Hugging Face to GGUF order.
+
+The [evaluation](../bench/solospec_qwen38_results.json), [compact sweep](../bench/solospec_qwen38_compact_sweep.json) and [One-Pass sweep](../bench/solospec_qwen38_onepass_sweep.json) cover 21 configurations with **100% exact greedy parity**. The confirmation runs generated 64 tokens per prompt on UD-Q4_K_M with a 13.58 GiB high-water mark. Rates are tok/s. Acceptance counts tokens per round.
+
+| Configuration | Code / prose / math | Accepted | Three trial geometric means | Geometric mean |
+| :--- | ---: | ---: | ---: | ---: |
+| `w8_carry` | 5.04 / 5.01 / 4.55 | 5.84 | 4.83 / 4.86 / 4.86 | 4.86 |
+| `b8_dw8` | 4.85 / 4.83 / 4.42 | 5.86 | 4.69 / 4.7 / 4.7 | 4.70 |
+| `terminal_4_4` | 3.95 / 3.61 / 4.35 | 3.19 | 3.96 / 3.96 / 3.96 | 3.96 |
+| `prefix_4_8_lorap` | 3.41 / 3.40 / 3.12 | 2.89 | 3.27 / 3.31 / 3.31 | 3.31 |
+
+For the same workloads, plain decode reached 2.42 tok/s, native MTP (`k=3`) 5.78 and DFlash2 (`k=7` + PLD) 7.70. See the [27B comparison](BENCHMARKS.md#cooperative-inference-on-27b-dense-models).
+
+### Two-Pass
+
+The width-8 chain carries the top 8 candidates forward as a soft distribution. It finishes 36.9% below DFlash2. LiteTree uses a single verification pass through Tree-GDN and Tree-FullAttn followed by path KV compaction. Compact `b8_dw8` (`draft_width=8`) is 2.35x faster than the stock `W_draft=32` configuration, which pads to `M=48` and reaches 2.00 tok/s.
+
+### One-Pass packed forward
+
+Both layouts used the Two-Pass LoRA zero-shot. TriPi's `terminal_4_4` packs verification and draft lanes into `M=8` for 1.64x plain speed. The zero-fallback `prefix_4_8_lorap` uses `M=12` for 1.37x plain speed.
+
+### Why DFlash2 remains the default
+
+Two-Pass reads all 16 GB of weights twice per round on a 102 GB/s LPDDR5 system. That takes about 1.06 s. One-Pass saves a read, but wider packs cross NPU tile boundaries.
+
+| Zhouyi V3 rows per pass | Time |
+| ---: | ---: |
+| 8 | 0.52 s |
+| 12 | 0.76 s |
+| 24 | 1.46 s |
+
+At `M >= 12`, the projected ceiling is about 6.0 to 6.8 tok/s even with a dedicated One-Pass-trained adapter. This is an estimate. The [research audit](RESEARCH_SGF_AND_SOLOSPEC.md) gives the design background.

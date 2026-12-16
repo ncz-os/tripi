@@ -1,0 +1,26 @@
+{
+  "per_prompt": {
+    "code": {
+      "steps": 12,
+      "top1_matches": 12,
+      "top1_agreement": 1.0,
+      "mean_kl": 0.006559
+    },
+    "math": {
+      "steps": 12,
+      "top1_matches": 12,
+      "top1_agreement": 1.0,
+      "mean_kl": 0.012908
+    },
+    "chat": {
+      "steps": 12,
+      "top1_matches": 11,
+      "top1_agreement": 0.9167,
+      "mean_kl": 0.130241
+    }
+  },
+  "top1_agreement": 0.9722,
+  "mean_kl": 0.049903,
+  "checksum_errors": 0,
+  "io_errors": 0
+}

@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// Pure register ALU / DRAM bandwidth probe for Mali-G720 MC10 (PanVK Mesa 26.2.7).
+// mode=0: dotPacked4x8EXT (INT8) peak GOPS
+// mode=1: f16vec4 FMA (FP16) peak GFLOP/s
+// mode=2: vec4 FMA (FP32) peak GFLOP/s
+// mode=3: Pure uvec4 DRAM streaming read bandwidth GB/s
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InBuf  { uvec4 in_data[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint iters;
+    uint n_vec4;
+    uint pad;
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (mode == 0u) {
+        int a0 = int(gid) | 0x01020304, a1 = int(gid) ^ 0x05060708;
+        int b0 = 0x01010101, b1 = 0x02020202;
+        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        for (uint i = 0u; i < iters; i++) {
+            c0 = dotPacked4x8EXT(a0, b0) + c0;
+            c1 = dotPacked4x8EXT(a1, b1) + c1;
+            c2 = dotPacked4x8EXT(a0, b1) + c2;
+            c3 = dotPacked4x8EXT(a1, b0) + c3;
+            a0 ^= c0; b0 ^= c1;
+        }
+        out_data[gid & 1023u] = float(c0 + c1 + c2 + c3);
+    } else if (mode == 1u) {
+        f16vec4 x0 = f16vec4(1.001hf, 0.999hf, 1.002hf, 0.998hf);
+        f16vec4 y0 = f16vec4(0.999hf, 1.001hf, 0.998hf, 1.002hf);
+        f16vec4 a0 = f16vec4(0.1hf), a1 = f16vec4(0.2hf), a2 = f16vec4(0.3hf), a3 = f16vec4(0.4hf);
+        for (uint i = 0u; i < iters; i++) {
+            a0 = fma(x0, y0, a0);
+            a1 = fma(y0, x0, a1);
+            a2 = fma(a0, y0, a2);
+            a3 = fma(a1, x0, a3);
+        }
+        f16vec4 s = a0 + a1 + a2 + a3;
+        out_data[gid & 1023u] = float(s.x + s.y + s.z + s.w);
+    } else if (mode == 2u) {
+        vec4 x0 = vec4(1.0001, 0.9999, 1.0002, 0.9998);
+        vec4 y0 = vec4(0.9999, 1.0001, 0.9998, 1.0002);
+        vec4 a0 = vec4(0.1), a1 = vec4(0.2), a2 = vec4(0.3), a3 = vec4(0.4);
+        for (uint i = 0u; i < iters; i++) {
+            a0 = fma(x0, y0, a0);
+            a1 = fma(y0, x0, a1);
+            a2 = fma(a0, y0, a2);
+            a3 = fma(a1, x0, a3);
+        }
+        vec4 s = a0 + a1 + a2 + a3;
+        out_data[gid & 1023u] = s.x + s.y + s.z + s.w;
+    } else {
+        uint stride = gl_NumWorkGroups.x * 128u;
+        uvec4 acc = uvec4(0u);
+        for (uint idx = gid; idx < n_vec4; idx += stride) {
+            acc ^= in_data[idx];
+        }
+        out_data[gid & 1023u] = float(acc.x ^ acc.y ^ acc.z ^ acc.w);
+    }
+}

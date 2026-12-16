@@ -1,0 +1,389 @@
+{
+  "model": "Ternary-Bonsai-2.5-27B-PQ2_0-mtp",
+  "quant": "PQ2_0 (2.125 bpw lossless ternary + PrismML Hadamard bs=1024)",
+  "hardware": "Orange Pi 6 Plus (CIX P1 / Sky1 CD8180, 32 GB)",
+  "tripi_3way_hetero_ngen64": {
+    "model": "bonsai",
+    "mode": "hetero",
+    "rss_gb": [
+      0.86,
+      0.87
+    ],
+    "sanity": {
+      "ids": [
+        760,
+        6511,
+        314,
+        32208,
+        369,
+        77916,
+        13,
+        248046
+      ],
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 4.75
+    },
+    "hetero_parity": {
+      "tok_cpu": 760,
+      "tok_het": 760,
+      "match": true,
+      "cos": 0.99995
+    },
+    "pp512": {
+      "tok_s": 20.45,
+      "sec": 25.036,
+      "all_s": [
+        25.173,
+        25.036
+      ],
+      "prof": {
+        "n": 8,
+        "m_geom": 8,
+        "attn_gdn_s": 0.1521,
+        "npu_attn_s": 0.0498,
+        "npu_ffn_s": 0.1567,
+        "cpu_ffn_s": 0.1468,
+        "both_wall_s": 0.1629,
+        "merge_s": 0.0037
+      }
+    },
+    "verify_ms": {
+      "1": 341.2,
+      "2": 231.2,
+      "3": 252.2,
+      "4": 242.7,
+      "6": 307.1,
+      "8": 344.6
+    },
+    "plain": {
+      "per_prompt_tps": {
+        "code": 4.75,
+        "prose": 4.74,
+        "math": 4.72
+      },
+      "geomean_tps": 4.74
+    },
+    "mtp": {
+      "k1": {
+        "geomean_tps": 7.62,
+        "mean_tau": 1.89,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 7.91,
+          "prose": 7.25,
+          "math": 7.73
+        }
+      },
+      "k2": {
+        "geomean_tps": 9.53,
+        "mean_tau": 2.68,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 10.26,
+          "prose": 8.67,
+          "math": 9.73
+        }
+      },
+      "k3": {
+        "geomean_tps": 10.42,
+        "mean_tau": 3.08,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 12.0,
+          "prose": 9.21,
+          "math": 10.23
+        }
+      }
+    },
+    "dflash2": {
+      "k3": {
+        "geomean_tps": 10.55,
+        "mean_tau": 3.05,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 12.33,
+          "prose": 8.09,
+          "math": 11.78
+        }
+      },
+      "k5": {
+        "geomean_tps": 10.71,
+        "mean_tau": 3.86,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 13.96,
+          "prose": 7.19,
+          "math": 12.25
+        }
+      },
+      "k7": {
+        "geomean_tps": 10.75,
+        "mean_tau": 4.21,
+        "all_parity": true,
+        "per_prompt_tps": {
+          "code": 14.24,
+          "prose": 6.66,
+          "math": 13.11
+        }
+      }
+    },
+    "vision": {
+      "n_vis_tokens": 49,
+      "vit_gpu_active": true,
+      "vit_encode_ms": 551.9,
+      "prefill_mm_ms": 5625.2,
+      "vpu": {
+        "device": "/dev/video0 (amvx Linlon VPU)",
+        "pixfmt": "RGBM",
+        "cold_decode_ms": 13.93,
+        "prep_ms": 1.27,
+        "vit_vpu_encode_ms": 646.0,
+        "n_vis_tokens": 49
+      },
+      "answer": "The image features a blue sky with a yellow circle (sun) and a green field below.<|im_end|>"
+    },
+    "rss_gb_end": [
+      8.74,
+      9.59
+    ]
+  },
+  "tripi_3way_hetero_tg128_npu_min_m2": {
+    "model": "bonsai",
+    "mode": "hetero",
+    "rss_gb": [
+      0.87,
+      0.87
+    ],
+    "sanity": {
+      "ids": [
+        760,
+        6511,
+        314,
+        32208,
+        369,
+        77916,
+        13,
+        248046
+      ],
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 3.62
+    },
+    "hetero_parity": {
+      "tok_cpu": 760,
+      "tok_het": 760,
+      "match": true,
+      "cos": 0.99995
+    },
+    "pp512": {
+      "tok_s": 20.48,
+      "sec": 24.998,
+      "all_s": [
+        25.037,
+        24.998
+      ],
+      "prof": {
+        "n": 8,
+        "m_geom": 8,
+        "attn_gdn_s": 0.1473,
+        "npu_attn_s": 0.0475,
+        "npu_ffn_s": 0.153,
+        "cpu_ffn_s": 0.1476,
+        "both_wall_s": 0.1635,
+        "merge_s": 0.0034
+      }
+    },
+    "verify_ms": {
+      "1": 247.9,
+      "2": 226.9,
+      "3": 249.6,
+      "4": 250.0,
+      "6": 301.3,
+      "8": 338.5
+    },
+    "plain": {
+      "per_prompt_tps": {
+        "code": 4.77,
+        "prose": 4.77,
+        "math": 4.77
+      },
+      "geomean_tps": 4.77
+    },
+    "mtp": {
+      "k1": {
+        "geomean_tps": 7.6,
+        "mean_tau": 1.89,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 7.74,
+          "prose": 7.3,
+          "math": 7.77
+        }
+      },
+      "k2": {
+        "geomean_tps": 9.49,
+        "mean_tau": 2.67,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 9.61,
+          "prose": 9.04,
+          "math": 9.84
+        }
+      },
+      "k3": {
+        "geomean_tps": 10.95,
+        "mean_tau": 3.24,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 11.34,
+          "prose": 9.97,
+          "math": 11.6
+        }
+      }
+    },
+    "dflash2": {
+      "k3": {
+        "geomean_tps": 10.52,
+        "mean_tau": 3.0,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 11.42,
+          "prose": 9.23,
+          "math": 11.04
+        }
+      },
+      "k5": {
+        "geomean_tps": 10.83,
+        "mean_tau": 3.82,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 13.11,
+          "prose": 8.38,
+          "math": 11.57
+        }
+      },
+      "k7": {
+        "geomean_tps": 11.21,
+        "mean_tau": 4.33,
+        "all_parity": false,
+        "per_prompt_tps": {
+          "code": 13.5,
+          "prose": 7.92,
+          "math": 13.18
+        }
+      }
+    },
+    "rss_gb_end": [
+      8.75,
+      9.67
+    ]
+  },
+  "tripi_cpu_only_8t": {
+    "model": "bonsai",
+    "mode": "cpu",
+    "rss_gb": [
+      0.28,
+      0.28
+    ],
+    "sanity": {
+      "ids": [
+        760,
+        6511,
+        314,
+        32208,
+        369,
+        77916,
+        13,
+        248046
+      ],
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 1.67
+    },
+    "pp512": {
+      "tok_s": 14.12,
+      "sec": 36.254,
+      "all_s": [
+        36.254,
+        36.679
+      ]
+    },
+    "verify_ms": {
+      "1": 234.7,
+      "2": 223.0,
+      "3": 298.2,
+      "4": 292.3,
+      "6": 356.3,
+      "8": 432.7
+    },
+    "plain": {
+      "per_prompt_tps": {
+        "code": 5.23,
+        "prose": 5.2,
+        "math": 5.24
+      },
+      "geomean_tps": 5.22
+    },
+    "rss_gb_end": [
+      7.04,
+      7.04
+    ]
+  },
+  "llama_cpp_baseline_q2_0_8t": {
+    "note": "Mainline llama.cpp cannot load PQ2_0; measured on matching Q2_0 GGUF (-t 8 -dev none -ngl 0 --repack 0 -p 512 -n 64 -r 2)",
+    "pp512_tok_s": 2.84,
+    "pp512_sec": 180.56,
+    "tg64_tok_s": 2.49
+  },
+  "tripi_3way_hetero_wave35_ngen128": {
+    "note": "Wave 3.5 (14 Dec 2026): bonsai25-27b-npu-tern-v3 (ff_npu=8192, attn_npu=8064[M>=24]/6144[M<24], wo_npu=2304), DMA-fused SwiGLU+1024-FWHT (full & compact), CPU hybrid groupsched+zip, PQ48=64 L2 blocking + L1-fused SwiGLU/FWHT/pack, fused parallel Norm/Hdmd/Copy, TCB/IRQ WAIT_STATUS+BUSY_POLL (6720 IRQs), gpu_head_frac=0.125 (min_m=4), TRIPI_MTP_CPU_HEAD=1",
+    "sanity": {
+      "text": "The capital of Portugal is Lisbon.<|im_end|>",
+      "dec_tps": 4.79
+    },
+    "hetero_parity": {
+      "tok_cpu": 760,
+      "tok_het": 760,
+      "match": true,
+      "cos": 0.999927
+    },
+    "pp512": {
+      "tok_s": 25.51,
+      "sec": 20.071,
+      "all_s": [20.084, 20.071],
+      "aipu_irqs": 6720,
+      "paired_3run_median_tok_s": 25.42,
+      "paired_3run_median_sec": 20.145
+    },
+    "pp2048": {
+      "tok_s": 23.89,
+      "sec": 85.709,
+      "tok": 27044
+    },
+    "verify_ms": {
+      "1": 221.5,
+      "2": 209.5,
+      "3": 228.0,
+      "4": 227.6,
+      "6": 294.6,
+      "8": 322.1
+    },
+    "plain": {
+      "per_prompt_tps": {"code": 4.79, "prose": 4.79, "math": 4.76},
+      "geomean_tps": 4.78
+    },
+    "mtp": {
+      "k1": {"geomean_tps": 8.02, "mean_tau": 1.89, "per_prompt_tps": {"code": 8.15, "prose": 7.69, "math": 8.23}},
+      "k2": {"geomean_tps": 10.06, "mean_tau": 2.67, "per_prompt_tps": {"code": 10.21, "prose": 9.52, "math": 10.46}},
+      "k3": {"geomean_tps": 11.59, "mean_tau": 3.24, "per_prompt_tps": {"code": 12.01, "prose": 10.55, "math": 12.29}}
+    },
+    "vision": {
+      "n_vis_tokens": 49,
+      "vit_gpu_active": true,
+      "vit_encode_ms": 547.1,
+      "prefill_mm_ms": 3425.4,
+      "vpu_cold_decode_ms": 62.48,
+      "vpu_pixfmt": "RGBM",
+      "answer": "The image features a blue sky with a yellow circle and a green ground.<|im_end|>"
+    },
+    "rss_gb_end": [7.49, 8.08]
+  }
+}

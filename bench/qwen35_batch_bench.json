@@ -1,0 +1,66 @@
+{
+  "model": "Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+  "threads": 8,
+  "unbatched_b1_tps": 8.37,
+  "neon_verify_micro": {
+    "B1_K3": {
+      "median_ms": 0.058,
+      "deterministic": true,
+      "vocab": 248320
+    },
+    "B2_K3": {
+      "median_ms": 0.066,
+      "deterministic": true,
+      "vocab": 248320
+    },
+    "B4_K3": {
+      "median_ms": 0.113,
+      "deterministic": true,
+      "vocab": 248320
+    }
+  },
+  "batch_greedy": {
+    "B1": {
+      "B": 1,
+      "prefill_s": 0.596,
+      "decode_s": 3.83,
+      "total_gen_toks": 63,
+      "steps": 63,
+      "agg_tps": 16.45,
+      "per_req_tps": 16.45,
+      "exact_parity_vs_unbatched": true
+    },
+    "B2": {
+      "B": 2,
+      "prefill_s": 0.843,
+      "decode_s": 5.852,
+      "total_gen_toks": 126,
+      "steps": 63,
+      "agg_tps": 21.53,
+      "per_req_tps": 10.76,
+      "scaling_vs_B1": 1.31
+    },
+    "B4": {
+      "B": 4,
+      "prefill_s": 1.235,
+      "decode_s": 8.194,
+      "total_gen_toks": 252,
+      "steps": 63,
+      "agg_tps": 30.76,
+      "per_req_tps": 7.69,
+      "scaling_vs_B1": 1.87
+    }
+  },
+  "batch_stochastic_B4": {
+    "B": 4,
+    "prefill_s": 1.183,
+    "decode_s": 8.087,
+    "total_gen_toks": 252,
+    "agg_tps": 31.16,
+    "per_req_tps": 7.79,
+    "neon_verify_ms_total": 10.16,
+    "neon_verify_ms_per_step": 0.161,
+    "scaling_vs_B1": 1.89,
+    "sample_snippet": "```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    The Fibonacci sequence is"
+  }
+}
