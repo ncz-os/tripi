@@ -28,6 +28,9 @@
  * Arm China Zhouyi V3 /dev/aipu Linux Kernel UAPI (armchina_aipu.h)
  * ============================================================================ */
 #define AIPU_ISA_VERSION_ZHOUYI_V3 5u
+/* Sky1 aipu.ko selects the software queue from QOS_SLOW and hardware TSM
+ * priority from QOS_FAST. Set exactly one QoS bit (0 splits software/HW queues).
+ * SLOW selects normal queue priority without requesting a clock change. */
 #define AIPU_JOB_EXEC_FLAG_QOS_SLOW    (1u << 1)
 #define AIPU_JOB_EXEC_FLAG_MULTI_GROUP (1u << 4)
 #define AIPU_JOB_STATE_DONE            0x1u
@@ -507,6 +510,13 @@ static int pread_exact(const char *path, uint8_t *dst, uint64_t nbytes) {
         fprintf(stderr, "[tripi_npu] open(%s) failed: %s\n", path, strerror(errno));
         return -1;
     }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size != nbytes) {
+        fprintf(stderr, "[tripi_npu] size mismatch on %s (got %lld, want %llu)\n",
+                path, (long long)(st.st_size), (unsigned long long)nbytes);
+        close(fd);
+        return -1;
+    }
     uint64_t done = 0;
     while (done < nbytes) {
         size_t chunk = (nbytes - done > (64u << 20)) ? (64u << 20) : (size_t)(nbytes - done);
@@ -890,6 +900,25 @@ int tripi_npu_validate_buffer(const uint8_t *data, size_t file_size,
     return 0;
 }
 
+static int npu_moe_stat_weights(const char *npu_cache_dir, const TriPiNpuBundleHeader *hdr,
+                                char *err_buf, size_t err_cap) {
+    for (int l = 0; l < hdr->nl; l++) {
+        const char *kinds[3] = { "gate", "up", "down" };
+        uint64_t    wants[3] = { hdr->sz_gate, hdr->sz_up, hdr->sz_down };
+        for (int k = 0; k < 3; k++) {
+            char wp[1024];
+            snprintf(wp, sizeof(wp), "%s/L%d_%s.bin", npu_cache_dir, l, kinds[k]);
+            struct stat wst;
+            if (stat(wp, &wst) != 0 || wst.st_size < 0 || (uint64_t)wst.st_size != wants[k]) {
+                set_err(err_buf, err_cap, "weight file %s missing or size mismatch (want %llu)",
+                        wp, (unsigned long long)wants[k]);
+                return -26;
+            }
+        }
+    }
+    return 0;
+}
+
 int tripi_npu_validate_dir(const char *npu_cache_dir,
                            TriPiNpuBundleHeader *out_hdr, char *err_buf, size_t err_cap) {
     if (!npu_cache_dir || !npu_cache_dir[0]) {
@@ -920,21 +949,8 @@ int tripi_npu_validate_dir(const char *npu_cache_dir,
     munmap(bdata, (size_t)st.st_size);
     if (rc != 0) return rc;
 
-    /* Preflight-stat every L{l}_{gate,up,down}.bin BEFORE opening /dev/aipu or allocating WBUFs */
-    for (int l = 0; l < hdr.nl; l++) {
-        const char *kinds[3] = { "gate", "up", "down" };
-        uint64_t    wants[3] = { hdr.sz_gate, hdr.sz_up, hdr.sz_down };
-        for (int k = 0; k < 3; k++) {
-            char wp[1024];
-            snprintf(wp, sizeof(wp), "%s/L%d_%s.bin", npu_cache_dir, l, kinds[k]);
-            struct stat wst;
-            if (stat(wp, &wst) != 0 || wst.st_size < 0 || (uint64_t)wst.st_size != wants[k]) {
-                set_err(err_buf, err_cap, "weight file %s missing or size mismatch (want %llu)",
-                        wp, (unsigned long long)wants[k]);
-                return -26;
-            }
-        }
-    }
+    rc = npu_moe_stat_weights(npu_cache_dir, &hdr, err_buf, err_cap);
+    if (rc != 0) return rc;
     if (out_hdr) *out_hdr = hdr;
     return 0;
 }
@@ -963,19 +979,17 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     if (!npu_cache_dir || !npu_cache_dir[0]) return NULL;
     double t0 = mono_sec();
 
-    /* Preflight validate entire container & all weight files BEFORE touching /dev/aipu! */
+    /* Single mmap + single validation pass (eliminates redundant triple mmap/validate in F19) */
     TriPiNpuBundleHeader hdr;
     char verr[256];
     verr[0] = '\0';
-    if (tripi_npu_validate_dir(npu_cache_dir, &hdr, verr, sizeof(verr)) != 0) {
-        fprintf(stderr, "[tripi_npu] preflight validation failed (%s): %s\n", npu_cache_dir, verr);
-        return NULL;
-    }
-
     char bundle_path[1024];
     snprintf(bundle_path, sizeof(bundle_path), "%s/tripi_moe.tnpu", npu_cache_dir);
     int bfd = open(bundle_path, O_RDONLY);
-    if (bfd < 0) return NULL;
+    if (bfd < 0) {
+        fprintf(stderr, "[tripi_npu] preflight validation failed (%s): bundle not found\n", npu_cache_dir);
+        return NULL;
+    }
     struct stat st;
     if (fstat(bfd, &st) != 0 || (size_t)st.st_size < sizeof(TriPiNpuBundleHeader)) {
         close(bfd);
@@ -985,9 +999,13 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     close(bfd);
     if (bdata == MAP_FAILED) return NULL;
 
-    /* Re-validate mapped buffer to defend against TOCTOU between validate_dir and mmap */
     if (tripi_npu_validate_buffer(bdata, (size_t)st.st_size, &hdr, verr, sizeof(verr)) != 0) {
-        fprintf(stderr, "[tripi_npu] mapped bundle validation failed: %s\n", verr);
+        fprintf(stderr, "[tripi_npu] mapped bundle validation failed (%s): %s\n", npu_cache_dir, verr);
+        munmap(bdata, (size_t)st.st_size);
+        return NULL;
+    }
+    if (npu_moe_stat_weights(npu_cache_dir, &hdr, verr, sizeof(verr)) != 0) {
+        fprintf(stderr, "[tripi_npu] preflight validation failed (%s): %s\n", npu_cache_dir, verr);
         munmap(bdata, (size_t)st.st_size);
         return NULL;
     }
@@ -2071,6 +2089,29 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
     return 0;
 }
 
+static int npu_dense_stat_weights(const char *npu_cache_dir, const TriPiDenseBundleHeader *h,
+                                  char *err_buf, size_t err_cap) {
+    for (int l = 0; l < h->nl; l++) {
+        char wp[1024];
+        struct stat wst;
+        snprintf(wp, sizeof(wp), "%s/L%d_gate.bin", npu_cache_dir, l);
+        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h->S_gu) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
+        snprintf(wp, sizeof(wp), "%s/L%d_up.bin", npu_cache_dir, l);
+        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h->S_gu) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
+        snprintf(wp, sizeof(wp), "%s/L%d_down.bin", npu_cache_dir, l);
+        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h->S_dn) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
+        if (h->attn_npu > 0 && h->S_ap > 0) {
+            snprintf(wp, sizeof(wp), "%s/L%d_attn.bin", npu_cache_dir, l);
+            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h->S_ap) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
+        }
+        if (h->wo_npu > 0 && h->S_wo > 0) {
+            snprintf(wp, sizeof(wp), "%s/L%d_wo.bin", npu_cache_dir, l);
+            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h->S_wo) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
+        }
+    }
+    return 0;
+}
+
 int tripi_npu_dense_validate_dir(const char *npu_cache_dir,
                                  TriPiDenseBundleHeader *out_hdr, char *err_buf, size_t err_cap) {
     if (!npu_cache_dir || !npu_cache_dir[0]) return -1;
@@ -2088,24 +2129,8 @@ int tripi_npu_dense_validate_dir(const char *npu_cache_dir,
     munmap(mm, (size_t)st.st_size);
     if (rc != 0) return rc;
 
-    for (int l = 0; l < h.nl; l++) {
-        char wp[1024];
-        struct stat wst;
-        snprintf(wp, sizeof(wp), "%s/L%d_gate.bin", npu_cache_dir, l);
-        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h.S_gu) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
-        snprintf(wp, sizeof(wp), "%s/L%d_up.bin", npu_cache_dir, l);
-        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h.S_gu) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
-        snprintf(wp, sizeof(wp), "%s/L%d_down.bin", npu_cache_dir, l);
-        if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h.S_dn) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
-        if (h.attn_npu > 0 && h.S_ap > 0) {
-            snprintf(wp, sizeof(wp), "%s/L%d_attn.bin", npu_cache_dir, l);
-            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h.S_ap) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
-        }
-        if (h.wo_npu > 0 && h.S_wo > 0) {
-            snprintf(wp, sizeof(wp), "%s/L%d_wo.bin", npu_cache_dir, l);
-            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != h.S_wo) { set_err(err_buf, err_cap, "bad %s", wp); return -26; }
-        }
-    }
+    rc = npu_dense_stat_weights(npu_cache_dir, &h, err_buf, err_cap);
+    if (rc != 0) return rc;
     if (out_hdr) *out_hdr = h;
     return 0;
 }
@@ -2229,18 +2254,21 @@ static int dense_join(TriPiNpuDense27B *npu, double *out_dt) {
 
 TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf, size_t err_cap) {
     double t0 = mono_sec();
+    if (!npu_cache_dir || !npu_cache_dir[0]) return NULL;
     TriPiDenseBundleHeader h;
-    if (tripi_npu_dense_validate_dir(npu_cache_dir, &h, err_buf, err_cap) != 0) return NULL;
     char bp[1024];
     snprintf(bp, sizeof(bp), "%s/tripi_dense27b.tnpu", npu_cache_dir);
     int fd = open(bp, O_RDONLY);
-    if (fd < 0) return NULL;
+    if (fd < 0) { set_err(err_buf, err_cap, "missing %s", bp); return NULL; }
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(TriPiDenseBundleHeader)) { close(fd); return NULL; }
     uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mm == MAP_FAILED) return NULL;
     if (tripi_npu_dense_validate_buffer(mm, (size_t)st.st_size, &h, err_buf, err_cap) != 0) {
+        munmap(mm, (size_t)st.st_size); return NULL;
+    }
+    if (npu_dense_stat_weights(npu_cache_dir, &h, err_buf, err_cap) != 0) {
         munmap(mm, (size_t)st.st_size); return NULL;
     }
 

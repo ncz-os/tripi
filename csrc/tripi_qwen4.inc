@@ -159,6 +159,15 @@ typedef struct {
     float         *npu_ewt;               // [max_pf * 32]
     int16_t       *trans_top;             // [nl * NE * 4] layer l expert -> top-4 predicted layer l+1 experts
     int            trans_loaded_file;     // 1 if loaded from validated .ttrans file
+    // Pre-allocated QSA indexer scratch (zero per-layer mallocs in F21)
+    int32_t       *qsa_sel_cells;         // [max_pf, qsa_max_sel]
+    int32_t       *qsa_sel_cnt;           // [max_pf]
+    float         *qsa_scores;            // [qsa_scores_cap]
+    float         *qsa_h_vals;            // [V2_MAX_THREADS, qsa_max_pools]
+    int32_t       *qsa_h_ids;             // [V2_MAX_THREADS, qsa_max_pools]
+    int            qsa_max_sel;
+    int            qsa_max_pools;
+    int            qsa_scores_cap;
 } TriPiQ4State;
 
 static TriPiQ4State Q4;
@@ -297,18 +306,117 @@ typedef struct {
     float       *N;
     int          n, HC, H;
     float        eps;
+    int          quant_mode; // 0=none, 1=quant into A_BUF.q8k[0] (n==1), 2=quant into A_BUF.q80[0] (n==1)
 } Q4HcNormCtx;
 
 static void q4_hc_norm_task(int tid, int nt, void *p) {
     Q4HcNormCtx *c = (Q4HcNormCtx *)p;
     const int total = c->n * c->HC;
+    if (total <= nt) {
+        for (int idx = tid; idx < total; idx += nt) {
+            int t = idx / c->HC;
+            int s = idx % c->HC;
+            const size_t off = ((size_t)t * c->HC + s) * c->H;
+            float *dst = c->N + off;
+            v2_rmsnorm(c->X + off, c->norm_w + (size_t)s * c->H, c->H, c->eps, dst);
+            if (c->quant_mode == 1) {
+                tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k[0] + (size_t)s * (c->H / 256));
+            } else if (c->quant_mode == 2) {
+                tripi_quant_row_q8_0(dst, c->H, A_BUF.q80[0] + (size_t)s * (c->H / 32));
+            }
+        }
+        return;
+    }
     int i0 = (total * tid) / nt;
     int i1 = (total * (tid + 1)) / nt;
     for (int idx = i0; idx < i1; idx++) {
         int t = idx / c->HC;
         int s = idx % c->HC;
         const size_t off = ((size_t)t * c->HC + s) * c->H;
-        v2_rmsnorm(c->X + off, c->norm_w + (size_t)s * c->H, c->H, c->eps, c->N + off);
+        float *dst = c->N + off;
+        v2_rmsnorm(c->X + off, c->norm_w + (size_t)s * c->H, c->H, c->eps, dst);
+        if (c->quant_mode == 1) {
+            tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k[0] + (size_t)s * (c->H / 256));
+        } else if (c->quant_mode == 2) {
+            tripi_quant_row_q8_0(dst, c->H, A_BUF.q80[0] + (size_t)s * (c->H / 32));
+        }
+    }
+}
+
+static inline int q4_m1_preq_mode(int fmt, int K) {
+    if ((K & 255) != 0) return 0;
+    if (fmt == TRIPI_GGML_F32 || fmt == TRIPI_GGML_F16 || fmt == TRIPI_GGML_BF16 ||
+        fmt == TRIPI_FMT_Q4_G32 || fmt == TRIPI_FMT_Q8_I8MM4 ||
+        fmt == TRIPI_GGML_PQ2_0 || fmt == TRIPI_GGML_Q2_0) {
+        return 0;
+    }
+    if (fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || fmt == TRIPI_GGML_Q6_K ||
+        fmt == TRIPI_GGML_Q2_K || fmt == TRIPI_GGML_Q3_K || fmt == TRIPI_FMT_Q3K_FAST ||
+        fmt == TRIPI_GGML_IQ2_XXS || fmt == TRIPI_GGML_IQ2_XS ||
+        fmt == TRIPI_GGML_IQ3_XXS || fmt == TRIPI_GGML_IQ3_S || fmt == TRIPI_GGML_IQ2_S ||
+        fmt == TRIPI_GGML_IQ4_XS || fmt == TRIPI_GGML_IQ1_M || fmt == TRIPI_GGML_Q4_0) {
+        return 1;
+    }
+    return 2;
+}
+
+typedef struct {
+    const uint8_t *w_up;
+    int            t_up, D, LR, HC, H;
+    const float   *N;
+    float         *gate;
+    float         *mixed;
+} Q4HcUpGateMixCtx;
+
+static void q4_hc_up_gatemix_task(int tid, int nt, void *p) {
+    Q4HcUpGateMixCtx *c = (Q4HcUpGateMixCtx *)p;
+    const int H = c->H, HC = c->HC, D = c->D, LR = c->LR;
+    int j0, j1;
+    (void)nt;
+    v2_split_range(tid, H, 4, &j0, &j1);
+    if (j0 >= j1) return;
+    for (int s = 0; s < HC; s++) {
+        v2_matvec_rows_s(c->w_up, c->t_up, D, LR, c->gate, s * H + j0, s * H + j1, 0);
+    }
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    const float32x4_t vinv = vdupq_n_f32(1.0f / (float)HC);
+    for (int j = j0; j < j1; j += 4) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int s = 0; s < HC; s++) {
+            const size_t off = (size_t)s * H + j;
+            float32x4_t g = vld1q_f32(c->gate + off);
+            float32x4_t sig = vdivq_f32(one, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(g))));
+            acc = vfmaq_f32(acc, vld1q_f32(c->N + off), sig);
+        }
+        vst1q_f32(c->mixed + j, vmulq_f32(acc, vinv));
+    }
+}
+
+typedef struct {
+    Q4HcNormCtx a;
+    Q4HcNormCtx b;
+} Q4HcNorm2Ctx;
+
+static void q4_hc_norm2_task(int tid, int nt, void *p) {
+    Q4HcNorm2Ctx *c = (Q4HcNorm2Ctx *)p;
+    const int na = c->a.n * c->a.HC;
+    const int nb = c->b.n * c->b.HC;
+    const int total = na + nb;
+    int i0 = (total * tid) / nt;
+    int i1 = (total * (tid + 1)) / nt;
+    for (int idx = i0; idx < i1; idx++) {
+        if (idx < na) {
+            int t = idx / c->a.HC;
+            int s = idx % c->a.HC;
+            const size_t off = ((size_t)t * c->a.HC + s) * c->a.H;
+            v2_rmsnorm(c->a.X + off, c->a.norm_w + (size_t)s * c->a.H, c->a.H, c->a.eps, c->a.N + off);
+        } else {
+            int j = idx - na;
+            int t = j / c->b.HC;
+            int s = j % c->b.HC;
+            const size_t off = ((size_t)t * c->b.HC + s) * c->b.H;
+            v2_rmsnorm(c->b.X + off, c->b.norm_w + (size_t)s * c->b.H, c->b.H, c->b.eps, c->b.N + off);
+        }
     }
 }
 
@@ -402,15 +510,23 @@ static void q4_hc_mix(
     const int H = Q4.spec.H, HC = Q4.spec.HC, LR = Q4.spec.HC_LR, D = HC * H;
     const float inv_hc = 1.0f / (float)HC;
 
-    // 1. Per-stream RMSNorm(X, norm_w) -> Q4.N_buf [n, 8192]
-    Q4HcNormCtx nc = { X, norm_w, Q4.N_buf, n, HC, H, Q4.spec.eps };
+    const int preq_di = (n == 1 && has_inject && w_di) ? q4_m1_preq_mode(t_di, H) : 0;
+
+    // 1. Per-stream RMSNorm(X, norm_w) -> Q4.N_buf [n, 8192] (+ fused L1 Q8_K/Q8_0 quant at n==1!)
+    Q4HcNormCtx nc = { X, norm_w, Q4.N_buf, n, HC, H, Q4.spec.eps, preq_di };
     if (n * HC >= 4 && P.nt > 1) v2_parallel(q4_hc_norm_task, &nc);
     else q4_hc_norm_task(0, 1, &nc);
 
     // 2. Low-rank down + optional inject projection
     const int u_stride = LR + (has_inject ? HC : 0);
     if (has_inject && w_di) {
-        v2_linear_batch(w_di, t_di, LR + HC, D, n, Q4.N_buf, Q4.hc_u, u_stride);
+        if (preq_di != 0) {
+            A_BUF.x_f32 = Q4.N_buf;
+            V2LinCtx lc = { w_di, NULL, Q4.hc_u, t_di, LR + HC, D, 1, u_stride, 0, 0 };
+            v2_parallel(v2_lin_task, &lc);
+        } else {
+            v2_linear_batch(w_di, t_di, LR + HC, D, n, Q4.N_buf, Q4.hc_u, u_stride);
+        }
     } else {
         v2_linear_batch(w_down, t_down, LR, D, n, Q4.N_buf, Q4.hc_u, u_stride);
         if (has_inject && w_inj) {
@@ -427,13 +543,18 @@ static void q4_hc_mix(
     if (n >= 4 && P.nt > 1) v2_parallel(q4_hc_act_task, &ac);
     else q4_hc_act_task(0, 1, &ac);
 
-    // 4. Up projection -> Q4.hc_gate [n, 8192]
-    v2_linear_batch(w_up, t_up, D, LR, n, Q4.hc_lo, Q4.hc_gate, D);
-
-    // 5. Mixed = (1/HC) * sum_s N_s * sigmoid(gate_s)
-    Q4HcGateMixCtx mc = { Q4.N_buf, Q4.hc_gate, out_mixed, n, HC, H };
-    if (P.nt > 1) v2_parallel(q4_hc_gatemix_task, &mc);
-    else q4_hc_gatemix_task(0, 1, &mc);
+    // 4+5. Fused Up projection + GateMix at n==1 (saves 80 barriers/tok + 5 MiB hc_gate L2 traffic!)
+    if (n == 1 && (H & 3) == 0) {
+        v2_quant_act_for_fmt(Q4.hc_lo, 1, LR, t_up);
+        Q4HcUpGateMixCtx ugc = { w_up, t_up, D, LR, HC, H, Q4.N_buf, Q4.hc_gate, out_mixed };
+        if (P.nt > 1) v2_parallel(q4_hc_up_gatemix_task, &ugc);
+        else          q4_hc_up_gatemix_task(0, 1, &ugc);
+    } else {
+        v2_linear_batch(w_up, t_up, D, LR, n, Q4.hc_lo, Q4.hc_gate, D);
+        Q4HcGateMixCtx mc = { Q4.N_buf, Q4.hc_gate, out_mixed, n, HC, H };
+        if (P.nt > 1) v2_parallel(q4_hc_gatemix_task, &mc);
+        else q4_hc_gatemix_task(0, 1, &mc);
+    }
 }
 
 typedef struct {
@@ -705,13 +826,13 @@ static void q4_ple_apply(const TriPiQ4Layer *L, float *X, int n, int pos0) {
     v2_linear_batch(L->ple_key_w, L->t_ple_key, D, H, n, Q4.ple_emb, Q4.ple_key, D);
     v2_linear_batch(L->ple_val_w, L->t_ple_val, H, H, n, Q4.ple_emb, Q4.ple_val, H);
 
-    // 4. Grouped RMSNorm on key and X (query)
+    // 4. Grouped RMSNorm on key and X (query) fused into one parallel region
     {
-        Q4HcNormCtx kc = { Q4.ple_key, L->ple_norm_key, Q4.ple_key, n, HC, H, s->eps };
-        Q4HcNormCtx qc = { X,          L->ple_norm_query, Q4.ple_qnorm, n, HC, H, s->eps };
+        Q4HcNormCtx kc = { Q4.ple_key, L->ple_norm_key, Q4.ple_key, n, HC, H, s->eps, 0 };
+        Q4HcNormCtx qc = { X,          L->ple_norm_query, Q4.ple_qnorm, n, HC, H, s->eps, 0 };
         if (n * HC >= 4 && P.nt > 1) {
-            v2_parallel(q4_hc_norm_task, &kc);
-            v2_parallel(q4_hc_norm_task, &qc);
+            Q4HcNorm2Ctx n2 = { kc, qc };
+            v2_parallel(q4_hc_norm2_task, &n2);
         } else {
             q4_hc_norm_task(0, 1, &kc);
             q4_hc_norm_task(0, 1, &qc);
@@ -727,7 +848,7 @@ static void q4_ple_apply(const TriPiQ4Layer *L, float *X, int n, int pos0) {
 
     // 6. Grouped RMSNorm(gated, ple_norm_conv) -> Q4.ple_normed
     {
-        Q4HcNormCtx cc = { Q4.ple_gated, L->ple_norm_conv, Q4.ple_normed, n, HC, H, s->eps };
+        Q4HcNormCtx cc = { Q4.ple_gated, L->ple_norm_conv, Q4.ple_normed, n, HC, H, s->eps, 0 };
         if (n * HC >= 4 && P.nt > 1) v2_parallel(q4_hc_norm_task, &cc);
         else q4_hc_norm_task(0, 1, &cc);
     }
@@ -1142,6 +1263,209 @@ static void q4_sparse_attn_task(int tid, int nt, void *p) {
     if (sc != sc_stack) free(sc);
 }
 
+typedef struct {
+    const Q4SparseAttnCtx *sac;
+    int                    G;
+    int                    splits;
+    int                    cnt;
+} Q4SparseM1GqaCtx;
+
+static void q4_sparse_attn_m1_gqa_task(int tid, int nt, void *p) {
+    const Q4SparseM1GqaCtx *gc = (const Q4SparseM1GqaCtx *)p;
+    const Q4SparseAttnCtx *c = gc->sac;
+    const int NH = c->NH, NKV = c->NKV, HD = c->HD, gqa = NH / NKV;
+    const int G = gc->G, splits = gc->splits, cnt = gc->cnt;
+    const int kv_type = c->kv_type;
+    const size_t kv_hb = v2_kv_head_bytes(HD, kv_type);
+    const size_t kv_rb = (size_t)NKV * kv_hb;
+    const uint8_t *k_base = (const uint8_t *)c->k_cache;
+    const uint8_t *v_base = (const uint8_t *)c->v_cache;
+    const int32_t *cells = c->sel_cells;
+    const float scale = c->scale;
+    const int n_groups = NH / G;
+    const int total_jobs = n_groups * splits;
+    float scores[8][V2_F22_TILE] __attribute__((aligned(64)));
+
+    for (int job = tid; job < total_jobs; job += nt) {
+        const int grp = job / splits;
+        const int sp  = job % splits;
+        const int h0  = grp * G;
+        const int kvh = h0 / gqa;
+        const int c_lo = (cnt * sp) / splits;
+        const int c_hi = (cnt * (sp + 1)) / splits;
+
+        const float *qs[8];
+        float *os[8];
+        for (int g = 0; g < G; g++) {
+            int h = h0 + g;
+            qs[g] = c->q_all + (size_t)h * HD;
+            os[g] = (splits == 1) ? (c->out + (size_t)h * HD) : (g_v2_fd_o + ((size_t)sp * NH + h) * HD);
+            memset(os[g], 0, (size_t)HD * sizeof(float));
+        }
+        if (c_lo >= c_hi) {
+            if (splits > 1) {
+                for (int g = 0; g < G; g++) {
+                    g_v2_fd_m[sp * NH + h0 + g] = -1e30f;
+                    g_v2_fd_l[sp * NH + h0 + g] = 0.0f;
+                }
+            }
+            continue;
+        }
+        if (splits == 1 && cnt <= 2560) {
+            float sc_full[8][2560] __attribute__((aligned(64)));
+            float mx[8];
+            for (int g = 0; g < G; g++) mx[g] = -1e30f;
+            for (int i = 0; i < cnt; i++) {
+                const uint8_t *kh_raw = k_base + (size_t)cells[i] * kv_rb + (size_t)kvh * kv_hb;
+                float ds[8];
+                if (kv_type == 1) {
+                    if (G == 4)      v2_dot4_f32_q8_0(qs[0], qs[1], qs[2], qs[3], kh_raw, HD, ds);
+                    else if (G == 2) v2_dot2_f32_q8_0(qs[0], qs[1], kh_raw, HD, ds);
+                    else             v2_dot8_f32_q8_0(qs, kh_raw, HD, ds);
+                } else {
+                    v2_dotG_f32_f16(qs, G, (const __fp16 *)kh_raw, HD, ds);
+                }
+                for (int g = 0; g < G; g++) {
+                    float v = ds[g] * scale;
+                    sc_full[g][i] = v;
+                    if (v > mx[g]) mx[g] = v;
+                }
+            }
+            float inv[8];
+            for (int g = 0; g < G; g++) {
+                float sm = 0.0f;
+                for (int i = 0; i < cnt; i++) {
+                    float e = expf(sc_full[g][i] - mx[g]);
+                    sc_full[g][i] = e;
+                    sm += e;
+                }
+                inv[g] = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+            }
+            for (int i = 0; i < cnt; i++) {
+                float ws[8];
+                int any_active = 0;
+                for (int g = 0; g < G; g++) {
+                    ws[g] = sc_full[g][i] * inv[g];
+                    if (ws[g] >= 1e-12f) any_active = 1;
+                }
+                if (!any_active) continue;
+                const uint8_t *vh_raw = v_base + (size_t)cells[i] * kv_rb + (size_t)kvh * kv_hb;
+                if (kv_type == 1) v2_axpyG_f32_q8_0(os, ws, G, vh_raw, HD);
+                else              v2_axpyG_f32_f16(os, ws, G, (const __fp16 *)vh_raw, HD);
+            }
+            continue;
+        }
+        float m_run[8], l_run[8];
+        for (int g = 0; g < G; g++) { m_run[g] = -1e30f; l_run[g] = 0.0f; }
+        for (int kb = c_lo; kb < c_hi; kb += V2_F22_TILE) {
+            const int ke = (kb + V2_F22_TILE < c_hi) ? (kb + V2_F22_TILE) : c_hi;
+            const int tlen = ke - kb;
+            float tmx[8];
+            for (int g = 0; g < G; g++) tmx[g] = -1e30f;
+            for (int i = 0; i < tlen; i++) {
+                const uint8_t *kh_raw = k_base + (size_t)cells[kb + i] * kv_rb + (size_t)kvh * kv_hb;
+                float ds[8];
+                if (kv_type == 1) {
+                    if (G == 4)      v2_dot4_f32_q8_0(qs[0], qs[1], qs[2], qs[3], kh_raw, HD, ds);
+                    else if (G == 2) v2_dot2_f32_q8_0(qs[0], qs[1], kh_raw, HD, ds);
+                    else             v2_dot8_f32_q8_0(qs, kh_raw, HD, ds);
+                } else {
+                    v2_dotG_f32_f16(qs, G, (const __fp16 *)kh_raw, HD, ds);
+                }
+                for (int g = 0; g < G; g++) {
+                    float v = ds[g] * scale;
+                    scores[g][i] = v;
+                    if (v > tmx[g]) tmx[g] = v;
+                }
+            }
+            for (int g = 0; g < G; g++) {
+                const float new_m = (tmx[g] > m_run[g]) ? tmx[g] : m_run[g];
+                if (l_run[g] > 0.0f && new_m > m_run[g]) {
+                    const float alpha = expf(m_run[g] - new_m);
+                    l_run[g] *= alpha;
+                    v2_scale_f32_vec(os[g], alpha, HD);
+                }
+                float tsum = 0.0f;
+                for (int i = 0; i < tlen; i++) {
+                    float e = expf(scores[g][i] - new_m);
+                    scores[g][i] = e;
+                    tsum += e;
+                }
+                m_run[g] = new_m;
+                l_run[g] += tsum;
+            }
+            for (int i2 = 0; i2 < tlen; i2++) {
+                float ws[8];
+                int any_active = 0;
+                for (int g = 0; g < G; g++) {
+                    ws[g] = scores[g][i2];
+                    if (ws[g] >= 1e-12f) any_active = 1;
+                }
+                if (!any_active) continue;
+                const uint8_t *vh_raw = v_base + (size_t)cells[kb + i2] * kv_rb + (size_t)kvh * kv_hb;
+                if (kv_type == 1) v2_axpyG_f32_q8_0(os, ws, G, vh_raw, HD);
+                else              v2_axpyG_f32_f16(os, ws, G, (const __fp16 *)vh_raw, HD);
+            }
+        }
+        if (splits == 1) {
+            for (int g = 0; g < G; g++) {
+                const float inv = (l_run[g] > 0.0f) ? (1.0f / l_run[g]) : 0.0f;
+                v2_scale_f32_vec(os[g], inv, HD);
+            }
+        } else {
+            for (int g = 0; g < G; g++) {
+                g_v2_fd_m[sp * NH + h0 + g] = m_run[g];
+                g_v2_fd_l[sp * NH + h0 + g] = l_run[g];
+            }
+        }
+    }
+}
+
+static inline void q4_run_sparse_attn(Q4SparseAttnCtx *sac) {
+    const int gqa = (sac->NKV > 0) ? (sac->NH / sac->NKV) : 1;
+    if (sac->n == 1 && gqa >= 2 && sac->max_sel > 0 &&
+        sac->NH <= V2_FD_MAX_NH && sac->HD <= V2_FD_MAX_HD && (sac->HD & 7) == 0) {
+        int cnt = sac->sel_cnt[0];
+        if (cnt > sac->max_sel) cnt = sac->max_sel;
+        if (cnt > 0) {
+            const int nt = (P.initialized && P.nt > 1) ? P.nt : 1;
+            int G = 1, splits = 1;
+            if ((gqa % 8) == 0 && cnt >= 512) {
+                G = 8;
+                int ng = sac->NH / 8;
+                splits = (ng < nt) ? ((nt + ng - 1) / ng) : 1;
+                if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+            } else if ((gqa % 4) == 0) {
+                G = 4;
+                int ng = sac->NH / 4;
+                if (ng < nt && cnt >= 512) {
+                    splits = (nt + ng - 1) / ng;
+                    if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+                }
+            } else if ((gqa % 2) == 0) {
+                G = 2;
+                int ng = sac->NH / 2;
+                if (ng < nt && cnt >= 512) {
+                    splits = (nt + ng - 1) / ng;
+                    if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+                }
+            }
+            if (G >= 2 && (sac->NH / G) * splits < nt) {
+                if ((gqa % 2) == 0 && (sac->NH / 2) >= nt) { G = 2; splits = 1; }
+                else { G = 1; splits = 1; }
+            }
+            if (G >= 2 && (splits == 1 || cnt >= splits * 128)) {
+                Q4SparseM1GqaCtx gc = { sac, G, splits, cnt };
+                if (P.initialized && P.nt > 1) v2_parallel(q4_sparse_attn_m1_gqa_task, &gc);
+                else q4_sparse_attn_m1_gqa_task(0, 1, &gc);
+                if (splits > 1) v2_fd_merge_heads(sac->out, sac->NH, sac->HD, splits);
+                return;
+            }
+        }
+    }
+    v2_parallel(q4_sparse_attn_task, sac);
+}
+
 // Min-heap helper for O(n_pool log K) top-K block selection
 static inline void q4_heap_sift_down(float *vals, int32_t *ids, int k, int idx) {
     while (1) {
@@ -1153,6 +1477,204 @@ static inline void q4_heap_sift_down(float *vals, int32_t *ids, int k, int idx) 
         int32_t ti = ids[idx]; ids[idx] = ids[sm]; ids[sm] = ti;
         idx = sm;
     }
+}
+
+static inline float q4_qsa_block_score(const float *iq, const float *pk, int idx_nh, int idx_hd, float idx_scale) {
+    float score = 0.0f;
+    int ih = 0;
+    for (; ih + 4 <= idx_nh; ih += 4) {
+        const float *q0 = iq + (size_t)(ih + 0) * idx_hd;
+        const float *q1 = iq + (size_t)(ih + 1) * idx_hd;
+        const float *q2 = iq + (size_t)(ih + 2) * idx_hd;
+        const float *q3 = iq + (size_t)(ih + 3) * idx_hd;
+        float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+        float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+        float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f);
+        float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < idx_hd; d += 8) {
+            float32x4_t k0 = vld1q_f32(pk + d);
+            float32x4_t k1 = vld1q_f32(pk + d + 4);
+            a00 = vfmaq_f32(a00, vld1q_f32(q0 + d), k0); a01 = vfmaq_f32(a01, vld1q_f32(q0 + d + 4), k1);
+            a10 = vfmaq_f32(a10, vld1q_f32(q1 + d), k0); a11 = vfmaq_f32(a11, vld1q_f32(q1 + d + 4), k1);
+            a20 = vfmaq_f32(a20, vld1q_f32(q2 + d), k0); a21 = vfmaq_f32(a21, vld1q_f32(q2 + d + 4), k1);
+            a30 = vfmaq_f32(a30, vld1q_f32(q3 + d), k0); a31 = vfmaq_f32(a31, vld1q_f32(q3 + d + 4), k1);
+        }
+        float d0 = vaddvq_f32(vaddq_f32(a00, a01)); if (d0 > 0.0f) score += d0;
+        float d1 = vaddvq_f32(vaddq_f32(a10, a11)); if (d1 > 0.0f) score += d1;
+        float d2 = vaddvq_f32(vaddq_f32(a20, a21)); if (d2 > 0.0f) score += d2;
+        float d3 = vaddvq_f32(vaddq_f32(a30, a31)); if (d3 > 0.0f) score += d3;
+    }
+    for (; ih < idx_nh; ih++) {
+        const float *iqh = iq + (size_t)ih * idx_hd;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < idx_hd; d += 8) {
+            a0 = vfmaq_f32(a0, vld1q_f32(iqh + d),     vld1q_f32(pk + d));
+            a1 = vfmaq_f32(a1, vld1q_f32(iqh + d + 4), vld1q_f32(pk + d + 4));
+        }
+        float dot = vaddvq_f32(vaddq_f32(a0, a1));
+        if (dot > 0.0f) score += dot;
+    }
+    return score * idx_scale;
+}
+
+typedef struct {
+    const float *iq;
+    const float *k_pool;
+    float       *scores;
+    int          n_pool, idx_nh, idx_hd;
+    float        idx_scale;
+} Q4QsaScoreCtx;
+
+static void q4_qsa_score_task(int tid, int nt, void *p) {
+    const Q4QsaScoreCtx *c = (const Q4QsaScoreCtx *)p;
+    const int n_pool = c->n_pool, idx_nh = c->idx_nh, idx_hd = c->idx_hd;
+    const float idx_scale = c->idx_scale;
+    const int b0 = (n_pool * tid) / nt;
+    const int b1 = (n_pool * (tid + 1)) / nt;
+    for (int b = b0; b < b1; b++) {
+        const float *pk = c->k_pool + (size_t)b * idx_hd;
+        if (b + 4 < b1) __builtin_prefetch(pk + (size_t)4 * idx_hd, 0, 1);
+        c->scores[b] = q4_qsa_block_score(c->iq, pk, idx_nh, idx_hd, idx_scale);
+    }
+}
+
+typedef struct {
+    const TriPiQ4Layer *L;
+    float              *iq_base;
+    const float        *k_pool;
+    int32_t            *sel_cells;
+    int32_t            *sel_cnt;
+    float              *h_vals_all;
+    int32_t            *h_ids_all;
+    int                 n, pos0, kpool, max_pools, max_sel, idx_nh, idx_hd, rope_dim;
+    float               eps, idx_scale;
+} Q4QsaSelectBatchCtx;
+
+static void q4_qsa_select_batch_task(int tid, int nt, void *p) {
+    Q4QsaSelectBatchCtx *c = (Q4QsaSelectBatchCtx *)p;
+    const int kpool = c->kpool, max_pools = c->max_pools, max_sel = c->max_sel;
+    const int idx_nh = c->idx_nh, idx_hd = c->idx_hd;
+    float   *h_vals = c->h_vals_all + (size_t)tid * max_pools;
+    int32_t *h_ids  = c->h_ids_all  + (size_t)tid * max_pools;
+    for (int t = tid; t < c->n; t += nt) {
+        const int p_pos = c->pos0 + t;
+        const int n_vis = p_pos + 1;
+        const int n_pool = n_vis / kpool;
+        int32_t *out_c = c->sel_cells + (size_t)t * max_sel;
+        if (n_pool <= max_pools) {
+            for (int i = 0; i < n_vis; i++) out_c[i] = i;
+            c->sel_cnt[t] = n_vis;
+            continue;
+        }
+        float *iq = c->iq_base + (size_t)t * (idx_nh * idx_hd);
+        for (int ih = 0; ih < idx_nh; ih++) {
+            v2_rmsnorm(iq + ih * idx_hd, c->L->idx_q_norm, idx_hd, c->eps, iq + ih * idx_hd);
+        }
+        v2_rope_apply_partial(iq, idx_nh, idx_hd, c->rope_dim, p_pos, 1, Q4.rope_cos, Q4.rope_sin);
+        int hsz = 0;
+        for (int b = 0; b < n_pool; b++) {
+            const float *pk = c->k_pool + (size_t)b * idx_hd;
+            if (b + 4 < n_pool) __builtin_prefetch(pk + (size_t)4 * idx_hd, 0, 1);
+            float score = q4_qsa_block_score(iq, pk, idx_nh, idx_hd, c->idx_scale);
+            if (hsz < max_pools) {
+                h_vals[hsz] = score; h_ids[hsz] = b; hsz++;
+                if (hsz == max_pools) {
+                    for (int k = max_pools / 2 - 1; k >= 0; k--) q4_heap_sift_down(h_vals, h_ids, max_pools, k);
+                }
+            } else if (score > h_vals[0]) {
+                h_vals[0] = score; h_ids[0] = b;
+                q4_heap_sift_down(h_vals, h_ids, max_pools, 0);
+            }
+        }
+        int cnt = 0;
+        for (int k = 0; k < max_pools; k++) {
+            const int b0 = h_ids[k] * kpool;
+            for (int m = 0; m < kpool; m++) out_c[cnt++] = b0 + m;
+        }
+        for (int c_i = n_pool * kpool; c_i < n_vis; c_i++) out_c[cnt++] = c_i;
+        c->sel_cnt[t] = cnt;
+    }
+}
+
+static void q4_qsa_select_cells(
+    const TriPiQ4Layer *L, float *iq_base, const float *k_pool,
+    int n, int pos0, int kpool, int max_pools, int max_sel,
+    int32_t *sel_cells, int32_t *sel_cnt
+) {
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int idx_nh = s->idx_nh, idx_hd = s->idx_hd;
+    const float idx_scale = 1.0f / sqrtf((float)idx_hd);
+
+    if (n >= 2 && P.nt > 1 && Q4.qsa_h_vals && Q4.qsa_h_ids && max_pools <= Q4.qsa_max_pools) {
+        Q4QsaSelectBatchCtx bc = {
+            L, iq_base, k_pool, sel_cells, sel_cnt, Q4.qsa_h_vals, Q4.qsa_h_ids,
+            n, pos0, kpool, max_pools, max_sel, idx_nh, idx_hd, s->rope_dim, s->eps, idx_scale
+        };
+        v2_parallel(q4_qsa_select_batch_task, &bc);
+        return;
+    }
+
+    const int use_scratch_h = (Q4.qsa_h_vals && Q4.qsa_h_ids && max_pools <= Q4.qsa_max_pools);
+    float   *h_vals = use_scratch_h ? Q4.qsa_h_vals : (float   *)malloc((size_t)max_pools * sizeof(float));
+    int32_t *h_ids  = use_scratch_h ? Q4.qsa_h_ids  : (int32_t *)malloc((size_t)max_pools * sizeof(int32_t));
+
+    for (int t = 0; t < n; t++) {
+        const int p = pos0 + t;
+        const int n_vis = p + 1;
+        const int n_pool = n_vis / kpool;
+        int32_t *out_c = sel_cells + (size_t)t * max_sel;
+        if (n_pool <= max_pools) {
+            for (int i = 0; i < n_vis; i++) out_c[i] = i;
+            sel_cnt[t] = n_vis;
+            continue;
+        }
+        float *iq = iq_base + (size_t)t * (idx_nh * idx_hd);
+        for (int ih = 0; ih < idx_nh; ih++) {
+            v2_rmsnorm(iq + ih * idx_hd, L->idx_q_norm, idx_hd, s->eps, iq + ih * idx_hd);
+        }
+        v2_rope_apply_partial(iq, idx_nh, idx_hd, s->rope_dim, p, 1, Q4.rope_cos, Q4.rope_sin);
+
+        int hsz = 0;
+        if (n_pool >= 512 && P.nt > 1 && Q4.qsa_scores && n_pool <= Q4.qsa_scores_cap) {
+            Q4QsaScoreCtx sc = { iq, k_pool, Q4.qsa_scores, n_pool, idx_nh, idx_hd, idx_scale };
+            v2_parallel(q4_qsa_score_task, &sc);
+            for (int b = 0; b < n_pool; b++) {
+                float score = Q4.qsa_scores[b];
+                if (hsz < max_pools) {
+                    h_vals[hsz] = score; h_ids[hsz] = b; hsz++;
+                    if (hsz == max_pools) {
+                        for (int k = max_pools / 2 - 1; k >= 0; k--) q4_heap_sift_down(h_vals, h_ids, max_pools, k);
+                    }
+                } else if (score > h_vals[0]) {
+                    h_vals[0] = score; h_ids[0] = b;
+                    q4_heap_sift_down(h_vals, h_ids, max_pools, 0);
+                }
+            }
+        } else {
+            for (int b = 0; b < n_pool; b++) {
+                const float *pk = k_pool + (size_t)b * idx_hd;
+                float score = q4_qsa_block_score(iq, pk, idx_nh, idx_hd, idx_scale);
+                if (hsz < max_pools) {
+                    h_vals[hsz] = score; h_ids[hsz] = b; hsz++;
+                    if (hsz == max_pools) {
+                        for (int k = max_pools / 2 - 1; k >= 0; k--) q4_heap_sift_down(h_vals, h_ids, max_pools, k);
+                    }
+                } else if (score > h_vals[0]) {
+                    h_vals[0] = score; h_ids[0] = b;
+                    q4_heap_sift_down(h_vals, h_ids, max_pools, 0);
+                }
+            }
+        }
+        int cnt = 0;
+        for (int k = 0; k < max_pools; k++) {
+            const int b0 = h_ids[k] * kpool;
+            for (int m = 0; m < kpool; m++) out_c[cnt++] = b0 + m;
+        }
+        for (int c_i = n_pool * kpool; c_i < n_vis; c_i++) out_c[cnt++] = c_i;
+        sel_cnt[t] = cnt;
+    }
+
+    if (!use_scratch_h) { free(h_vals); free(h_ids); }
 }
 
 typedef struct {
@@ -1319,74 +1841,23 @@ static void q4_run_qsa_layer(int l, const TriPiQ4Layer *L, const float *h_in, in
             NH, NKV, HD, n, pos0, 0, 1.0f / sqrtf((float)HD), 0, 0, 0, NULL, 0,
             Q4.kv_type, 0, 0
         };
-        v2_parallel(v2_attn_task, &ac);
+        v2_run_attn(&ac);
     } else {
         v2_linear_batch(L->idx_q_w, L->t_idx_q, idx_nh * idx_hd, H, n, h_in, Q4.idx_q_buf, idx_nh * idx_hd);
         const int max_pools = s->idx_top_k / kpool; // 512
         const int max_sel   = s->idx_top_k + kpool; // 2052
-        int32_t *sel_cells  = (int32_t *)malloc((size_t)n * max_sel * sizeof(int32_t));
-        int32_t *sel_cnt    = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-        const float idx_scale = 1.0f / sqrtf((float)idx_hd);
-        float *h_vals = (float *)malloc((size_t)max_pools * sizeof(float));
-        int32_t *h_ids = (int32_t *)malloc((size_t)max_pools * sizeof(int32_t));
+        const int use_scratch_sel = (Q4.qsa_sel_cells && Q4.qsa_sel_cnt && n <= Q4.max_pf && max_sel <= Q4.qsa_max_sel);
+        int32_t *sel_cells = use_scratch_sel ? Q4.qsa_sel_cells : (int32_t *)malloc((size_t)n * max_sel * sizeof(int32_t));
+        int32_t *sel_cnt   = use_scratch_sel ? Q4.qsa_sel_cnt   : (int32_t *)malloc((size_t)n * sizeof(int32_t));
 
-        for (int t = 0; t < n; t++) {
-            const int p = pos0 + t;
-            const int n_vis = p + 1;
-            const int n_pool = n_vis / kpool;
-            int32_t *out_c = sel_cells + (size_t)t * max_sel;
-            if (n_pool <= max_pools) {
-                for (int i = 0; i < n_vis; i++) out_c[i] = i;
-                sel_cnt[t] = n_vis;
-                continue;
-            }
-            float *iq = Q4.idx_q_buf + (size_t)t * (idx_nh * idx_hd);
-            for (int ih = 0; ih < idx_nh; ih++) {
-                v2_rmsnorm(iq + ih * idx_hd, L->idx_q_norm, idx_hd, s->eps, iq + ih * idx_hd);
-            }
-            v2_rope_apply_partial(iq, idx_nh, idx_hd, s->rope_dim, p, 1, Q4.rope_cos, Q4.rope_sin);
-
-            int hsz = 0;
-            for (int b = 0; b < n_pool; b++) {
-                const float *pk = Q4.idx_k_pool[l] + (size_t)b * idx_hd;
-                float score = 0.0f;
-                for (int ih = 0; ih < idx_nh; ih++) {
-                    const float *iqh = iq + ih * idx_hd;
-                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-                    for (int d = 0; d < idx_hd; d += 8) {
-                        a0 = vfmaq_f32(a0, vld1q_f32(iqh + d),     vld1q_f32(pk + d));
-                        a1 = vfmaq_f32(a1, vld1q_f32(iqh + d + 4), vld1q_f32(pk + d + 4));
-                    }
-                    float dot = vaddvq_f32(vaddq_f32(a0, a1));
-                    if (dot > 0.0f) score += dot;
-                }
-                score *= idx_scale;
-                if (hsz < max_pools) {
-                    h_vals[hsz] = score; h_ids[hsz] = b; hsz++;
-                    if (hsz == max_pools) {
-                        for (int k = max_pools / 2 - 1; k >= 0; k--) q4_heap_sift_down(h_vals, h_ids, max_pools, k);
-                    }
-                } else if (score > h_vals[0]) {
-                    h_vals[0] = score; h_ids[0] = b;
-                    q4_heap_sift_down(h_vals, h_ids, max_pools, 0);
-                }
-            }
-            int cnt = 0;
-            for (int k = 0; k < max_pools; k++) {
-                const int b0 = h_ids[k] * kpool;
-                for (int m = 0; m < kpool; m++) out_c[cnt++] = b0 + m;
-            }
-            for (int c_i = n_pool * kpool; c_i < n_vis; c_i++) out_c[cnt++] = c_i;
-            sel_cnt[t] = cnt;
-        }
-        free(h_vals); free(h_ids);
+        q4_qsa_select_cells(L, Q4.idx_q_buf, Q4.idx_k_pool[l], n, pos0, kpool, max_pools, max_sel, sel_cells, sel_cnt);
 
         Q4SparseAttnCtx sac = {
             Q4.q_buf, Q4.k_cache[l], Q4.v_cache[l], sel_cells, sel_cnt, Q4.attn_buf,
             NH, NKV, HD, n, max_sel, 1.0f / sqrtf((float)HD), Q4.kv_type
         };
-        v2_parallel(q4_sparse_attn_task, &sac);
-        free(sel_cells); free(sel_cnt);
+        q4_run_sparse_attn(&sac);
+        if (!use_scratch_sel) { free(sel_cells); free(sel_cnt); }
     }
 
     // 4. Parallel sigmoid output gate + Wo projection
@@ -2460,8 +2931,7 @@ static void q4_run_moe_experts_ex(
                     }
                     for (int i = 0; i < n_act; i++) views_by_e[act_e[i]] = sm_views[i];
                 }
-                const char *fs_env = getenv("TRIPI_SM_FUSED_SINGLE");
-                const int allow_fs = (fs_env && fs_env[0] == '1');
+                const int allow_fs = v2_sm_fused_single_enabled();
                 const int fused_single = (allow_fs && (n_act - n_multi) >= P.nt && FF <= 1024);
                 Q4MoeSmCtx sc;
                 sc.L = L; sc.exp_tok = exp_tok; sc.exp_wt = exp_wt;
@@ -2587,8 +3057,7 @@ static void q4_run_moe_experts_ex(
         return;
     }
 
-    const char *lpt_env = getenv("TRIPI_MOE_LPT");
-    if (!lpt_env || lpt_env[0] != '0') {
+    if (v2_moe_lpt_enabled()) {
         for (int i = 1; i < n_act; i++) {
             int ke = act_exps[i];
             int kc = exp_off[ke + 1] - exp_off[ke];
@@ -3153,6 +3622,25 @@ int tripi_v2_q4_init(const TriPiQ4Spec *spec) {
     Q4.npu_ek         = (int32_t *)v2_aligned_alloc((size_t)Q4.max_pf * 32u * sizeof(int32_t));
     Q4.npu_ewt        = (float *)v2_aligned_alloc((size_t)Q4.max_pf * 32u * sizeof(float));
 
+    {
+        int max_kpool = 0, min_kpool = 0;
+        for (int l = 0; l < n_all; l++) {
+            int kp = spec->layers[l].qsa_kpool;
+            if (kp > max_kpool) max_kpool = kp;
+            if (kp > 0 && (min_kpool == 0 || kp < min_kpool)) min_kpool = kp;
+        }
+        if (max_kpool > 0 && min_kpool > 0 && spec->idx_top_k > 0) {
+            Q4.qsa_max_sel    = spec->idx_top_k + max_kpool;
+            Q4.qsa_max_pools  = spec->idx_top_k / min_kpool;
+            Q4.qsa_scores_cap = (tmax / min_kpool) + 4;
+            Q4.qsa_sel_cells  = (int32_t *)v2_aligned_alloc((size_t)Q4.max_pf * (size_t)Q4.qsa_max_sel * sizeof(int32_t));
+            Q4.qsa_sel_cnt    = (int32_t *)v2_aligned_alloc((size_t)Q4.max_pf * sizeof(int32_t));
+            Q4.qsa_scores     = (float   *)v2_aligned_alloc((size_t)Q4.qsa_scores_cap * sizeof(float));
+            Q4.qsa_h_vals     = (float   *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)Q4.qsa_max_pools * sizeof(float));
+            Q4.qsa_h_ids      = (int32_t *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)Q4.qsa_max_pools * sizeof(int32_t));
+        }
+    }
+
     Q4.active = 1;
     tripi_v2_q4_reset_kv();
     return 0;
@@ -3193,6 +3681,8 @@ void tripi_v2_q4_free(void) {
     free(Q4.ple_route_ids); free(Q4.ple_route_tag); free(Q4.ple_route_cnt);
     free(Q4.top_ids_buf); free(Q4.top_wts_buf);
     free(Q4.npu_etok); free(Q4.npu_ek); free(Q4.npu_ewt); free(Q4.trans_top);
+    free(Q4.qsa_sel_cells); free(Q4.qsa_sel_cnt); free(Q4.qsa_scores);
+    free(Q4.qsa_h_vals); free(Q4.qsa_h_ids);
     if (Q4.trace_fp) fclose(Q4.trace_fp);
     free(Q4.aux_buf); free(Q4.layers);
     memset(&Q4, 0, sizeof(Q4));
@@ -3253,12 +3743,21 @@ int32_t tripi_v2_q4_step(int32_t tok, int pos, float *out_h_final_opt, int head_
         return -1;
     }
     Q4.last_io_error = 0;
+    const uint64_t par0 = g_v2_par_calls;
     q4_forward_chunk(&tok, 1, pos);
     float h_final[4096] __attribute__((aligned(64)));
     q4_collapse_head_rows(Q4.X_buf, 1, h_final);
     if (out_h_final_opt) memcpy(out_h_final_opt, h_final, (size_t)s->H * sizeof(float));
-    if (head_r1 < 0) return -1;
-    return v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_final, head_r0, head_r1, out_best_val, NULL);
+    int32_t next_id = (head_r1 < 0) ? -1 : v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_final, head_r0, head_r1, out_best_val, NULL);
+    if (v2_par_stats_enabled()) {
+        static int par_logged = 0;
+        if (par_logged < 3) {
+            fprintf(stderr, "[par-stats] q4_step pos=%d nt=%d nl=%d HC=%d LR=%d v2_parallel_calls=%llu\n",
+                    pos, P.nt, s->nl, s->HC, s->HC_LR, (unsigned long long)(g_v2_par_calls - par0));
+            par_logged++;
+        }
+    }
+    return next_id;
 }
 
 void tripi_v2_q4_body_step(int32_t tok, int pos, float *out_h_final, float *out_h_nextn_opt) {
@@ -3268,7 +3767,16 @@ void tripi_v2_q4_body_step(int32_t tok, int pos, float *out_h_final, float *out_
         return;
     }
     Q4.last_io_error = 0;
+    const uint64_t par0 = g_v2_par_calls;
     q4_forward_chunk(&tok, 1, pos);
+    if (v2_par_stats_enabled()) {
+        static int par_logged = 0;
+        if (par_logged < 3) {
+            fprintf(stderr, "[par-stats] q4_body_step pos=%d nt=%d nl=%d HC=%d LR=%d v2_parallel_calls=%llu\n",
+                    pos, P.nt, s->nl, s->HC, s->HC_LR, (unsigned long long)(g_v2_par_calls - par0));
+            par_logged++;
+        }
+    }
     if (out_h_nextn_opt) memcpy(out_h_nextn_opt, Q4.X_buf, (size_t)s->HC * s->H * sizeof(float));
     if (out_h_final) q4_collapse_head_rows(Q4.X_buf, 1, out_h_final);
 }
@@ -4294,10 +4802,15 @@ static void q4_ple_apply_multi(
     v2_linear_batch(L->ple_key_w, L->t_ple_key, D, H, total_n, Q4.ple_emb, Q4.ple_key, D);
     v2_linear_batch(L->ple_val_w, L->t_ple_val, H, H, total_n, Q4.ple_emb, Q4.ple_val, H);
     {
-        Q4HcNormCtx kc = { Q4.ple_key, L->ple_norm_key,   Q4.ple_key,   total_n, HC, H, s->eps };
-        Q4HcNormCtx qc = { X,          L->ple_norm_query, Q4.ple_qnorm, total_n, HC, H, s->eps };
-        if (total_n * HC >= 4 && P.nt > 1) { v2_parallel(q4_hc_norm_task, &kc); v2_parallel(q4_hc_norm_task, &qc); }
-        else { q4_hc_norm_task(0, 1, &kc); q4_hc_norm_task(0, 1, &qc); }
+        Q4HcNormCtx kc = { Q4.ple_key, L->ple_norm_key,   Q4.ple_key,   total_n, HC, H, s->eps, 0 };
+        Q4HcNormCtx qc = { X,          L->ple_norm_query, Q4.ple_qnorm, total_n, HC, H, s->eps, 0 };
+        if (total_n * HC >= 4 && P.nt > 1) {
+            Q4HcNorm2Ctx n2 = { kc, qc };
+            v2_parallel(q4_hc_norm2_task, &n2);
+        } else {
+            q4_hc_norm_task(0, 1, &kc);
+            q4_hc_norm_task(0, 1, &qc);
+        }
     }
     {
         Q4PleGateCtx gc = { Q4.ple_val, Q4.ple_key, Q4.ple_qnorm, Q4.ple_gated, total_n, HC, H, 1.0f / sqrtf((float)H) };
@@ -4305,7 +4818,7 @@ static void q4_ple_apply_multi(
         else q4_ple_gate_task(0, 1, &gc);
     }
     {
-        Q4HcNormCtx cc = { Q4.ple_gated, L->ple_norm_conv, Q4.ple_normed, total_n, HC, H, s->eps };
+        Q4HcNormCtx cc = { Q4.ple_gated, L->ple_norm_conv, Q4.ple_normed, total_n, HC, H, s->eps, 0 };
         if (total_n * HC >= 4 && P.nt > 1) v2_parallel(q4_hc_norm_task, &cc);
         else q4_hc_norm_task(0, 1, &cc);
     }
@@ -4600,9 +5113,6 @@ static void q4_run_qsa_layer_multi(
     }
     const int max_pools = (kpool > 0) ? (s->idx_top_k / kpool) : 0;
     const int max_sel   = s->idx_top_k + kpool;
-    const float idx_scale = 1.0f / sqrtf((float)idx_hd);
-    float   *h_vals = any_sparse ? (float   *)malloc((size_t)(max_pools > 1 ? max_pools : 1) * sizeof(float))   : NULL;
-    int32_t *h_ids  = any_sparse ? (int32_t *)malloc((size_t)(max_pools > 1 ? max_pools : 1) * sizeof(int32_t)) : NULL;
     for (int b = 0; b < B; b++) {
         Q4StateSlot *sl = &Q4_SLOTS[sids[b]];
         const int pos0 = pos0s[b], n = lens[b], off = offs[b];
@@ -4612,63 +5122,21 @@ static void q4_run_qsa_layer_multi(
                 NH, NKV, HD, n, pos0, 0, 1.0f / sqrtf((float)HD), 0, 0, 0, NULL, 0,
                 Q4.kv_type, 0, 0
             };
-            v2_parallel(v2_attn_task, &ac);
+            v2_run_attn(&ac);
             continue;
         }
-        int32_t *sel_cells = (int32_t *)malloc((size_t)n * max_sel * sizeof(int32_t));
-        int32_t *sel_cnt   = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-        for (int t = 0; t < n; t++) {
-            const int p = pos0 + t, n_vis = p + 1, n_pool = n_vis / kpool;
-            int32_t *out_c = sel_cells + (size_t)t * max_sel;
-            if (n_pool <= max_pools) {
-                for (int i = 0; i < n_vis; i++) out_c[i] = i;
-                sel_cnt[t] = n_vis;
-                continue;
-            }
-            float *iq = Q4.idx_q_buf + (size_t)(off + t) * (idx_nh * idx_hd);
-            for (int ih = 0; ih < idx_nh; ih++) v2_rmsnorm(iq + ih * idx_hd, L->idx_q_norm, idx_hd, s->eps, iq + ih * idx_hd);
-            v2_rope_apply_partial(iq, idx_nh, idx_hd, s->rope_dim, p, 1, Q4.rope_cos, Q4.rope_sin);
-            int hsz = 0;
-            for (int blk = 0; blk < n_pool; blk++) {
-                const float *pk = sl->idx_k_pool[l] + (size_t)blk * idx_hd;
-                float score = 0.0f;
-                for (int ih = 0; ih < idx_nh; ih++) {
-                    const float *iqh = iq + ih * idx_hd;
-                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-                    for (int d = 0; d < idx_hd; d += 8) {
-                        a0 = vfmaq_f32(a0, vld1q_f32(iqh + d),     vld1q_f32(pk + d));
-                        a1 = vfmaq_f32(a1, vld1q_f32(iqh + d + 4), vld1q_f32(pk + d + 4));
-                    }
-                    float dot = vaddvq_f32(vaddq_f32(a0, a1));
-                    if (dot > 0.0f) score += dot;
-                }
-                score *= idx_scale;
-                if (hsz < max_pools) {
-                    h_vals[hsz] = score; h_ids[hsz] = blk; hsz++;
-                    if (hsz == max_pools) {
-                        for (int k = max_pools / 2 - 1; k >= 0; k--) q4_heap_sift_down(h_vals, h_ids, max_pools, k);
-                    }
-                } else if (score > h_vals[0]) {
-                    h_vals[0] = score; h_ids[0] = blk;
-                    q4_heap_sift_down(h_vals, h_ids, max_pools, 0);
-                }
-            }
-            int cnt = 0;
-            for (int k = 0; k < max_pools; k++) {
-                const int b0 = h_ids[k] * kpool;
-                for (int m = 0; m < kpool; m++) out_c[cnt++] = b0 + m;
-            }
-            for (int c_i = n_pool * kpool; c_i < n_vis; c_i++) out_c[cnt++] = c_i;
-            sel_cnt[t] = cnt;
-        }
+        const int use_scratch_sel = (Q4.qsa_sel_cells && Q4.qsa_sel_cnt && n <= Q4.max_pf && max_sel <= Q4.qsa_max_sel);
+        int32_t *sel_cells = use_scratch_sel ? Q4.qsa_sel_cells : (int32_t *)malloc((size_t)n * max_sel * sizeof(int32_t));
+        int32_t *sel_cnt   = use_scratch_sel ? Q4.qsa_sel_cnt   : (int32_t *)malloc((size_t)n * sizeof(int32_t));
+        q4_qsa_select_cells(L, Q4.idx_q_buf + (size_t)off * (idx_nh * idx_hd), sl->idx_k_pool[l],
+                            n, pos0, kpool, max_pools, max_sel, sel_cells, sel_cnt);
         Q4SparseAttnCtx sac = {
             Q4.q_buf + (size_t)off * q_dim, sl->k_cache[l], sl->v_cache[l], sel_cells, sel_cnt,
             Q4.attn_buf + (size_t)off * q_dim, NH, NKV, HD, n, max_sel, 1.0f / sqrtf((float)HD), Q4.kv_type
         };
-        v2_parallel(q4_sparse_attn_task, &sac);
-        free(sel_cells); free(sel_cnt);
+        q4_run_sparse_attn(&sac);
+        if (!use_scratch_sel) { free(sel_cells); free(sel_cnt); }
     }
-    free(h_vals); free(h_ids);
 
     // 4. Batched sigmoid output gate + Wo projection
     {

@@ -513,29 +513,33 @@ static inline void tripi_dot_iq4nl_4rows(
 ) {
     const int8x16_t lut = vld1q_s8(TRIPI_IQ4NL_LUT);
     const uint8x16_t mask = vdupq_n_u8(0x0F);
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float32x4_t vout = vdupq_n_f32(0.0f);
     for (int b = 0; b < nb; b++) {
         const size_t off = (size_t)b * 18;
         const uint8_t *wb0 = w0 + off, *wb1 = w1 + off, *wb2 = w2 + off, *wb3 = w3 + off;
         int8x16_t xa = vld1q_s8(x[b].qs);
         int8x16_t xb = vld1q_s8(x[b].qs + 16);
         const float dx = x[b].d;
-        uint16_t d0, d1, d2, d3;
-        memcpy(&d0, wb0, 2); memcpy(&d1, wb1, 2);
-        memcpy(&d2, wb2, 2); memcpy(&d3, wb3, 2);
-        #define IQ4_ONE(WB, D, S) do { \
-            uint8x16_t q_ = vld1q_u8((WB) + 2); \
-            int32x4_t a_ = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vqtbl1q_s8(lut, vandq_u8(q_, mask)), xa), \
-                                     vqtbl1q_s8(lut, vshrq_n_u8(q_, 4)), xb); \
-            (S) += dx * tripi_fp16_to_f32((D)) * (float)vaddvq_s32(a_); \
-        } while (0)
-        IQ4_ONE(wb0, d0, s0);
-        IQ4_ONE(wb1, d1, s1);
-        IQ4_ONE(wb2, d2, s2);
-        IQ4_ONE(wb3, d3, s3);
-        #undef IQ4_ONE
+        __fp16 d4[4];
+        memcpy(&d4[0], wb0, 2); memcpy(&d4[1], wb1, 2);
+        memcpy(&d4[2], wb2, 2); memcpy(&d4[3], wb3, 2);
+        float32x4_t vd = vcvt_f32_f16(vld1_f16(d4));
+        uint8x16_t q0 = vld1q_u8(wb0 + 2);
+        int32x4_t a0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vqtbl1q_s8(lut, vandq_u8(q0, mask)), xa),
+                                 vqtbl1q_s8(lut, vshrq_n_u8(q0, 4)), xb);
+        uint8x16_t q1 = vld1q_u8(wb1 + 2);
+        int32x4_t a1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vqtbl1q_s8(lut, vandq_u8(q1, mask)), xa),
+                                 vqtbl1q_s8(lut, vshrq_n_u8(q1, 4)), xb);
+        uint8x16_t q2 = vld1q_u8(wb2 + 2);
+        int32x4_t a2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vqtbl1q_s8(lut, vandq_u8(q2, mask)), xa),
+                                 vqtbl1q_s8(lut, vshrq_n_u8(q2, 4)), xb);
+        uint8x16_t q3 = vld1q_u8(wb3 + 2);
+        int32x4_t a3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vqtbl1q_s8(lut, vandq_u8(q3, mask)), xa),
+                                 vqtbl1q_s8(lut, vshrq_n_u8(q3, 4)), xb);
+        int32x4_t sums = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+        vout = vfmaq_f32(vout, vcvtq_f32_s32(sums), vmulq_n_f32(vd, dx));
     }
-    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+    vst1q_f32(out, vout);
 }
 
 // ============================================================================

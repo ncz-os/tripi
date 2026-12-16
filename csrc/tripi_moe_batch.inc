@@ -608,7 +608,7 @@ int tripi_v2_moe_batch_forward(
                     NH, NKV, HD, nb, pos0, eff_win, 1.0f / sqrtf((float)HD), eff_sinks, 0, 0, NULL, 0,
                     M.kv_type, rcap, rsinks
                 };
-                v2_parallel(v2_attn_task, &ac);
+                v2_run_attn(&ac);
             }
             if (s->attn_q_gated) {
                 const float32x4_t one = vdupq_n_f32(1.0f);

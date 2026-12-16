@@ -4926,8 +4926,13 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
     VBuf *arr_n[1]   = { &S.gc_flag };
     S.gc_pipe_gu      = mk_vpipe(p_gu,  5, arr_gu,  32);
     S.gc_pipe_dn      = mk_vpipe(p_dn,  5, arr_dn,  32);
-    S.gc_pipe_gu_ws48 = mk_vpipe(p_guw, 5, arr_gu,  32);
-    S.gc_pipe_dn_ws48 = mk_vpipe(p_dnw, 5, arr_dn,  32);
+    if (S.gc_use_ws48) {
+        S.gc_pipe_gu_ws48 = mk_vpipe(p_guw, 5, arr_gu,  32);
+        S.gc_pipe_dn_ws48 = mk_vpipe(p_dnw, 5, arr_dn,  32);
+    } else {
+        memset(&S.gc_pipe_gu_ws48, 0, sizeof(S.gc_pipe_gu_ws48));
+        memset(&S.gc_pipe_dn_ws48, 0, sizeof(S.gc_pipe_dn_ws48));
+    }
     S.gc_pipe_skred   = mk_vpipe(p_red, 2, arr_red, 16);
     S.gc_pipe_nop     = mk_vpipe(p_nop, 1, arr_n,   4);
 
@@ -5602,10 +5607,10 @@ void tripi_shutdown(void) {
             vkDestroyFence(S.dev, S.gc_fence, NULL);
             VPipe *gps[6] = { &S.gc_pipe_gu, &S.gc_pipe_dn, &S.gc_pipe_gu_ws48, &S.gc_pipe_dn_ws48, &S.gc_pipe_skred, &S.gc_pipe_nop };
             for (int i = 0; i < 6; i++) {
-                vkDestroyPipeline(S.dev, gps[i]->pipe, NULL);
-                vkDestroyPipelineLayout(S.dev, gps[i]->pl, NULL);
-                vkDestroyDescriptorSetLayout(S.dev, gps[i]->dsl, NULL);
-                vkDestroyShaderModule(S.dev, gps[i]->sm, NULL);
+                if (gps[i]->pipe) vkDestroyPipeline(S.dev, gps[i]->pipe, NULL);
+                if (gps[i]->pl)   vkDestroyPipelineLayout(S.dev, gps[i]->pl, NULL);
+                if (gps[i]->dsl)  vkDestroyDescriptorSetLayout(S.dev, gps[i]->dsl, NULL);
+                if (gps[i]->sm)   vkDestroyShaderModule(S.dev, gps[i]->sm, NULL);
             }
             VBuf *gbs[7] = { &S.gc_wq, &S.gc_ws, &S.gc_xq, &S.gc_xs, &S.gc_part, &S.gc_out, &S.gc_flag };
             for (int i = 0; i < 7; i++) {

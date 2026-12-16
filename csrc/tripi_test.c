@@ -1009,6 +1009,47 @@ static int test_tnpu0001_validation_0a2(void) {
     EXPECT(tripi_npu_validate_buffer(buf, total, NULL, err, sizeof(err)) != 0, "duplicate graph key must reject");
     gd[1].par = 1;
 
+    /* F19: Validate directory + verify modified/truncated/deleted weights are caught without touching .tnpu */
+    {
+        char tdir[] = "/tmp/tripi_f19_val_XXXXXX";
+        EXPECT(mkdtemp(tdir) != NULL, "f19 mkdtemp");
+        char fp[1024];
+        snprintf(fp, sizeof(fp), "%s/tripi_moe.tnpu", tdir);
+        FILE *f = fopen(fp, "wb");
+        EXPECT(f != NULL && fwrite(buf, 1, total, f) == total, "f19 write tnpu");
+        fclose(f);
+        uint8_t *zbuf = (uint8_t *)calloc(1, (size_t)h->sz_gate);
+        EXPECT(zbuf != NULL, "f19 zbuf alloc");
+        const char *kinds[3] = { "gate", "up", "down" };
+        for (int l = 0; l < h->nl; l++) {
+            for (int k = 0; k < 3; k++) {
+                snprintf(fp, sizeof(fp), "%s/L%d_%s.bin", tdir, l, kinds[k]);
+                f = fopen(fp, "wb");
+                EXPECT(f != NULL && fwrite(zbuf, 1, (size_t)h->sz_gate, f) == (size_t)h->sz_gate, "f19 write weight");
+                fclose(f);
+            }
+        }
+        EXPECT(tripi_npu_validate_dir(tdir, NULL, err, sizeof(err)) == 0, "f19 valid dir failed: %s", err);
+
+        /* Truncate L0_up.bin without modifying tripi_moe.tnpu -> MUST reject */
+        snprintf(fp, sizeof(fp), "%s/L0_up.bin", tdir);
+        EXPECT(truncate(fp, (off_t)(h->sz_up - 64u)) == 0, "f19 truncate weight");
+        EXPECT(tripi_npu_validate_dir(tdir, NULL, err, sizeof(err)) != 0, "f19 truncated weight must reject");
+
+        /* Enlarge L0_up.bin without modifying tripi_moe.tnpu -> MUST reject */
+        EXPECT(truncate(fp, (off_t)(h->sz_up + 64u)) == 0, "f19 enlarge weight");
+        EXPECT(tripi_npu_validate_dir(tdir, NULL, err, sizeof(err)) != 0, "f19 enlarged weight must reject");
+
+        /* Delete L0_up.bin without modifying tripi_moe.tnpu -> MUST reject */
+        EXPECT(unlink(fp) == 0, "f19 unlink weight");
+        EXPECT(tripi_npu_validate_dir(tdir, NULL, err, sizeof(err)) != 0, "f19 deleted weight must reject");
+
+        free(zbuf);
+        char rcmd[1088];
+        snprintf(rcmd, sizeof(rcmd), "rm -rf %s", tdir);
+        (void)system(rcmd);
+    }
+
     free(buf);
 
     /* 3. Validate real on-board bundles and cross-model Graph ABI fingerprint invariance */
@@ -3973,6 +4014,119 @@ static int test_recall_linear_concurrent_f3(void) {
     return 0;
 }
 
+static uint16_t f22_f32_to_f16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = (u >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+}
+
+static float f22_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u = (exp == 0) ? sign : (sign | ((exp + 127u - 15u) << 23) | (mant << 13));
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static int test_f22_gqa_m1_flashdecoding(void) {
+    /* F22: Verify grouped M=1 GQA KV reuse + FlashDecoding splits (G=2/4/8, splits=1..4, SWA+sinks) */
+    int cpus[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    tripi_v2_init_pool(8, cpus);
+
+    typedef struct {
+        int NH, NKV, HD, pos0, swa, sinks;
+    } F22Case;
+    const F22Case cases[] = {
+        { 16, 2, 256, 1024, 0,   0 }, /* gqa=8, >=512 -> G=8, splits=4 */
+        { 32, 4, 128,  768, 0,   0 }, /* gqa=8, >=512 -> G=8, splits=2 */
+        { 16, 2, 256,  256, 0,   0 }, /* gqa=8, <512  -> unsplit G=2/4 */
+        { 12, 2, 128, 1024, 0,   0 }, /* gqa=6, >=512 -> G=2, splits=2 */
+        { 16, 2, 128, 1024, 256, 4 }, /* 2-segment SWA + sinks */
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const int NH = cases[ci].NH, NKV = cases[ci].NKV, HD = cases[ci].HD;
+        const int pos0 = cases[ci].pos0, swa = cases[ci].swa, sinks = cases[ci].sinks;
+        const int gqa = NH / NKV;
+        const int n_kv = pos0 + 1;
+        const float scale = 1.0f / sqrtf((float)HD);
+
+        float *q = (float *)malloc((size_t)NH * (size_t)HD * sizeof(float));
+        uint16_t *kc = (uint16_t *)malloc((size_t)n_kv * (size_t)NKV * (size_t)HD * sizeof(uint16_t));
+        uint16_t *vc = (uint16_t *)malloc((size_t)n_kv * (size_t)NKV * (size_t)HD * sizeof(uint16_t));
+        float *got = (float *)calloc((size_t)NH * (size_t)HD, sizeof(float));
+        float *ref = (float *)calloc((size_t)NH * (size_t)HD, sizeof(float));
+        float *scores = (float *)malloc((size_t)n_kv * sizeof(float));
+        EXPECT(q && kc && vc && got && ref && scores, "f22 alloc");
+
+        uint32_t rng = 0x9E3779B9u ^ (uint32_t)(ci * 2654435761u);
+        for (int i = 0; i < NH * HD; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            q[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 1.5f;
+        }
+        for (int i = 0; i < n_kv * NKV * HD; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            float kf = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 1.2f;
+            rng = rng * 1664525u + 1013904223u;
+            float vf = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 1.2f;
+            kc[i] = f22_f32_to_f16(kf);
+            vc[i] = f22_f32_to_f16(vf);
+        }
+
+        EXPECT(tripi_v2_attn_f16_run(q, kc, vc, got, NH, NKV, HD, 1, pos0, swa, scale, sinks, NH * HD) == 0,
+               "f22 attn run");
+
+        const int act_sinks = (swa > 0 && sinks > 0 && sinks < swa && n_kv > swa) ? sinks : 0;
+        const int kstart = (swa > 0 && n_kv > swa) ? (n_kv - (swa - act_sinks)) : 0;
+        float max_err = 0.0f;
+        for (int h = 0; h < NH; h++) {
+            int kvh = h / gqa;
+            const float *qh = q + (size_t)h * (size_t)HD;
+            float *rh = ref + (size_t)h * (size_t)HD;
+            float mx = -1e30f;
+            int cnt = 0;
+            for (int p = 0; p < n_kv; p++) {
+                if (swa > 0 && n_kv > swa && !(p < act_sinks || p >= kstart)) continue;
+                const uint16_t *kh = kc + ((size_t)p * (size_t)NKV + (size_t)kvh) * (size_t)HD;
+                double acc = 0.0;
+                for (int d = 0; d < HD; d++) acc += (double)qh[d] * (double)f22_f16_to_f32(kh[d]);
+                float s = (float)(acc * (double)scale);
+                scores[cnt++] = s;
+                if (s > mx) mx = s;
+            }
+            double lsum = 0.0;
+            for (int i = 0; i < cnt; i++) {
+                float e = expf(scores[i] - mx);
+                scores[i] = e;
+                lsum += (double)e;
+            }
+            int idx = 0;
+            for (int p = 0; p < n_kv; p++) {
+                if (swa > 0 && n_kv > swa && !(p < act_sinks || p >= kstart)) continue;
+                float w = scores[idx++];
+                const uint16_t *vh = vc + ((size_t)p * (size_t)NKV + (size_t)kvh) * (size_t)HD;
+                for (int d = 0; d < HD; d++) rh[d] += w * f22_f16_to_f32(vh[d]);
+            }
+            float inv = (float)(1.0 / lsum);
+            for (int d = 0; d < HD; d++) {
+                rh[d] *= inv;
+                float err = fabsf(got[(size_t)h * (size_t)HD + (size_t)d] - rh[d]);
+                if (err > max_err) max_err = err;
+            }
+        }
+        EXPECT(max_err < 1e-4f, "f22 case %zu max_err=%.3e exceeds 1e-4", ci, max_err);
+        free(q); free(kc); free(vc); free(got); free(ref); free(scores);
+    }
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -3991,6 +4145,7 @@ int main(int argc, char **argv) {
         { "v4_runtime_quant_tree",        test_v4_runtime },
         { "stream_crc32c_bounded",        test_stream_crc },
         { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
+        { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },
         { "recall_linear_concurrent_f3",  test_recall_linear_concurrent_f3 },
