@@ -3831,18 +3831,40 @@ int tripi_engine_generate_embeds(
         /* Pure-C External DSpark / DFlash2 Linear Speculative Decode (100% Exact Greedy Parity!) */
         TriPiDrafterInfo di;
         tripi_drafter_info(eng->drafter, &di);
-        int eff_k = (gp.drafter_k > 0 && gp.drafter_k <= 15) ? gp.drafter_k
-                  : ((di.B > 1 && di.B <= 16) ? (di.B - 1) : 7);
+        int dr_cap = tripi_drafter_max_draft(eng->drafter);
+        if (dr_cap < 1) dr_cap = 1;
+        int eff_k = (gp.drafter_k > 0 && gp.drafter_k <= 15) ? gp.drafter_k : dr_cap;
+        if (eff_k > dr_cap) eff_k = dr_cap;
         if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eff_k > 11) eff_k = 11;
-        if (gp.drafter_k <= 0 && eng->info.family != TRIPI_FAMILY_GEMMA4) {
-            if (eng->info.NE > 0 && eff_k > 5) eff_k = 5;
-            else if (eng->info.NE == 0 && eff_k > 7) eff_k = 7;
+        if (gp.drafter_k <= 0) {
+            /* Phase 3 F8 empirically optimal auto draft widths (V1-V3 board sweeps):
+             * - Gemma-4: k=3 (M=4 fills 100% of M=4 NPU graph; +39-81% over k=11 across all 3 tiers)
+             * - MoE (NE>0): k=2 (M=3 bounds 256-expert union explosion; turns Qwen3.5 GeoMean positive)
+             * - Dense (NE==0): k=3 (M=4 beats k=7 by +15-26% on Qwen3.8-27B, Bonsai-27B, Loyal-6GB) */
+            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                if (eff_k > 3) eff_k = 3;
+            } else if (eng->info.NE > 0) {
+                if (eff_k > 2) eff_k = 2;
+            } else {
+                if (eff_k > 3) eff_k = 3;
+            }
         }
         size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
         float *aux_ver = (float *)aligned64_alloc(17u * aux_stride * sizeof(float));
         int n_pend_aux = 0;
         int ctx_pos0 = n_prompt - dr_pos_off;
         if (!aux_ver) { gen_rc = -1; }
+
+        const char *sp_env = getenv("TRIPI_SPEC_PROFILE");
+        bool spec_prof = (sp_env && sp_env[0] == '1');
+        double p_draft_ms = 0.0, p_dr_ctx = 0.0, p_dr_body = 0.0, p_dr_head = 0.0, p_dr_sel = 0.0;
+        double p_snap_ms = 0.0, p_ver_ms = 0.0, p_aux_ms = 0.0, p_commit_ms = 0.0, p_emit_ms = 0.0, p_tail_ms = 0.0;
+        double p_full_acc_ver_ms = 0.0, p_part_acc_ver_ms = 0.0;
+        int p_spec_passes = 0, p_full_acc_n = 0, p_part_acc_n = 0;
+        uint64_t p_m_sum = 0;
+        TriPiMoeProf mp0;
+        memset(&mp0, 0, sizeof(mp0));
+        if (spec_prof && eng->info.family == TRIPI_FAMILY_MOE) tripi_v2_moe_get_prof(&mp0);
 
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = now_sec();
@@ -3858,7 +3880,9 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
-                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
+                double dt_tail = (now_sec() - t_pass0) * 1e3;
+                if (spec_prof) p_tail_ms += dt_tail;
+                record_pass(&ec, dt_tail, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
@@ -3866,8 +3890,19 @@ int tripi_engine_generate_embeds(
             }
 
             int32_t d_toks[16];
-            tripi_drafter_step_linear(eng->drafter, n_pend_aux > 0 ? aux_ver : NULL, n_pend_aux,
-                                      ctx_pos0, cur, pos - dr_pos_off, max_vd, 1, d_toks);
+            double t_s0 = spec_prof ? now_sec() : 0.0;
+            double d_ctx = 0.0, d_body = 0.0, d_head = 0.0, d_sel = 0.0;
+            int got_d = tripi_drafter_step_linear_timed(
+                eng->drafter, n_pend_aux > 0 ? aux_ver : NULL, n_pend_aux,
+                ctx_pos0, cur, pos - dr_pos_off, max_vd, 1, d_toks,
+                spec_prof ? &d_ctx : NULL, spec_prof ? &d_body : NULL,
+                spec_prof ? &d_head : NULL, spec_prof ? &d_sel : NULL);
+            if (got_d < 0) { gen_rc = -1; snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+            if (got_d < max_vd) max_vd = got_d;
+            if (spec_prof) {
+                p_draft_ms += (now_sec() - t_s0) * 1e3;
+                p_dr_ctx += d_ctx; p_dr_body += d_body; p_dr_head += d_head; p_dr_sel += d_sel;
+            }
             ctx_pos0 += n_pend_aux;
             n_pend_aux = 0;
 
@@ -3876,17 +3911,27 @@ int tripi_engine_generate_embeds(
             for (int j = 0; j < max_vd; j++) toks[1 + j] = d_toks[j];
             int m_ver = 1 + max_vd;
             st.drafted += max_vd;
+            p_m_sum += (uint64_t)m_ver;
+            p_spec_passes++;
 
+            double t_v0 = 0.0;
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                if (spec_prof) t_v0 = now_sec();
                 gen_rc = tripi_gemma4_verify_batch(eng->gemma4_runner, toks, m_ver, g_ids, aux_ver, NULL);
             } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+                double t_sn = spec_prof ? now_sec() : 0.0;
                 tripi_v2_q4_snapshot_state();
+                if (spec_prof) { t_v0 = now_sec(); p_snap_ms += (t_v0 - t_sn) * 1e3; }
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
                 gen_rc = engine_check_backend_err(eng);
             } else {
+                double t_sn = spec_prof ? now_sec() : 0.0;
                 tripi_v2_moe_snapshot_state();
+                if (spec_prof) { t_v0 = now_sec(); p_snap_ms += (t_v0 - t_sn) * 1e3; }
                 gen_rc = engine_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
             }
+            double ver_ms_now = spec_prof ? ((now_sec() - t_v0) * 1e3) : 0.0;
+            if (spec_prof) p_ver_ms += ver_ms_now;
             if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
 
             int a = 1;
@@ -3901,21 +3946,32 @@ int tripi_engine_generate_embeds(
                     break;
                 }
             }
+            if (spec_prof) {
+                if (a_commit >= m_ver) { p_full_acc_n++; p_full_acc_ver_ms += ver_ms_now; }
+                else                   { p_part_acc_n++; p_part_acc_ver_ms += ver_ms_now; }
+            }
 
+            double t_a0 = spec_prof ? now_sec() : 0.0;
+            double t_c0 = 0.0;
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                if (spec_prof) t_c0 = now_sec();
                 tripi_gemma4_commit_pos(eng->gemma4_runner, a_commit);
             } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
                 tripi_v2_q4_get_aux(aux_ver, a_commit);
+                if (spec_prof) { t_c0 = now_sec(); p_aux_ms += (t_c0 - t_a0) * 1e3; }
                 tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
             } else {
                 tripi_v2_moe_get_aux(aux_ver, a_commit);
+                if (spec_prof) { t_c0 = now_sec(); p_aux_ms += (t_c0 - t_a0) * 1e3; }
                 tripi_v2_moe_commit_spec_state(toks, pos, a_commit, m_ver);
             }
+            if (spec_prof) p_commit_ms += (now_sec() - t_c0) * 1e3;
             n_pend_aux = a_commit;
             st.accepted += (a_commit - 1);
             st.mtp_accepted += (a_commit - 1);
             st.passes++;
 
+            double t_e0 = spec_prof ? now_sec() : 0.0;
             int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
@@ -3931,11 +3987,49 @@ int tripi_engine_generate_embeds(
                 cur = toks[a_commit - 1];
                 if (hit_stop) term = true;
             }
+            if (spec_prof) p_emit_ms += (now_sec() - t_e0) * 1e3;
             record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
+            }
+        }
+        if (spec_prof && p_spec_passes > 0) {
+            double loop_ms = (now_sec() - t_dec0) * 1e3;
+            double accounted = p_draft_ms + p_snap_ms + p_ver_ms + p_aux_ms + p_commit_ms + p_emit_ms + p_tail_ms;
+            double avg_m = (double)p_m_sum / (double)p_spec_passes;
+            fprintf(stderr,
+                "[spec_prof] B=%d sa=%d cap=%d req_k=%d eff_k=%d spec_passes=%d total_passes=%d avg_M=%.2f "
+                "loop=%.1fms (draft=%.1f [ctx=%.1f body=%.1f head=%.1f sel=%.1f] snap=%.1f verify=%.1f "
+                "aux=%.1f commit=%.1f emit=%.1f tail=%.1f uncov=%.1f) full_acc=%d(ver=%.1fms/p) part_acc=%d(ver=%.1fms/p)\n",
+                di.B, di.sample_from_anchor, dr_cap, gp.drafter_k, eff_k, p_spec_passes, st.passes, avg_m,
+                loop_ms, p_draft_ms, p_dr_ctx, p_dr_body, p_dr_head, p_dr_sel,
+                p_snap_ms, p_ver_ms, p_aux_ms, p_commit_ms, p_emit_ms, p_tail_ms, loop_ms - accounted,
+                p_full_acc_n, p_full_acc_n ? (p_full_acc_ver_ms / p_full_acc_n) : 0.0,
+                p_part_acc_n, p_part_acc_n ? (p_part_acc_ver_ms / p_part_acc_n) : 0.0);
+            if (eng->info.family == TRIPI_FAMILY_MOE) {
+                TriPiMoeProf mp1;
+                tripi_v2_moe_get_prof(&mp1);
+                uint64_t dl = mp1.layers_exec - mp0.layers_exec;
+                uint64_t du = mp1.unique_experts_sum - mp0.unique_experts_sum;
+                uint64_t dt = mp1.tokens_exec - mp0.tokens_exec;
+                uint64_t db = mp1.expert_bytes_sum - mp0.expert_bytes_sum;
+                double avg_u = dl ? ((double)du / (double)dl) : 0.0;
+                double rows_per_e = (du && eng->info.TOPK > 0) ? ((double)dt * (double)eng->info.TOPK * ((double)dl / (double)(mp1.calls - mp0.calls ? mp1.calls - mp0.calls : 1)) / (double)du) : 0.0;
+                (void)rows_per_e;
+                double avg_rpe = (avg_u > 0.0 && eng->info.TOPK > 0) ? (avg_m * (double)eng->info.TOPK / avg_u) : 0.0;
+                fprintf(stderr,
+                    "[spec_prof_moe] calls=%llu layers=%llu avg_distinct_exp/layer=%.2f/%d avg_rows/exp=%.2f "
+                    "exp_mb/pass=%.1f ver_body=%.1fms ver_head=%.1fms commit(full=%llu fast_replay=%llu fallback=%llu)\n",
+                    (unsigned long long)(mp1.calls - mp0.calls),
+                    (unsigned long long)dl, avg_u, eng->info.NE, avg_rpe,
+                    (double)db / (1024.0 * 1024.0 * (double)p_spec_passes),
+                    (mp1.verify_body_s - mp0.verify_body_s) * 1e3,
+                    (mp1.verify_head_s - mp0.verify_head_s) * 1e3,
+                    (unsigned long long)(mp1.commit_full_accept - mp0.commit_full_accept),
+                    (unsigned long long)(mp1.commit_fast_replay - mp0.commit_fast_replay),
+                    (unsigned long long)(mp1.commit_full_fallback - mp0.commit_full_fallback));
             }
         }
         free(aux_ver);

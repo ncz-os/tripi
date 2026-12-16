@@ -299,6 +299,11 @@ typedef struct {
     uint64_t unique_experts_sum;
     uint64_t expert_bytes_sum;
     uint64_t calls;
+    uint64_t commit_full_accept;
+    uint64_t commit_fast_replay;
+    uint64_t commit_full_fallback;
+    double   verify_body_s;
+    double   verify_head_s;
 } TriPiMoeProf;
 void    tripi_v2_moe_reset_prof(void);
 void    tripi_v2_moe_get_prof(TriPiMoeProf *out);

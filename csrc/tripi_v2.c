@@ -9605,7 +9605,9 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
     }
     M.spec_capture = (sc_rc > 0) ? 1 : 0;
     M.in_verify = 1;
+    double t_vb0 = v2_now_ms();
     v2_moe_forward_chunk(ids, M_tok, pos0);
+    M.prof.verify_body_s += (v2_now_ms() - t_vb0) * 1e-3;
     M.in_verify = 0;
     M.spec_capture = 0;
     // Capture post-last-layer aux if requested (l == nl)
@@ -9627,12 +9629,14 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
         memcpy(out_h_norm_opt, M.h_buf, (size_t)M_tok * s->H * sizeof(float));
     }
     if (out_argmax) {
+        double t_vh0 = v2_now_ms();
         const float *h_in = M.h_buf;
         if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
             v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, M_tok, s->H, 0, 0, 0);
             h_in = M.hdmd_buf;
         }
         v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, out_argmax);
+        M.prof.verify_head_s += (v2_now_ms() - t_vh0) * 1e-3;
     }
 }
 
@@ -9640,6 +9644,7 @@ void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n
     if (!M.active) return;
     const TriPiMoeSpec *s = &M.spec;
     if (n_acc >= M_verified) {
+        M.prof.commit_full_accept++;
         // Full acceptance: O(1) swap committed <-> speculative GDN buffers (0 bytes copied!)
         if (M.gdn_spec_active && M.gdn_spec_written && M.gdn_snap) {
             for (int l = 0; l < s->nl; l++) {
@@ -9666,6 +9671,7 @@ void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n
     M.gdn_spec_written = 0;
     if (n_acc <= 0) return;
     if (M_verified <= M.spec_cap && M.spec_conv_in) {
+        M.prof.commit_fast_replay++;
         // Ultra-fast (~1.5 ms) exact state-only replay using cached pre-recurrence projections!
         const int H = s->H;
         const int NK = s->gdn_nk, NV = s->gdn_nv, DK = s->gdn_dk, DV = s->gdn_dv;
@@ -9706,6 +9712,7 @@ void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n
         }
         return;
     }
+    M.prof.commit_full_fallback++;
     if (accepted_ids) v2_moe_forward_chunk(accepted_ids, n_acc, pos0);
 }
 

@@ -1196,6 +1196,38 @@ int tripi_drafter_get_ctx_len(const TriPiDrafter *dr) {
     return (dr && dr->df_get_ctx) ? dr->df_get_ctx() : 0;
 }
 
+int tripi_drafter_max_draft(const TriPiDrafter *dr) {
+    if (!dr || dr->info.B <= 0) return 0;
+    int max_d = dr->info.B - (dr->info.sample_from_anchor ? 0 : 1);
+    return (max_d > 0) ? max_d : 0;
+}
+
+int tripi_drafter_step_linear_timed(
+    TriPiDrafter *dr,
+    const float *aux_new,
+    int n_new_aux,
+    int ctx_pos0,
+    int32_t anchor_tok,
+    int anchor_pos,
+    int n_draft,
+    int do_draft,
+    int32_t *out_toks,
+    double *out_ctx_ms,
+    double *out_body_ms,
+    double *out_head_ms,
+    double *out_sel_ms
+) {
+    if (!dr || !dr->df_step) return -1;
+    int max_d = tripi_drafter_max_draft(dr);
+    if (n_draft < 0) n_draft = 0;
+    if (n_draft > max_d) n_draft = max_d;
+    int32_t dummy[32];
+    dr->df_step(aux_new, n_new_aux, ctx_pos0, anchor_tok, anchor_pos, n_draft, do_draft, 1,
+                out_toks ? out_toks : dummy, dr->out_unary, dr->out_probs,
+                out_ctx_ms, out_body_ms, out_head_ms, out_sel_ms);
+    return n_draft;
+}
+
 int tripi_drafter_step_linear(
     TriPiDrafter *dr,
     const float *aux_new,
@@ -1207,14 +1239,9 @@ int tripi_drafter_step_linear(
     int do_draft,
     int32_t *out_toks
 ) {
-    if (!dr || !dr->df_step) return -1;
-    if (n_draft < 0) n_draft = 0;
-    if (n_draft > dr->info.B) n_draft = dr->info.B;
-    int32_t dummy[32];
-    dr->df_step(aux_new, n_new_aux, ctx_pos0, anchor_tok, anchor_pos, n_draft, do_draft, 1,
-                out_toks ? out_toks : dummy, dr->out_unary, dr->out_probs,
-                NULL, NULL, NULL, NULL);
-    return 0;
+    int rc = tripi_drafter_step_linear_timed(dr, aux_new, n_new_aux, ctx_pos0, anchor_tok, anchor_pos,
+                                             n_draft, do_draft, out_toks, NULL, NULL, NULL, NULL);
+    return (rc < 0) ? -1 : 0;
 }
 
 /* ============================================================================

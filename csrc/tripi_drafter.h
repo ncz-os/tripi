@@ -79,6 +79,24 @@ int tripi_drafter_step_linear(
     int32_t *out_toks
 );
 
+int tripi_drafter_step_linear_timed(
+    TriPiDrafter *dr,
+    const float *aux_new,
+    int n_new_aux,
+    int ctx_pos0,
+    int32_t anchor_tok,
+    int anchor_pos,
+    int n_draft,
+    int do_draft,
+    int32_t *out_toks,
+    double *out_ctx_ms,
+    double *out_body_ms,
+    double *out_head_ms,
+    double *out_sel_ms
+);
+
+int tripi_drafter_max_draft(const TriPiDrafter *dr);
+
 /* ============================================================================
  * Pure-C SoloSpec LoRA Adapter (adapter_config.json + adapter_model.safetensors)
  * ============================================================================ */
