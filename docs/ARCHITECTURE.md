@@ -10,10 +10,11 @@
   - Coherent flag-spin dispatch latency: **`16.1 µs`** (vs `198.9 µs` empty fence roundtrip).
   - **Valhall microarchitecture rules:** No dedicated shared-memory SRAM; register occupancy cliff above 32 live 32-bit registers; `subgroupBroadcast` + `dotPacked4x8EXT` achieves `~800+ GOPS` live `Q4_g128` GEMM; on-GPU 1-WG final argmax reduction shrinks uncached readback from 64 KB → 64 bytes.
 - **12-Core Armv9.2-A CPU (`fp16`, `i8mm`, `dotprod`, `sve2`):**
-  - `cpu0` (`2.6 GHz` A720): NPU host & `/dev/aipu` IRQ handler.
-  - `cpu9, 10, 11` (`2.5-2.6 GHz` A720) + `cpu5, 6` (`2.3 GHz`) + `cpu7, 8` (`2.2 GHz`): **7-thread clock-weighted `i8mm`/`USMMLA` worker pool** (8-thread including `cpu0` on pure CPU and MoE passes).
+  - `cpu0` (`2.6 GHz` A720): NPU host & `/dev/aipu` IRQ handler in **7-core Dense-27B / Gemma-4** cooperative mode (`dense_worker_loop`, default `TRIPI_NPU_CPU=0`, leaving `cpu5..11` for the 7× A720 pool); participates as A720 worker 0 in **8-core MoE / pure-CPU** mode.
+  - `cpu9, 10, 11` (`2.5-2.6 GHz` A720) + `cpu5, 6` (`2.3 GHz`) + `cpu7, 8` (`2.2 GHz`): **7-thread clock-weighted `i8mm`/`USMMLA` worker pool** (8-thread including `cpu0` on pure CPU and MoE passes; `scheduler_main` pins explicitly to `P.cpu_ids[0]` while `tripi_scheduler_create` restores the caller's full affinity mask).
   - `cpu1` (`1.8 GHz` A520): **Dedicated futex-sleeping Vulkan submit + coherent flag-poll helper** (`TRIPI_A520_VULKAN=1`, `0.00%` idle CPU).
-  - `cpu2..4` (`3× 1.8 GHz` A520): **Dedicated persistent long-context recall workers** running native **MongrelDB `v0.70.0`** (`libmongreldb.so` + `libtripi_recall.so`, zero SQLite) with zero interference on NPU/GPU/A720 inference.
+  - `cpu2` (`1.8 GHz` A520): **MoE NPU worker** (`npu_worker_loop`, default `TRIPI_NPU_CPU=2`, zero overlap with 8× A720 `cpu0,5..11` or Vulkan `cpu1`).
+  - `cpu2..4` (`3× 1.8 GHz` A520): **Shared efficiency pool for HTTP/SSE workers, persistent MongrelDB `v0.70.0` recall workers (`encode_worker` / `conn_worker`, configurable via `TRIPI_RECALL_CPUS`), and Linlon VPU video producer (`pin_a520_thread`)**: verified on board to deliver the best concurrent recall p50/p95/p99 (`7.67 / 9.11 / 12.26 ms`) with zero A720 inference contention.
 - **Arm Linlon VPU (`/dev/video0` `amvx`):** Hardware H.264/HEVC video & image decoder exporting zero-copy 3-plane `RGBM` DMA-BUF frames (`0.32 ms` median warm frame, `13.55 ms` cold) directly into `libtripi_vision.so`.
 
 ---
@@ -103,7 +104,7 @@ TriPi's C11 kernel library (`libtripi_v2.so`) supports arbitrary GGUF models (`Q
    - 4-query tiled FP16 KV GQA (`v2_attn_task`) loads every K/V row once per 4 queries with vectorized NEON `v2_fast_exp_f32x4` softmax, pushing `ERNIE-4.5` prefill to **`2.36x-2.37x`** stock `llama.cpp`.
 2. **Standard MoE + True 3-Way Heterogeneous Co-Execution (`Qwen3-30B-A3B Q4_K_M`: `78.49 / 17.84` at `split_e=56`):**
    - **30 GiB RAM Fit Law:** Loads ONLY experts `[0..split_e)` (`gate/up/down`, `9.21 GB` at `split_e=56` + `18.55 GB` full GGUF = `27.76 GB < 30 GiB`) into Zhouyi V3 NPU DDR with zero repacking.
-   - **Concurrent NPU \|\| CPU MoE Pipeline:** 8x A720 runs `Q4_g32` USMMLA attention + 4-query tiled GQA + parallel router (populating FP16 KV directly in-place), then launches Zhouyi V3 NPU experts `[0..split_e)` **concurrently** with 8x A720 experts `[split_e..128)`, merged via parallelized ARMv9 PoC cache maintenance (`dc civac`/`dc cvac`) with overlapped `slot_map` and parallel MoE activation quantization.
+   - **Concurrent NPU \|\| CPU MoE Pipeline:** 8x A720 (`cpu0,5..11`) runs `Q4_g32` USMMLA attention + 4-query tiled GQA + parallel router (populating FP16 KV directly in-place), then launches Zhouyi V3 NPU experts `[0..split_e)` from `npu_worker_loop` on `cpu2` (`TRIPI_NPU_CPU=2`) **concurrently** with 8x A720 experts `[split_e..128)`, merged via parallelized ARMv9 PoC cache maintenance (`dc civac`/`dc cvac`) with overlapped `slot_map` and parallel MoE activation quantization.
    - **Mali-G720 GPU LM Head Physics (`csrc/tripi_cix.c`):** PanVK submit+fence overhead is `~1.5-2.0 ms`, and `Q8_valhall` is `8 bpw`. Splitting `25%` of wide `Q6_K` heads (`Qwen3-30B` `255 MB`) onto Mali-G720 accelerates `tg128` with 100% greedy parity, whereas compact (`ERNIE`/`LFM2`) or `Q4_K` heads (`Qwen3.5` `286 MB` `4.5 bpw`) remain faster on pure 8x A720 CPU.
 3. **Hybrid ShortConv + MoE (`LFM2-8B-A1B Q4_K_M`: `143.38 / 36.82`, `1.51x` `pp512`):**
    - Vectorized NEON 3-tap ShortConv + leading dense SwiGLU + prepacked `Q4_g32` (`gate`/`up`, 2x `M=4`) paired with `M=8` `Q8_i8mm4` (`down`) cutting `down` DRAM traffic in half.

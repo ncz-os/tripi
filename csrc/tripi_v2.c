@@ -51,6 +51,10 @@ typedef struct {
     V2TaskFn    fn;
     void       *ctx;
 
+    // Saved caller affinity before pinning worker 0 (so non-inference threads can restore full mask)
+    cpu_set_t orig_cpus;
+    int       has_orig_cpus;
+
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -200,6 +204,11 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     atomic_store(&P.stop, 0);
     atomic_store(&P.sleeping, 0);
 
+    CPU_ZERO(&P.orig_cpus);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus) == 0) {
+        P.has_orig_cpus = 1;
+    }
+
     v2_pin_cpu(P.cpu_ids[0]);
     for (int i = 1; i < n_threads; i++) {
         if (pthread_create(&P.threads[i], NULL, v2_worker_main, (void *)(intptr_t)i) != 0) {
@@ -208,6 +217,16 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     }
     P.initialized = 1;
     return 0;
+}
+
+void tripi_v2_pin_caller(void) {
+    if (!P.initialized) return;
+    v2_pin_cpu(P.cpu_ids[0]);
+}
+
+void tripi_v2_restore_caller_affinity(void) {
+    if (!P.has_orig_cpus) return;
+    pthread_setaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus);
 }
 
 void tripi_v2_shutdown(void) {
@@ -222,6 +241,9 @@ void tripi_v2_shutdown(void) {
     pthread_cond_destroy(&P.cv);
     pthread_mutex_destroy(&P.mu);
     P.initialized = 0;
+    if (P.has_orig_cpus) {
+        pthread_setaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus);
+    }
 }
 
 // ============================================================================

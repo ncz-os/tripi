@@ -20,6 +20,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -2997,6 +2998,51 @@ static double test_mono_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered;
+    bool            release;
+    TriPiScheduler *sched;
+} TestSchedGate;
+
+static int test_sched_gate_excl(void *ctx) {
+    TestSchedGate *g = (TestSchedGate *)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+    return 0;
+}
+
+static void *test_sched_gate_thread(void *ctx) {
+    TestSchedGate *g = (TestSchedGate *)ctx;
+    (void)tripi_scheduler_run_exclusive(g->sched, test_sched_gate_excl, g);
+    return NULL;
+}
+
+static void test_sched_gate_hold(TestSchedGate *g, TriPiScheduler *sched, pthread_t *th) {
+    memset(g, 0, sizeof(*g));
+    g->sched = sched;
+    pthread_mutex_init(&g->mu, NULL);
+    pthread_cond_init(&g->cv, NULL);
+    pthread_create(th, NULL, test_sched_gate_thread, g);
+    pthread_mutex_lock(&g->mu);
+    while (!g->entered) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void test_sched_gate_release(TestSchedGate *g, pthread_t th) {
+    pthread_mutex_lock(&g->mu);
+    g->release = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&g->cv);
+    pthread_mutex_destroy(&g->mu);
+}
+
 static int test_scheduler_sse_recall_6(void) {
     char root[512], lfm_path[1024], ernie_path[1024];
     resolve_models_root(root, sizeof(root));
@@ -3165,17 +3211,25 @@ static int test_scheduler_sse_recall_6(void) {
         }
 
         /* Concurrent B=4 submission in forward [0,1,2,3] AND reversed [3,2,1,0] slot order:
+         * Hold an exclusive scheduler barrier across the 4 submit() calls so both runs admit all 4
+         * requests in the exact same initial B=4 batch regardless of multi-core scheduling timing:
          * 1) All 4/4 first-token outputs must match B=1 prefill identically (both M>1 USMMLA).
          * 2) Forward vs reversed B=4 order must be 4/4 (48/48 tokens) 100% bit-exact (zero cross-slot leak!). */
         TriPiSchedReq *reqs[4] = {0};
         int32_t *b4_fwd[4] = {0}, *b4_rev[4] = {0};
         int      b4_fn[4] = {0},   b4_rn[4] = {0};
-        for (int i = 0; i < 4; i++) {
-            TriPiSchedSubmit sub;
-            memset(&sub, 0, sizeof(sub));
-            sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
-            reqs[i] = tripi_scheduler_submit(sched, &sub);
-            EXPECT(reqs[i] != NULL, "submit B=4 fwd req %d", i);
+        {
+            TestSchedGate gate;
+            pthread_t gth;
+            test_sched_gate_hold(&gate, sched, &gth);
+            for (int i = 0; i < 4; i++) {
+                TriPiSchedSubmit sub;
+                memset(&sub, 0, sizeof(sub));
+                sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
+                reqs[i] = tripi_scheduler_submit(sched, &sub);
+                EXPECT(reqs[i] != NULL, "submit B=4 fwd req %d", i);
+            }
+            test_sched_gate_release(&gate, gth);
         }
         int tok0_matches = 0;
         for (int i = 0; i < 4; i++) {
@@ -3184,13 +3238,19 @@ static int test_scheduler_sse_recall_6(void) {
             if (b4_fwd[i][0] == ref_ids[i][0]) tok0_matches++;
             tripi_sched_req_release(reqs[i]);
         }
-        for (int k = 0; k < 4; k++) {
-            int i = 3 - k;
-            TriPiSchedSubmit sub;
-            memset(&sub, 0, sizeof(sub));
-            sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
-            reqs[k] = tripi_scheduler_submit(sched, &sub);
-            EXPECT(reqs[k] != NULL, "submit B=4 rev req %d", i);
+        {
+            TestSchedGate gate;
+            pthread_t gth;
+            test_sched_gate_hold(&gate, sched, &gth);
+            for (int k = 0; k < 4; k++) {
+                int i = 3 - k;
+                TriPiSchedSubmit sub;
+                memset(&sub, 0, sizeof(sub));
+                sub.prompt_ids = pids[i]; sub.n_prompt = plen[i]; sub.gp = gp;
+                reqs[k] = tripi_scheduler_submit(sched, &sub);
+                EXPECT(reqs[k] != NULL, "submit B=4 rev req %d", i);
+            }
+            test_sched_gate_release(&gate, gth);
         }
         int slot_iso_matches = 0;
         for (int k = 0; k < 4; k++) {
@@ -4494,6 +4554,336 @@ static int test_f22_gqa_m1_flashdecoding(void) {
 }
 
 typedef struct {
+    TriPiJsonBuf jb;
+    int          n_chunks;
+} P5DrainAcc;
+
+static void p5_drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
+    (void)tok_id;
+    P5DrainAcc *a = (P5DrainAcc *)user;
+    if (data && len > 0) tripi_jb_raw(&a->jb, data, len);
+    a->n_chunks++;
+}
+
+static int p5_cancel_with_2_cb(int32_t tok_id, const char *piece, size_t len, void *user) {
+    (void)tok_id; (void)piece;
+    int *zero_len_seen = (int *)user;
+    if (len == 0) *zero_len_seen = 1;
+    return 2; /* Public API contract: ANY non-zero cancels generation! */
+}
+
+static bool p5_yield_after_k(void *user) {
+    int *rem = (int *)user;
+    if (*rem > 0) (*rem)--;
+    return (*rem <= 0);
+}
+
+static int test_phase5_serving_sched_b1(void) {
+    /* Phase 5: F5 meminfo cache, F15 drain_chunks, F17 migration, and B1 persistent TCKP0001 checkpoints */
+    char root[512], lfm_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path, sizeof(lfm_path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (!path_is_file(lfm_path)) { g_skip++; return 0; }
+
+    char ckpt_dir[] = "/tmp/tripi_p5_b1_XXXXXX";
+    EXPECT(mkdtemp(ckpt_dir) != NULL, "p5 mkdtemp");
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path       = lfm_path;
+    cfg.tmax            = 512;
+    cfg.n_threads       = 4;
+    cfg.kv_type         = 1;
+    cfg.npu_policy      = TRIPI_POLICY_OFF;
+    cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    EXPECT(eng != NULL, "p5 create LFM2 engine");
+
+    const char *prompt =
+        "System specification: deterministic heterogeneous scheduling requires exact state "
+        "preservation across restarts, strict tenant isolation, and cryptographic integrity checks "
+        "over every serialized KV and recurrent buffer.\nUser: Define a binary heap in one sentence.";
+    int32_t *pids = NULL;
+    int32_t np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), -1, true, &pids);
+    EXPECT(np > 32 && np < 256, "p5 encode prompt");
+
+    TriPiSchedulerConfig scfg;
+    tripi_scheduler_config_default(&scfg);
+    scfg.max_batch        = 4;
+    scfg.force_batch_path = true;
+    scfg.checkpoint_dir   = ckpt_dir;
+
+    TriPiScheduler *sched1 = tripi_scheduler_create(eng, &scfg);
+    EXPECT(sched1 != NULL, "p5 create sched1");
+
+    /* 1. F5: tight stats polling hits the 500ms /proc/meminfo cache */
+    TriPiSchedStats s0, s1;
+    tripi_scheduler_stats(sched1, &s0);
+    for (int i = 0; i < 30; i++) tripi_scheduler_stats(sched1, &s1);
+    EXPECT(s1.meminfo_cache_hits >= s0.meminfo_cache_hits + 20u,
+           "F5 meminfo cache hits did not grow (%llu -> %llu)",
+           (unsigned long long)s0.meminfo_cache_hits, (unsigned long long)s1.meminfo_cache_hits);
+
+    /* 2. F15 + B1 save: submit streaming request with prefix_len=28, drain via coalesced drain_chunks */
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = pids;
+    sub.n_prompt   = np;
+    sub.prefix_len = 28;
+    sub.stream     = true;
+    tripi_gen_params_default(&sub.gp);
+    sub.gp.max_new        = 16;
+    sub.gp.temperature    = 0.0f;
+    sub.gp.repeat_penalty = 1.0f;
+    snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "plain");
+    snprintf(sub.prefix_id.tenant_id,   sizeof(sub.prefix_id.tenant_id),   "tenant_alice");
+
+    TriPiSchedReq *r1 = tripi_scheduler_submit(sched1, &sub);
+    EXPECT(r1 != NULL, "p5 submit r1");
+    P5DrainAcc acc;
+    memset(&acc, 0, sizeof(acc));
+    tripi_jb_init(&acc.jb, 256u);
+    int wfd = tripi_sched_req_wake_fd(r1);
+    for (;;) {
+        int drc = tripi_sched_req_drain_chunks(r1, p5_drain_cb, &acc);
+        if (drc < 0) break;
+        if (drc == 0) {
+            struct pollfd pfd = { wfd, POLLIN, 0 };
+            (void)poll(&pfd, 1, 50);
+            uint64_t tmp = 0;
+            ssize_t rr = read(wfd, &tmp, sizeof(tmp));
+            (void)rr;
+        }
+    }
+    int32_t *ref_ids = NULL;
+    int ref_n = 0;
+    EXPECT(tripi_sched_req_wait_done(r1, &ref_ids, &ref_n, NULL) == 0 && ref_n > 0, "p5 r1 done");
+    char pkey_alice[TRIPI_SHA256_HEX];
+    snprintf(pkey_alice, sizeof(pkey_alice), "%s", tripi_sched_req_prefix_key(r1));
+    EXPECT(strlen(pkey_alice) == 64u, "p5 alice key len");
+
+    size_t dec_len = 0;
+    char *dec_ref = tripi_tok_decode(tripi_engine_tokenizer(eng), ref_ids, ref_n, true, &dec_len);
+    EXPECT(dec_ref && dec_len == acc.jb.len && memcmp(dec_ref, acc.jb.buf, dec_len) == 0,
+           "F15 drain_chunks text mismatch (%zu vs %zu)", dec_len, acc.jb.len);
+    free(dec_ref);
+    tripi_jb_free(&acc.jb);
+    tripi_sched_req_release(r1);
+
+    TriPiSchedStats st1;
+    tripi_scheduler_stats(sched1, &st1);
+    EXPECT(st1.disk_ckpt_saves == 1u && st1.disk_ckpt_last_bytes > 256u,
+           "B1 save stats (saves=%llu bytes=%llu)",
+           (unsigned long long)st1.disk_ckpt_saves, (unsigned long long)st1.disk_ckpt_last_bytes);
+
+    /* Verify 0700 directory and 0600 file permissions */
+    struct stat st_dir, st_file;
+    char ckpt_file[640];
+    snprintf(ckpt_file, sizeof(ckpt_file), "%s/%s.tckp", ckpt_dir, pkey_alice);
+    EXPECT(stat(ckpt_dir, &st_dir) == 0 && (st_dir.st_mode & 0777) == 0700, "B1 dir mode 0700");
+    EXPECT(stat(ckpt_file, &st_file) == 0 && (st_file.st_mode & 0777) == 0600, "B1 file mode 0600");
+
+    /* 3. Destroy sched1 (frees ALL in-RAM slots), create cold sched2 -> verify B1 disk restore + bit-exact parity! */
+    tripi_scheduler_destroy(sched1);
+    TriPiScheduler *sched2 = tripi_scheduler_create(eng, &scfg);
+    EXPECT(sched2 != NULL, "p5 create sched2");
+
+    sub.stream = false;
+    TriPiSchedReq *r2 = tripi_scheduler_submit(sched2, &sub);
+    EXPECT(r2 != NULL, "p5 submit r2");
+    int32_t *got_ids = NULL;
+    int got_n = 0;
+    EXPECT(tripi_sched_req_wait_done(r2, &got_ids, &got_n, NULL) == 0, "p5 r2 done");
+    EXPECT(tripi_sched_req_was_prefix_hit(r2), "B1 cold restore should be prefix hit");
+    EXPECT(got_n == ref_n && memcmp(got_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+           "B1 cold restore bit-exact parity mismatch");
+    free(got_ids);
+    tripi_sched_req_release(r2);
+
+    TriPiSchedStats st2;
+    tripi_scheduler_stats(sched2, &st2);
+    EXPECT(st2.disk_ckpt_hits == 1u && st2.disk_ckpt_rejects == 0u,
+           "B1 disk hit count (%llu, rejects=%llu)",
+           (unsigned long long)st2.disk_ckpt_hits, (unsigned long long)st2.disk_ckpt_rejects);
+
+    /* 4. Tenant isolation: different tenant_id must NOT hit Alice's checkpoint */
+    snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "tenant_bob");
+    TriPiSchedReq *r_bob = tripi_scheduler_submit(sched2, &sub);
+    EXPECT(r_bob != NULL, "p5 submit bob");
+    int32_t *bob_ids = NULL;
+    int bob_n = 0;
+    EXPECT(tripi_sched_req_wait_done(r_bob, &bob_ids, &bob_n, NULL) == 0, "p5 bob done");
+    EXPECT(!tripi_sched_req_was_prefix_hit(r_bob), "B1 tenant isolation violated (bob hit alice)");
+    free(bob_ids);
+    tripi_sched_req_release(r_bob);
+    tripi_scheduler_destroy(sched2);
+
+    /* 5. Tamper rejection: flip 1 byte in Alice's payload on disk, verify clean reject + fallback exact parity! */
+    int tfd = open(ckpt_file, O_RDWR);
+    EXPECT(tfd >= 0, "open ckpt for tamper test");
+    uint8_t b_orig = 0;
+    EXPECT(pread(tfd, &b_orig, 1, 300) == 1, "read byte 300");
+    uint8_t b_flip = (uint8_t)(b_orig ^ 0x5Au);
+    EXPECT(pwrite(tfd, &b_flip, 1, 300) == 1, "flip byte 300");
+    close(tfd);
+
+    TriPiScheduler *sched3 = tripi_scheduler_create(eng, &scfg);
+    EXPECT(sched3 != NULL, "p5 create sched3");
+    snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "tenant_alice");
+    TriPiSchedReq *r3 = tripi_scheduler_submit(sched3, &sub);
+    EXPECT(r3 != NULL, "p5 submit r3");
+    int32_t *t_ids = NULL;
+    int t_n = 0;
+    EXPECT(tripi_sched_req_wait_done(r3, &t_ids, &t_n, NULL) == 0, "p5 r3 done");
+    EXPECT(!tripi_sched_req_was_prefix_hit(r3), "B1 tampered checkpoint must NOT hit");
+    EXPECT(t_n == ref_n && memcmp(t_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+           "B1 tampered fallback bit-exact parity");
+    free(t_ids);
+    tripi_sched_req_release(r3);
+    TriPiSchedStats st3;
+    tripi_scheduler_stats(sched3, &st3);
+    EXPECT(st3.disk_ckpt_rejects == 1u, "B1 tamper reject counter (%llu)", (unsigned long long)st3.disk_ckpt_rejects);
+    tripi_scheduler_destroy(sched3);
+
+    fprintf(stderr, "    [Phase 5 F5+F15+B1] ckpt=%.2f MiB, cold_restore=EXACT(%d/%d), tenant_iso=PASS, tamper_reject=PASS\n",
+            (double)st1.disk_ckpt_last_bytes / (1024.0 * 1024.0), ref_n, ref_n);
+
+    /* 6. Public callback contract (#11): returning 2 from tripi_engine_generate_embeds cancels, never yields */
+    {
+        TriPiGenParams gp_cb;
+        tripi_gen_params_default(&gp_cb);
+        gp_cb.max_new = 16;
+        int zero_len_seen = 0;
+        int32_t *cids = NULL;
+        int cn = 0;
+        TriPiGenStats cst;
+        memset(&cst, 0, sizeof(cst));
+        EXPECT(tripi_engine_generate_embeds(eng, pids, NULL, np, &gp_cb,
+                                            p5_cancel_with_2_cb, &zero_len_seen, &cids, &cn, &cst) == 0,
+               "p5 public cb=2 rc");
+        EXPECT(zero_len_seen == 0, "p5 public cb must never receive zero-length pieces");
+        EXPECT(strcmp(cst.finish_reason, "cancelled") == 0,
+               "p5 public cb=2 must cancel, got finish_reason=%s", cst.finish_reason);
+        free(cids);
+    }
+
+    /* 7. Seeded stochastic live migration RNG continuity (#5): yield at tok 4 -> save_live_slot -> continue */
+    {
+        TriPiGenParams gp_s;
+        tripi_gen_params_default(&gp_s);
+        gp_s.max_new        = 12;
+        gp_s.temperature    = 0.8f;
+        gp_s.top_k          = 40;
+        gp_s.top_p          = 0.9f;
+        gp_s.repeat_penalty = 1.05f;
+        gp_s.seed           = 1337ULL;
+
+        int32_t *full_ids = NULL;
+        int full_n = 0;
+        EXPECT(tripi_engine_generate_embeds(eng, pids, NULL, np, &gp_s, NULL, NULL,
+                                            &full_ids, &full_n, NULL) == 0 && full_n == 12,
+               "p5 stochastic full run");
+
+        uint64_t rng = gp_s.seed;
+        int yrem = 4;
+        int32_t *part_ids = NULL;
+        int part_n = 0;
+        TriPiGenStats yst;
+        memset(&yst, 0, sizeof(yst));
+        EXPECT(tripi_engine_generate_embeds_ex(eng, pids, NULL, np, &gp_s, NULL, NULL,
+                                               p5_yield_after_k, &yrem, &rng,
+                                               &part_ids, &part_n, &yst) == 0,
+               "p5 stochastic yield run");
+        EXPECT(strcmp(yst.finish_reason, "yield") == 0 && part_n == 4,
+               "p5 stochastic yield stop (%s, n=%d)", yst.finish_reason, part_n);
+        EXPECT(tripi_engine_save_live_slot(eng, 0, np + part_n - 1) == 0, "p5 save live slot");
+
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        float *hrow = (float *)malloc((size_t)einfo.H * sizeof(float));
+        float *lbuf = (float *)malloc((size_t)einfo.vocab * sizeof(float));
+        EXPECT(hrow && lbuf, "p5 stochastic buffers");
+
+        int32_t merged[16];
+        memcpy(merged, part_ids, (size_t)part_n * sizeof(int32_t));
+        int cur_n = part_n;
+        int pos = np + part_n - 1;
+        int32_t cur = part_ids[part_n - 1];
+        while (cur_n < 12) {
+            int32_t sid = 0, p0 = pos, ln = 1;
+            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "p5 cont step");
+            EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "p5 cont logits");
+            int32_t nt = tripi_engine_sample(lbuf, einfo.vocab, &gp_s, &rng, merged, cur_n);
+            merged[cur_n++] = nt;
+            cur = nt;
+            pos++;
+        }
+        EXPECT(memcmp(merged, full_ids, 12u * sizeof(int32_t)) == 0,
+               "p5 seeded stochastic migration RNG parity mismatch");
+        free(hrow); free(lbuf); free(part_ids); free(full_ids);
+        tripi_v2_moe_slot_free_all();
+    }
+
+    /* 8. F16 mixed prefill + decode step verification */
+    {
+        TriPiSchedulerConfig mcfg;
+        tripi_scheduler_config_default(&mcfg);
+        mcfg.max_batch        = 4;
+        mcfg.force_batch_path = true;
+        TriPiScheduler *msched = tripi_scheduler_create(eng, &mcfg);
+        EXPECT(msched != NULL, "p5 create msched");
+
+        TriPiSchedSubmit sa, sb;
+        memset(&sa, 0, sizeof(sa));
+        memset(&sb, 0, sizeof(sb));
+        sa.prompt_ids = pids;
+        sa.n_prompt   = np;
+        tripi_gen_params_default(&sa.gp);
+        sa.gp.max_new = 40;
+        sa.gp.temperature = 0.0f;
+        sa.gp.repeat_penalty = 1.0f;
+
+        /* Build a 220-token prompt B so it spans >1 mixed_pf_chunk alongside active decode A */
+        int32_t b_ids[220];
+        for (int i = 0; i < 220; i++) b_ids[i] = pids[i % np];
+        sb.prompt_ids = b_ids;
+        sb.n_prompt   = 220;
+        tripi_gen_params_default(&sb.gp);
+        sb.gp.max_new = 8;
+        sb.gp.temperature = 0.0f;
+        sb.gp.repeat_penalty = 1.0f;
+
+        TriPiSchedReq *ra = tripi_scheduler_submit(msched, &sa);
+        usleep(120000);
+        TriPiSchedReq *rb = tripi_scheduler_submit(msched, &sb);
+        EXPECT(ra && rb, "p5 submit F16 pair");
+        int32_t *ia = NULL, *ib = NULL;
+        int na = 0, nb = 0;
+        EXPECT(tripi_sched_req_wait_done(ra, &ia, &na, NULL) == 0 && na > 0, "p5 F16 ra done");
+        EXPECT(tripi_sched_req_wait_done(rb, &ib, &nb, NULL) == 0 && nb > 0, "p5 F16 rb done");
+        TriPiSchedStats mst;
+        tripi_scheduler_stats(msched, &mst);
+        EXPECT(mst.max_observed_batch >= 2 && mst.mixed_prefill_decode_steps >= 1u,
+               "p5 F16 mixed steps (max_B=%d mixed=%llu)",
+               mst.max_observed_batch, (unsigned long long)mst.mixed_prefill_decode_steps);
+        fprintf(stderr, "    [Phase 5 F16+F17] mixed_steps=%llu max_B=%d stochastic_yield_rng=EXACT(12/12) cb_contract=PASS\n",
+                (unsigned long long)mst.mixed_prefill_decode_steps, mst.max_observed_batch);
+        free(ia); free(ib);
+        tripi_sched_req_release(ra);
+        tripi_sched_req_release(rb);
+        tripi_scheduler_destroy(msched);
+    }
+
+    free(ref_ids);
+    free(pids);
+    tripi_engine_destroy(eng);
+    char rmcmd[768];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", ckpt_dir);
+    (void)system(rmcmd);
+    return 0;
+}
+
+typedef struct {
     const char *name;
     int (*fn)(void);
 } TestCase;
@@ -4528,6 +4918,7 @@ int main(int argc, char **argv) {
         { "gemma4_hetero_4",              test_gemma4_hetero_4 },
         { "mm_vision_vpu_5",              test_mm_vision_vpu_5 },
         { "scheduler_sse_recall_6",       test_scheduler_sse_recall_6 },
+        { "phase5_serving_sched_b1",      test_phase5_serving_sched_b1 },
         { "http_sse_auth_recall_server",  test_http_sse_server },
         { "npu_q4m_packer_byte_exact",    test_npu_q4m_packer },
         { "npu_packers_2b2",              test_npu_packers_2b2 },

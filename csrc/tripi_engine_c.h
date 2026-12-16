@@ -189,6 +189,9 @@ typedef struct TriPiEngine TriPiEngine;
 /* Optional streaming callback invoked per newly decoded UTF-8 piece. Return non-zero to cancel. */
 typedef int (*TriPiTokenCallback)(int32_t token_id, const char *utf8_piece, size_t piece_len, void *user);
 
+/* Optional cooperative yield predicate checked at clean pass boundaries (e.g., scheduler migration). */
+typedef bool (*TriPiYieldCheck)(void *user);
+
 void         tripi_engine_config_default(TriPiEngineConfig *cfg);
 void         tripi_gen_params_default(TriPiGenParams *p);
 
@@ -223,9 +226,27 @@ int32_t tripi_engine_prefill(TriPiEngine *eng, const int32_t *ids, int n, int po
 int32_t tripi_engine_step(TriPiEngine *eng, int32_t tok, int pos, float *out_h);
 const TriPiResolvedPlan *tripi_engine_plan(const TriPiEngine *eng);
 int     tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits);
+int     tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos);
 void    tripi_canonicalize_sampler(const TriPiGenParams *in, int vocab, TriPiCanonSampler *out);
 int32_t tripi_engine_sample(const float *logits, int vocab, const TriPiGenParams *p, uint64_t *rng_state,
                             const int32_t *recent_ids, int n_recent);
+
+/* Extended generation with optional cooperative yield predicate and in/out sampler RNG state. */
+int tripi_engine_generate_embeds_ex(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+);
 
 /* High-level generation from token IDs + optional pre-spliced multimodal float embeddings [n_prompt, H] */
 int tripi_engine_generate_embeds(

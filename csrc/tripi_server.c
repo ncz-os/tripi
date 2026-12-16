@@ -22,6 +22,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -117,6 +118,17 @@ static void send_http_error(int fd, int status, const char *status_text, const c
 /* ============================================================================
  * Server Shared State
  * ============================================================================ */
+#define TRIPI_PTOK_CACHE_SLOTS 16
+
+typedef struct {
+    bool      valid;
+    char      sha_hex[TRIPI_SHA256_HEX];
+    size_t    text_len;
+    int32_t  *ids;
+    int32_t   n_ids;
+    uint64_t  lru_tick;
+} PrefixTokEntry;
+
 typedef struct {
     TriPiEngine       *eng;
     TriPiScheduler    *sched;
@@ -147,6 +159,12 @@ typedef struct {
     double             sum_dec_tps;
     uint64_t           infer_runs;
     uint64_t           req_seq;
+
+    pthread_mutex_t    ptok_mu;
+    PrefixTokEntry     ptok_cache[TRIPI_PTOK_CACHE_SLOTS];
+    uint64_t           ptok_lru_clock;
+    uint64_t           ptok_hits;
+    uint64_t           ptok_misses;
 
     pthread_mutex_t    conn_mu;
     pthread_cond_t     conn_cv;
@@ -314,13 +332,23 @@ static int read_http_request(int fd, size_t max_body, HttpReq *out) {
 }
 
 /* ============================================================================
- * Non-Blocking Backpressured SSE Stream Pump (Never Drops Partial Fragments)
+ * Non-Blocking Backpressured SSE Stream Pump (Prebuilt Envelope + Coalesced Sends)
  * ============================================================================ */
 typedef struct {
-    char  *buf;
-    size_t len;
-    size_t sent;
-} PendingSend;
+    TriPiJsonBuf *tx;
+    const char   *pfx;
+    size_t        pfx_len;
+    const char   *sfx;
+    size_t        sfx_len;
+} SseAppendCtx;
+
+static void sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t plen, void *user) {
+    (void)tok_id;
+    SseAppendCtx *c = (SseAppendCtx *)user;
+    tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
+    tripi_jb_str(c->tx, piece, plen);
+    tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
+}
 
 static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 const char *model_name, long created, bool is_chat,
@@ -330,40 +358,54 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
-    PendingSend ps = { NULL, 0, 0 };
+    /* Prebuild constant JSON envelope prefix & suffix ONCE per SSE stream */
+    TriPiJsonBuf env_hdr;
+    tripi_jb_init(&env_hdr, 256u);
+    tripi_jb_puts(&env_hdr, "data: {\"id\":");
+    tripi_jb_cstr(&env_hdr, req_id);
+    tripi_jb_printf(&env_hdr, ",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                    is_chat ? "chat.completion.chunk" : "text_completion", created);
+    tripi_jb_cstr(&env_hdr, model_name);
+
+    TriPiJsonBuf env_pfx;
+    tripi_jb_init(&env_pfx, env_hdr.len + 64u);
+    tripi_jb_raw(&env_pfx, env_hdr.buf, env_hdr.len);
+    tripi_jb_puts(&env_pfx, is_chat
+                  ? ",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                  : ",\"choices\":[{\"index\":0,\"text\":");
+    const char *env_sfx = is_chat ? "},\"finish_reason\":null}]}\n\n"
+                                  : ",\"finish_reason\":null}]}\n\n";
+    const size_t env_sfx_len = strlen(env_sfx);
+
+    /* Single reusable send buffer across the entire SSE stream (zero per-token heap alloc) */
+    TriPiJsonBuf tx;
+    tripi_jb_init(&tx, 4096u);
+    size_t tx_sent = 0;
+
     /* Queue initial SSE HTTP headers + optional chat role chunk */
-    {
-        TriPiJsonBuf jb;
-        tripi_jb_init(&jb, 512);
-        tripi_jb_puts(&jb,
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n");
-        if (is_chat) {
-            tripi_jb_puts(&jb, "data: {\"id\":");
-            tripi_jb_cstr(&jb, req_id);
-            tripi_jb_printf(&jb, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
-            tripi_jb_cstr(&jb, model_name);
-            tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
-        }
-        ps.buf  = jb.buf;
-        ps.len  = jb.len;
-        ps.sent = 0;
+    tripi_jb_puts(&tx,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n");
+    if (is_chat) {
+        tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
+        tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
     }
 
+    SseAppendCtx sctx = { &tx, env_pfx.buf, env_pfx.len, env_sfx, env_sfx_len };
     int wake_fd = tripi_sched_req_wake_fd(sreq);
     bool stream_done = false;
     bool sent_final  = false;
     bool sock_err    = false;
 
     while (!sock_err && !g_shutdown) {
-        /* 1. Flush any unsent bytes of current complete SSE frame without dropping a single byte */
-        while (ps.buf && ps.sent < ps.len) {
-            ssize_t n = send(fd, ps.buf + ps.sent, ps.len - ps.sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        /* 1. Flush any unsent bytes in tx without dropping a single byte */
+        while (tx.buf && tx_sent < tx.len) {
+            ssize_t n = send(fd, tx.buf + tx_sent, tx.len - tx_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (n > 0) {
-                ps.sent += (size_t)n;
+                tx_sent += (size_t)n;
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -374,83 +416,49 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
             }
         }
         if (sock_err) break;
-        if (ps.buf && ps.sent >= ps.len) {
-            free(ps.buf);
-            ps.buf = NULL; ps.len = 0; ps.sent = 0;
+        if (tx_sent >= tx.len) {
+            tx.len  = 0;
+            tx_sent = 0;
             if (sent_final) break;
         }
 
-        /* 2. If socket has room (ps.buf == NULL), pop next complete token fragment from scheduler queue */
-        if (!ps.buf && !stream_done) {
-            int32_t tok_id = -1;
-            char *piece = NULL;
-            size_t plen = 0;
-            int pop_rc = tripi_sched_req_pop_chunk(sreq, &tok_id, &piece, &plen);
-            if (pop_rc == 1) {
-                TriPiJsonBuf jb;
-                tripi_jb_init(&jb, plen + 256u);
-                if (is_chat) {
-                    tripi_jb_puts(&jb, "data: {\"id\":");
-                    tripi_jb_cstr(&jb, req_id);
-                    tripi_jb_printf(&jb, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
-                    tripi_jb_cstr(&jb, model_name);
-                    tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
-                    tripi_jb_str(&jb, piece, plen);
-                    tripi_jb_puts(&jb, "},\"finish_reason\":null}]}\n\n");
-                } else {
-                    tripi_jb_puts(&jb, "data: {\"id\":");
-                    tripi_jb_cstr(&jb, req_id);
-                    tripi_jb_printf(&jb, ",\"object\":\"text_completion\",\"created\":%ld,\"model\":", created);
-                    tripi_jb_cstr(&jb, model_name);
-                    tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"text\":");
-                    tripi_jb_str(&jb, piece, plen);
-                    tripi_jb_puts(&jb, ",\"finish_reason\":null}]}\n\n");
-                }
-                free(piece);
-                ps.buf = jb.buf; ps.len = jb.len; ps.sent = 0;
+        /* 2. If socket has room (tx empty), coalesce ALL currently queued fragments into one buffer/send */
+        if (tx.len == 0 && !stream_done) {
+            int n_drained = tripi_sched_req_drain_chunks(sreq, sse_append_chunk_cb, &sctx);
+            if (n_drained > 0) {
                 continue;
-            } else if (pop_rc < 0) {
+            } else if (n_drained < 0) {
                 stream_done = true;
                 (void)tripi_sched_req_wait_done(sreq, NULL, NULL, out_stats);
                 if (tripi_sched_req_was_cancelled(sreq)) {
                     sock_err = true;
                     break;
                 }
-                TriPiJsonBuf jb;
-                tripi_jb_init(&jb, 512u);
+                tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                 if (is_chat) {
-                    tripi_jb_puts(&jb, "data: {\"id\":");
-                    tripi_jb_cstr(&jb, req_id);
-                    tripi_jb_printf(&jb, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
-                    tripi_jb_cstr(&jb, model_name);
-                    tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
-                    tripi_jb_cstr(&jb, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
-                    tripi_jb_printf(&jb, "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
+                    tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+                    tripi_jb_cstr(&tx, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
+                    tripi_jb_printf(&tx, "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
                                     out_stats->prompt_tokens, out_stats->generated_tokens,
                                     out_stats->prompt_tokens + out_stats->generated_tokens);
                     if (include_stats) {
-                        tripi_jb_printf(&jb,
+                        tripi_jb_printf(&tx,
                             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
                             ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
                             out_stats->pp_tps, out_stats->decode_tps, out_stats->ttft_ms,
                             out_stats->toks_per_pass, tripi_sched_req_was_prefix_hit(sreq) ? "true" : "false");
                         if (mprep && mprep->has_media) {
-                            tripi_jb_printf(&jb, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
+                            tripi_jb_printf(&tx, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
                                             mprep->media_digest, mprep->n_vis_tokens);
                         }
-                        tripi_jb_putc(&jb, '}');
+                        tripi_jb_putc(&tx, '}');
                     }
-                    tripi_jb_puts(&jb, "}\n\ndata: [DONE]\n\n");
+                    tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
                 } else {
-                    tripi_jb_puts(&jb, "data: {\"id\":");
-                    tripi_jb_cstr(&jb, req_id);
-                    tripi_jb_printf(&jb, ",\"object\":\"text_completion\",\"created\":%ld,\"model\":", created);
-                    tripi_jb_cstr(&jb, model_name);
-                    tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
-                    tripi_jb_cstr(&jb, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
-                    tripi_jb_puts(&jb, "}]}\n\ndata: [DONE]\n\n");
+                    tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
+                    tripi_jb_cstr(&tx, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
+                    tripi_jb_puts(&tx, "}]}\n\ndata: [DONE]\n\n");
                 }
-                ps.buf = jb.buf; ps.len = jb.len; ps.sent = 0;
                 sent_final = true;
                 continue;
             }
@@ -460,13 +468,14 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
         struct pollfd pfds[3];
         int nfds = 0;
         int sock_i = nfds;
+        bool has_pending = (tx_sent < tx.len);
         pfds[nfds].fd     = fd;
-        pfds[nfds].events = (ps.buf ? POLLOUT : 0) | POLLRDHUP | POLLERR | POLLHUP;
+        pfds[nfds].events = (has_pending ? POLLOUT : 0) | POLLRDHUP | POLLERR | POLLHUP;
         pfds[nfds].revents = 0;
         nfds++;
 
         int wake_i = -1;
-        if (!ps.buf && wake_fd >= 0) {
+        if (!has_pending && wake_fd >= 0) {
             wake_i = nfds;
             pfds[nfds].fd = wake_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
             nfds++;
@@ -501,7 +510,9 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
         }
     }
 
-    free(ps.buf);
+    tripi_jb_free(&tx);
+    tripi_jb_free(&env_pfx);
+    tripi_jb_free(&env_hdr);
     if (sock_err || g_shutdown) {
         tripi_sched_req_cancel(sreq, g_shutdown ? "shutdown" : "client_disconnect");
         (void)tripi_sched_req_wait_done(sreq, NULL, NULL, out_stats);
@@ -596,11 +607,14 @@ static void handle_metrics(ServerState *srv, int fd) {
 
     TriPiSchedStats sst;
     tripi_scheduler_stats(srv->sched, &sst);
+    pthread_mutex_lock(&srv->ptok_mu);
+    uint64_t ptok_hits = srv->ptok_hits, ptok_misses = srv->ptok_misses;
+    pthread_mutex_unlock(&srv->ptok_mu);
     uint64_t rchunks = srv->recall ? tripi_recall_store_chunk_count(srv->recall) : 0;
     int      edim    = srv->recall ? tripi_recall_store_embed_dim(srv->recall) : 0;
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 1536);
+    tripi_jb_init(&jb, 1792);
     tripi_jb_printf(&jb,
         "{\"engine\":\"tripi-pure-c\",\"uptime_s\":%.2f,\"load_ms\":%.2f"
         ",\"requests_total\":%llu,\"requests_ok\":%llu,\"requests_err\":%llu"
@@ -608,7 +622,11 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"avg_pp_tps\":%.2f,\"avg_decode_tps\":%.2f"
         ",\"effective_batch_cap\":%d,\"compat_batch_cap\":%d,\"active_requests\":%d,\"queued_requests\":%d"
         ",\"batched_steps\":%llu,\"batched_tokens\":%llu,\"max_observed_batch\":%d,\"spec_k_current\":%d"
+        ",\"single_to_batch_migrations\":%llu,\"mixed_prefill_decode_steps\":%llu"
+        ",\"meminfo_reads\":%llu,\"meminfo_cache_hits\":%llu"
         ",\"prefix_hits\":%llu,\"prefix_misses\":%llu,\"prefix_saves\":%llu"
+        ",\"prefix_tok_hits\":%llu,\"prefix_tok_misses\":%llu"
+        ",\"disk_ckpt_hits\":%llu,\"disk_ckpt_saves\":%llu,\"disk_ckpt_rejects\":%llu,\"disk_ckpt_last_bytes\":%llu"
         ",\"prefix_entries\":%d,\"prefix_pinned\":%d,\"prefix_evictions\":%llu,\"prefix_evict_blocked\":%llu"
         ",\"sse_pauses\":%llu,\"sse_cancels\":%llu"
         ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu"
@@ -620,8 +638,14 @@ static void handle_metrics(ServerState *srv, int fd) {
         sst.effective_batch_cap, sst.compat_batch_cap, sst.active_requests, sst.queued_requests,
         (unsigned long long)sst.batched_steps, (unsigned long long)sst.batched_tokens,
         sst.max_observed_batch, sst.spec_k_current,
+        (unsigned long long)sst.single_to_batch_migrations, (unsigned long long)sst.mixed_prefill_decode_steps,
+        (unsigned long long)sst.meminfo_reads, (unsigned long long)sst.meminfo_cache_hits,
         (unsigned long long)sst.prefix_hits, (unsigned long long)sst.prefix_misses,
-        (unsigned long long)sst.prefix_saves, sst.prefix_entries, sst.prefix_pinned,
+        (unsigned long long)sst.prefix_saves,
+        (unsigned long long)ptok_hits, (unsigned long long)ptok_misses,
+        (unsigned long long)sst.disk_ckpt_hits, (unsigned long long)sst.disk_ckpt_saves,
+        (unsigned long long)sst.disk_ckpt_rejects, (unsigned long long)sst.disk_ckpt_last_bytes,
+        sst.prefix_entries, sst.prefix_pinned,
         (unsigned long long)sst.prefix_evictions, (unsigned long long)sst.prefix_evict_blocked,
         (unsigned long long)sst.sse_pauses, (unsigned long long)sst.sse_cancels,
         (unsigned long long)rchunks, edim,
@@ -896,6 +920,76 @@ static int32_t common_token_prefix(const int32_t *a, int32_t na, const int32_t *
     return i;
 }
 
+static int32_t server_prefix_common_len_cached(
+    ServerState *srv, const TriPiTokenizer *tok,
+    const char *prefix_buf, size_t prefix_str_len,
+    const int32_t *prompt_ids, int32_t n_prompt
+) {
+    if (!srv || !tok || !prefix_buf || prefix_str_len == 0 || !prompt_ids || n_prompt <= 0) return 0;
+    char sha_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(prefix_buf, prefix_str_len, sha_hex);
+
+    pthread_mutex_lock(&srv->ptok_mu);
+    for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
+        PrefixTokEntry *e = &srv->ptok_cache[i];
+        if (e->valid && e->text_len == prefix_str_len && strcmp(e->sha_hex, sha_hex) == 0) {
+            e->lru_tick = ++srv->ptok_lru_clock;
+            srv->ptok_hits++;
+            int32_t match = common_token_prefix(e->ids, e->n_ids, prompt_ids, n_prompt);
+            pthread_mutex_unlock(&srv->ptok_mu);
+            return match;
+        }
+    }
+    srv->ptok_misses++;
+    pthread_mutex_unlock(&srv->ptok_mu);
+
+    int32_t *p_ids = NULL;
+    int32_t np = tripi_tok_encode(tok, prefix_buf, prefix_str_len, -1, true, &p_ids);
+    if (np <= 0 || !p_ids) {
+        free(p_ids);
+        return 0;
+    }
+    /* Exact token-ID common prefix guards against BPE merges crossing the boundary! */
+    int32_t match = common_token_prefix(p_ids, np, prompt_ids, n_prompt);
+
+    pthread_mutex_lock(&srv->ptok_mu);
+    int dup = -1, slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
+        PrefixTokEntry *e = &srv->ptok_cache[i];
+        if (e->valid && e->text_len == prefix_str_len && strcmp(e->sha_hex, sha_hex) == 0) {
+            dup = i;
+            break;
+        }
+        if (!e->valid) {
+            slot = i;
+            oldest = 0;
+        } else if (slot < 0 || e->lru_tick < oldest) {
+            if (oldest != 0) {
+                oldest = e->lru_tick;
+                slot = i;
+            }
+        }
+    }
+    if (dup >= 0) {
+        srv->ptok_cache[dup].lru_tick = ++srv->ptok_lru_clock;
+        free(p_ids);
+    } else if (slot >= 0) {
+        PrefixTokEntry *e = &srv->ptok_cache[slot];
+        free(e->ids);
+        e->valid    = true;
+        e->text_len = prefix_str_len;
+        e->ids      = p_ids;
+        e->n_ids    = np;
+        e->lru_tick = ++srv->ptok_lru_clock;
+        memcpy(e->sha_hex, sha_hex, sizeof(e->sha_hex));
+    } else {
+        free(p_ids);
+    }
+    pthread_mutex_unlock(&srv->ptok_mu);
+    return match;
+}
+
 static void handle_completions(ServerState *srv, int fd, const HttpReq *req, bool is_chat) {
     TriPiJson *j = tripi_json_parse(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
@@ -1118,14 +1212,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     } else {
         n_prompt = tripi_tok_encode(tok, prompt_buf, prompt_len, -1, true, &prompt_ids);
         if (n_prompt > 0 && prefix_buf && prefix_str_len > 0) {
-            int32_t *p_ids = NULL;
-            int32_t np = tripi_tok_encode(tok, prefix_buf, prefix_str_len, -1, true, &p_ids);
-            if (np > 0 && p_ids) {
-                /* Exact token-ID common prefix guards against BPE merges crossing the boundary! */
-                int32_t match = common_token_prefix(p_ids, np, prompt_ids, n_prompt);
-                if (match >= 16 && match < n_prompt) prefix_tok_len = match;
-            }
-            free(p_ids);
+            int32_t match = server_prefix_common_len_cached(srv, tok, prefix_buf, prefix_str_len,
+                                                            prompt_ids, n_prompt);
+            if (match >= 16 && match < n_prompt) prefix_tok_len = match;
         }
         free(prompt_buf);
         free(prefix_buf);
@@ -1304,7 +1393,36 @@ typedef struct {
     int          conn_slot;
 } ConnTask;
 
+static void server_pin_a520_worker(void) {
+#ifdef __linux__
+    const char *e = getenv("TRIPI_RECALL_CPUS");
+    if (e && (strcmp(e, "none") == 0 || strcmp(e, "inherit") == 0)) return;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    int nset = 0;
+    if (e && e[0]) {
+        const char *p = e;
+        while (*p) {
+            while (*p == ' ' || *p == ',' || *p == '\t') p++;
+            if (!*p) break;
+            char *endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if (endp == p) break;
+            if (v >= 0 && v < CPU_SETSIZE) { CPU_SET((int)v, &cs); nset++; }
+            p = endp;
+        }
+    }
+    if (nset == 0) {
+        CPU_SET(2, &cs);
+        CPU_SET(3, &cs);
+        CPU_SET(4, &cs);
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
+}
+
 static void *conn_worker(void *arg) {
+    server_pin_a520_worker();
     ConnTask *ct = (ConnTask *)arg;
     ServerState *srv = ct->srv;
     int fd   = ct->client_fd;
@@ -1398,6 +1516,7 @@ static void print_usage(const char *prog) {
         "  --max-batch <1..8>         Max continuous batch size B (default: 4 on MoE/Qwen4)\n"
         "  --max-slots <1..16>        Slot pool size across active + prefix cache (default: 16)\n"
         "  --max-prefix-slots <0..8>  Max split-prefix checkpoint slots (default: 8)\n"
+        "  --checkpoint-dir <dir>     Optional persistent prefix checkpoint directory (0700/0600)\n"
         "  --sse-high-water <bytes>   Pause slow SSE client above queued bytes (default: 65536)\n"
         "  --sse-hard-water <bytes>   Cancel slow SSE client above queued bytes (default: 262144)\n"
         "  --sse-stall-ms <ms>        Cancel paused SSE client after deadline (default: 5000)\n"
@@ -1495,6 +1614,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--max-batch") == 0 && i + 1 < argc) scfg.max_batch = atoi(argv[++i]);
         else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) scfg.max_total_slots = atoi(argv[++i]);
         else if (strcmp(a, "--max-prefix-slots") == 0 && i + 1 < argc) scfg.max_prefix_slots = atoi(argv[++i]);
+        else if (strcmp(a, "--checkpoint-dir") == 0 && i + 1 < argc) scfg.checkpoint_dir = argv[++i];
         else if (strcmp(a, "--sse-high-water") == 0 && i + 1 < argc) scfg.sse_high_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(a, "--sse-hard-water") == 0 && i + 1 < argc) scfg.sse_hard_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(a, "--sse-stall-ms") == 0 && i + 1 < argc) scfg.sse_stall_deadline_ms = atoi(argv[++i]);
@@ -1566,6 +1686,7 @@ int main(int argc, char **argv) {
     srv.max_body_bytes        = max_body;
     srv.start_time            = mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
+    pthread_mutex_init(&srv.ptok_mu, NULL);
     pthread_mutex_init(&srv.conn_mu, NULL);
     pthread_cond_init(&srv.conn_cv, NULL);
     srv.accepting = true;
@@ -1596,7 +1717,11 @@ int main(int argc, char **argv) {
     srv.archive = tripi_tool_archive_create(256u, 32u * 1024u * 1024u, 2400u, 1200u);
 
     if (recall_dir && recall_dir[0]) {
+        cpu_set_t saved_mask;
+        bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
+        server_pin_a520_worker();
         srv.recall = tripi_recall_store_open_ex(recall_dir, "build", NULL, recall_ow, recall_edim, recall_egguf);
+        if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
         if (!srv.recall) {
             fprintf(stderr, "[tripi-server] warning: failed to open recall store at %s\n", recall_dir);
         }
@@ -1718,8 +1843,13 @@ int main(int argc, char **argv) {
     tripi_tool_archive_destroy(srv.archive);
     tripi_scheduler_destroy(srv.sched);
     tripi_engine_destroy(srv.eng);
+    for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
+        free(srv.ptok_cache[i].ids);
+        srv.ptok_cache[i].ids = NULL;
+    }
     pthread_cond_destroy(&srv.conn_cv);
     pthread_mutex_destroy(&srv.conn_mu);
+    pthread_mutex_destroy(&srv.ptok_mu);
     pthread_mutex_destroy(&srv.stat_mu);
     return 0;
 }

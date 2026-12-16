@@ -564,17 +564,27 @@ static void *wbuf_loader_thread(void *arg) {
 }
 
 /* ============================================================================
- * Persistent Dedicated A520-Pinned Worker Thread (cpu2: zero overlap with A720 or Vulkan cpu1)
+ * Persistent Dedicated NPU Worker Thread (pin core configurable via TRIPI_NPU_CPU)
  * ============================================================================ */
+static int npu_parse_pin_cpu(int default_cpu) {
+    const char *e = getenv("TRIPI_NPU_CPU");
+    if (!e || !e[0]) return default_cpu;
+    if (strcmp(e, "none") == 0 || strcmp(e, "-1") == 0) return -1;
+    char *endp = NULL;
+    long v = strtol(e, &endp, 10);
+    if (endp == e || v < 0 || v >= CPU_SETSIZE) return default_cpu;
+    return (int)v;
+}
+
 static void *npu_worker_loop(void *arg) {
     TriPiNpuMoe *npu = (TriPiNpuMoe *)arg;
-    cpu_set_t allowed, cs;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_ISSET(2, &allowed)) {
+    int pin_cpu = npu_parse_pin_cpu(2);
+    if (pin_cpu >= 0) {
+        cpu_set_t cs;
         CPU_ZERO(&cs);
-        CPU_SET(2, &cs); /* Dedicated Cortex-A520 core 2 (zero contention with 8x A720 or Vulkan cpu1) */
+        CPU_SET(pin_cpu, &cs);
         if (sched_setaffinity(0, sizeof(cs), &cs) != 0) {
-            fprintf(stderr, "[tripi_npu] warning: sched_setaffinity(cpu2) failed\n");
+            fprintf(stderr, "[tripi_npu] warning: sched_setaffinity(cpu%d) failed\n", pin_cpu);
         }
     }
 
@@ -2208,10 +2218,11 @@ static int dense_run_graph(TriPiNpuDense27B *npu, int phase, int layer, int real
 
 static void *dense_worker_loop(void *arg) {
     TriPiNpuDense27B *npu = (TriPiNpuDense27B *)arg;
-    cpu_set_t allowed, cs;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_ISSET(0, &allowed)) {
-        CPU_ZERO(&cs); CPU_SET(0, &cs); /* Dedicated cpu0 for 3-way Dense-27B cooperative mode */
+    int pin_cpu = npu_parse_pin_cpu(0);
+    if (pin_cpu >= 0) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(pin_cpu, &cs); /* Dedicated cpu0 for 3-way Dense-27B cooperative mode (7x A720 on cpu5..11) */
         (void)sched_setaffinity(0, sizeof(cs), &cs);
     }
     pthread_mutex_lock(&npu->mu);

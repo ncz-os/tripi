@@ -31,6 +31,7 @@ typedef struct {
     int    sse_stall_deadline_ms; /* Cancel client paused continuously past deadline (default 5000 ms) */
     int    coalesce_us;           /* Adaptive coalescing cap in us (default 0 = zero idle stall) */
     bool   force_batch_path;      /* Always route batch-capable text requests through multi-slot batcher */
+    const char *checkpoint_dir;   /* Optional persistent prefix checkpoint directory (NULL = RAM-only) */
 } TriPiSchedulerConfig;
 
 typedef struct {
@@ -78,6 +79,14 @@ typedef struct {
     uint64_t sse_pauses;
     uint64_t sse_cancels;
     uint64_t req_gen_last;
+    uint64_t single_to_batch_migrations;
+    uint64_t mixed_prefill_decode_steps;
+    uint64_t meminfo_reads;
+    uint64_t meminfo_cache_hits;
+    uint64_t disk_ckpt_hits;
+    uint64_t disk_ckpt_saves;
+    uint64_t disk_ckpt_rejects;
+    uint64_t disk_ckpt_last_bytes;
 } TriPiSchedStats;
 
 typedef struct TriPiScheduler TriPiScheduler;
@@ -116,6 +125,17 @@ const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
  */
 int             tripi_sched_req_pop_chunk(TriPiSchedReq *req, int32_t *out_tok,
                                           char **out_data, size_t *out_len);
+
+/* Callback for zero-copy coalesced drain of queued SSE fragments. */
+typedef void (*TriPiSseChunkCb)(int32_t tok_id, const char *data, size_t len, void *user);
+
+/* Drain all currently queued complete UTF-8 fragments in one lock acquisition.
+ * Returns:
+ *   >0 : number of fragments delivered to cb,
+ *    0 : queue was empty and request is still running,
+ *   -1 : queue was empty and request is finished.
+ */
+int             tripi_sched_req_drain_chunks(TriPiSchedReq *req, TriPiSseChunkCb cb, void *user);
 
 /* Signal client disconnect or server shutdown from network thread. */
 void            tripi_sched_req_cancel(TriPiSchedReq *req, const char *reason);

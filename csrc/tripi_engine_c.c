@@ -3317,6 +3317,17 @@ int32_t tripi_engine_step(TriPiEngine *eng, int32_t tok, int pos, float *out_h) 
     return nt;
 }
 
+int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
+    if (!eng || slot_id < 0 || n_pos < 0) return -1;
+    if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+        return tripi_v2_q4_slot_save(slot_id, n_pos, eng->h_nextn_buf);
+    }
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        return tripi_v2_moe_slot_save(slot_id, n_pos);
+    }
+    return -1;
+}
+
 int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
     if (!eng || !h || !out_logits) return -1;
     switch (eng->info.family) {
@@ -3597,7 +3608,7 @@ static int32_t sample_from_h(TriPiEngine *eng, const float *h, int32_t greedy_to
     return tripi_engine_sample(eng->logits_buf, eng->info.vocab, p, rng, out, n_out);
 }
 
-int tripi_engine_generate_embeds(
+int tripi_engine_generate_embeds_ex(
     TriPiEngine *eng,
     const int32_t *prompt_ids,
     const float *prompt_embeds_opt,
@@ -3605,6 +3616,9 @@ int tripi_engine_generate_embeds(
     const TriPiGenParams *params,
     TriPiTokenCallback cb,
     void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
     int32_t **out_ids_opt,
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
@@ -3680,7 +3694,9 @@ int tripi_engine_generate_embeds(
     memset(&g4_st0, 0, sizeof(g4_st0));
     if (eng->gemma4_runner) tripi_gemma4_stats(eng->gemma4_runner, &g4_st0);
 
-    uint64_t rng = gp.seed ? gp.seed : 42ULL;
+    uint64_t rng = (io_rng_state && *io_rng_state != 0ULL)
+                 ? *io_rng_state
+                 : (gp.seed ? gp.seed : 42ULL);
     bool greedy = (gp.temperature <= 1e-6f && gp.repeat_penalty <= 1.0001f);
     /* Re-resolve speculation per request (skip priming when max_new <= 1; AUTO stays OFF until 1A parity). */
     bool can_spec = (greedy && gp.max_new > 1);
@@ -3934,6 +3950,10 @@ int tripi_engine_generate_embeds(
     bool stopped = emit_token(&ec, eng->tok, cur);
     if (stopped) {
         snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+    } else if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+               yield_fn(yield_user)) {
+        stopped = true;
+        snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
     }
 
     double t_dec0 = now_sec();
@@ -4102,6 +4122,11 @@ int tripi_engine_generate_embeds(
             pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                break;
+            }
+            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
             }
         }
@@ -4276,6 +4301,11 @@ int tripi_engine_generate_embeds(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
+            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                break;
+            }
         }
     } else if (!stopped && use_moe_mtp) {
         /* Native C MoE 1-Layer MTP (Qwen3.5 / Qwen3.8 / Bonsai) + Optional PLD Hybrid (zero-alloc scratch) */
@@ -4408,6 +4438,11 @@ int tripi_engine_generate_embeds(
             mtp_pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                break;
+            }
+            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
             }
         }
@@ -4557,6 +4592,11 @@ int tripi_engine_generate_embeds(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                     break;
                 }
+                if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                    yield_fn(yield_user)) {
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                    break;
+                }
                 continue;
             }
 
@@ -4646,6 +4686,11 @@ int tripi_engine_generate_embeds(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
+            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                break;
+            }
         }
     } else if (!stopped) {
         /* Standard M=1 autoregressive loop: skip redundant argmax head when stochastic sampling */
@@ -4670,15 +4715,20 @@ int tripi_engine_generate_embeds(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
+            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                break;
+            }
         }
     }
 
     if (pld_pinned) tripi_pld_end_request(eng->pld);
     free(e3_g_last);
     if (gen_rc == 0) gen_rc = engine_check_backend_err(eng);
-    /* Flush trailing UTF-8 bytes */
+    /* Flush trailing UTF-8 bytes (skip when yielding mid-stream into batch slot) */
     char tail_buf[64];
-    size_t fl = tripi_sdec_finish(&ec.sdec, tail_buf, sizeof(tail_buf));
+    size_t fl = (strcmp(st.finish_reason, "yield") == 0) ? 0u : tripi_sdec_finish(&ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && gen_rc == 0) cb(-1, tail_buf, fl, cb_user);
 
     st.decode_s         = now_sec() - t_dec0;
@@ -4750,6 +4800,7 @@ int tripi_engine_generate_embeds(
         st.pass_toks_p50 = ec.pass_toks[i50];
     }
 
+    if (io_rng_state) *io_rng_state = rng;
     if (out_stats) *out_stats = st;
     if (gen_rc != 0) {
         return gen_rc;
@@ -4762,6 +4813,23 @@ int tripi_engine_generate_embeds(
         if (out_n_ids_opt) *out_n_ids_opt = n_out;
     }
     return 0;
+}
+
+int tripi_engine_generate_embeds(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return tripi_engine_generate_embeds_ex(eng, prompt_ids, prompt_embeds_opt, n_prompt, params,
+                                           cb, cb_user, NULL, NULL, NULL,
+                                           out_ids_opt, out_n_ids_opt, out_stats);
 }
 
 int tripi_engine_generate_ids(

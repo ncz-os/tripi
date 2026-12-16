@@ -201,9 +201,145 @@ int tripi_v2_moe_slot_copy(int dst_slot, int src_slot) {
     return 0;
 }
 
+int tripi_v2_moe_slot_save(int slot_id, int n_pos) {
+    if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || n_pos < 0 || n_pos > M.spec.tmax) return -1;
+    if (M.kv_ring_cap > 0) return -2; /* Bounded-KV ring slots use single-stream ring layout */
+    if (moe_slot_ensure_internal(slot_id, n_pos + 16, 0) != 0) return -3;
+    V2MoeStateSlot *dst = &MOE_SLOTS[slot_id];
+    const TriPiMoeSpec *s = &M.spec;
+    const int nl = s->nl, H = s->H;
+    const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
+    const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
+    const size_t gdn_sz   = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv1_sz = (size_t)2 * H * sizeof(float);
+    const size_t kv_copy  = (size_t)n_pos * kv_rb;
+    for (int l = 0; l < nl; l++) {
+        if (M.layers[l].is_conv == 0) {
+            if (kv_copy > 0 && M.k_cache[l] && M.v_cache[l]) {
+                memcpy(dst->k_cache[l], M.k_cache[l], kv_copy);
+                memcpy(dst->v_cache[l], M.v_cache[l], kv_copy);
+            }
+        } else if (M.layers[l].is_conv == 1) {
+            if (M.conv_state[l]) memcpy(dst->conv_state[l], M.conv_state[l], conv1_sz);
+        } else if (M.layers[l].is_conv == 2) {
+            if (M.conv_state[l]) memcpy(dst->conv_state[l], M.conv_state[l], conv2_sz);
+            if (M.gdn_state[l])  memcpy(dst->gdn_state[l],  M.gdn_state[l],  gdn_sz);
+        }
+    }
+    dst->n_pos = n_pos;
+    dst->gdn_spec_active = 0;
+    dst->gdn_spec_written = 0;
+    return 0;
+}
+
 int tripi_v2_moe_slot_get_pos(int slot_id) {
     if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return -1;
     return MOE_SLOTS[slot_id].n_pos;
+}
+
+static size_t moe_slot_blob_size_for_pos(int n_pos) {
+    if (!M.active || M.kv_ring_cap > 0 || n_pos < 0 || n_pos > M.spec.tmax) return 0;
+    const TriPiMoeSpec *s = &M.spec;
+    const int nl = s->nl, H = s->H;
+    const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
+    const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
+    const size_t gdn_sz   = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv1_sz = (size_t)2 * H * sizeof(float);
+    size_t total = 16u; /* int32_t header: { n_pos, nl, kv_type, H } */
+    for (int l = 0; l < nl; l++) {
+        if (M.layers[l].is_conv == 0)      total += 2u * (size_t)n_pos * kv_rb;
+        else if (M.layers[l].is_conv == 1) total += conv1_sz;
+        else if (M.layers[l].is_conv == 2) total += conv2_sz + gdn_sz;
+    }
+    return total;
+}
+
+size_t tripi_v2_moe_slot_serialized_size(int slot_id) {
+    if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return 0;
+    return moe_slot_blob_size_for_pos(MOE_SLOTS[slot_id].n_pos);
+}
+
+int tripi_v2_moe_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!M.active || !buf || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return -1;
+    if (M.kv_ring_cap > 0) return -2;
+    const V2MoeStateSlot *src = &MOE_SLOTS[slot_id];
+    const int n_pos = src->n_pos;
+    size_t need = moe_slot_blob_size_for_pos(n_pos);
+    if (need == 0 || buf_cap < need) return -3;
+    const TriPiMoeSpec *s = &M.spec;
+    const int nl = s->nl, H = s->H;
+    const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
+    const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
+    const size_t gdn_sz   = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv1_sz = (size_t)2 * H * sizeof(float);
+    const size_t kv_copy  = (size_t)n_pos * kv_rb;
+
+    uint8_t *p = (uint8_t *)buf;
+    int32_t hdr[4] = { n_pos, nl, M.kv_type, H };
+    memcpy(p, hdr, sizeof(hdr));
+    p += sizeof(hdr);
+    for (int l = 0; l < nl; l++) {
+        if (M.layers[l].is_conv == 0) {
+            if (kv_copy > 0) {
+                memcpy(p, src->k_cache[l], kv_copy); p += kv_copy;
+                memcpy(p, src->v_cache[l], kv_copy); p += kv_copy;
+            }
+        } else if (M.layers[l].is_conv == 1) {
+            memcpy(p, src->conv_state[l], conv1_sz); p += conv1_sz;
+        } else if (M.layers[l].is_conv == 2) {
+            memcpy(p, src->conv_state[l], conv2_sz); p += conv2_sz;
+            memcpy(p, src->gdn_state[l],  gdn_sz);   p += gdn_sz;
+        }
+    }
+    if (out_bytes) *out_bytes = need;
+    return 0;
+}
+
+int tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos) {
+    if (out_n_pos) *out_n_pos = 0;
+    if (!M.active || !buf || len < 16u || slot_id < 0 || slot_id >= MOE_MAX_SLOTS) return -1;
+    if (M.kv_ring_cap > 0) return -2;
+    const uint8_t *p = (const uint8_t *)buf;
+    int32_t hdr[4];
+    memcpy(hdr, p, sizeof(hdr));
+    p += sizeof(hdr);
+    const int n_pos = hdr[0], nl = hdr[1], kv_type = hdr[2], H = hdr[3];
+    const TriPiMoeSpec *s = &M.spec;
+    if (n_pos < 0 || n_pos > s->tmax || nl != s->nl || kv_type != M.kv_type || H != s->H) return -3;
+    size_t expect = moe_slot_blob_size_for_pos(n_pos);
+    if (expect == 0 || len != expect) return -4;
+    if (moe_slot_ensure_internal(slot_id, n_pos + 16, 0) != 0) return -5;
+
+    V2MoeStateSlot *dst = &MOE_SLOTS[slot_id];
+    const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
+    const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
+    const size_t gdn_sz   = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv1_sz = (size_t)2 * H * sizeof(float);
+    const size_t kv_copy  = (size_t)n_pos * kv_rb;
+
+    for (int l = 0; l < nl; l++) {
+        if (M.layers[l].is_conv == 0) {
+            if (kv_copy > 0) {
+                memcpy(dst->k_cache[l], p, kv_copy); p += kv_copy;
+                memcpy(dst->v_cache[l], p, kv_copy); p += kv_copy;
+            }
+        } else if (M.layers[l].is_conv == 1) {
+            memcpy(dst->conv_state[l], p, conv1_sz); p += conv1_sz;
+        } else if (M.layers[l].is_conv == 2) {
+            memcpy(dst->conv_state[l], p, conv2_sz); p += conv2_sz;
+            memcpy(dst->gdn_state[l],  p, gdn_sz);   p += gdn_sz;
+        }
+    }
+    dst->n_pos = n_pos;
+    dst->gdn_spec_active = 0;
+    dst->gdn_spec_written = 0;
+    if (out_n_pos) *out_n_pos = n_pos;
+    return 0;
 }
 
 static int moe_validate_batch_slots(int B, const int32_t *slot_ids) {
@@ -781,4 +917,15 @@ void tripi_v2_moe_head_batch_logits_f16(const float *h_all, int M_tok, uint16_t 
         h_in = M.hdmd_buf;
     }
     v2_run_head_batch_logits_f16(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, out_logits_f16);
+}
+
+void tripi_v2_moe_head_batch_argmax(const float *h_all, int M_tok, int32_t *out_ids) {
+    if (!M.active || M_tok <= 0 || !h_all || !out_ids) return;
+    const TriPiMoeSpec *s = &M.spec;
+    const float *h_in = h_all;
+    if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
+        v2_hdmd_transform_batch(h_all, M.hdmd_buf, M_tok, s->H, 0, 0, 0);
+        h_in = M.hdmd_buf;
+    }
+    v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, out_ids);
 }

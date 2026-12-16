@@ -162,6 +162,7 @@ sanitize: check-version $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-pack-npu-
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter planner_policy_mem_0c
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter phase5_serving_sched_b1
 	$(SAN_ENV) TRIPI_TEST_PACK_BIN=./$(BUILD_SAN)/tripi-pack-npu-san TRIPI_TEST_BUILD_BIN=./$(BUILD_SAN)/tripi-build-tnpu-san ./$(BUILD_SAN)/tripi-test-san --filter npu_packers_2b2
 
 $(BUILD)/arch_bench: csrc/arch_bench.c $(SPVS) | $(BUILD)

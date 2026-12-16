@@ -32,6 +32,8 @@ void     tripi_v2_bf16_linear(const uint16_t *w_bf16, int N, int K, int M, const
 
 // Pool management (supports 1..8 Cortex-A720 threads with clock-weighted splits)
 int  tripi_v2_init_pool(int n_threads, const int *cpu_ids);
+void tripi_v2_pin_caller(void);
+void tripi_v2_restore_caller_affinity(void);
 void tripi_v2_shutdown(void);
 
 // Pack exact Q4_K [N, K] -> Q4_g32 USMMLA layout [N/4, K/64, 160B] (lossless!)
@@ -403,7 +405,12 @@ void    tripi_v2_moe_slot_free_all(void);
 int     tripi_v2_moe_slot_ensure(int slot_id, int min_cap, int need_spec);
 int     tripi_v2_moe_slot_reset(int slot_id);
 int     tripi_v2_moe_slot_copy(int dst_slot, int src_slot);
+int     tripi_v2_moe_slot_save(int slot_id, int n_pos);
 int     tripi_v2_moe_slot_get_pos(int slot_id);
+size_t  tripi_v2_moe_slot_serialized_size(int slot_id);
+int     tripi_v2_moe_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes);
+int     tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos);
+void    tripi_v2_moe_head_batch_argmax(const float *h_all, int M_tok, int32_t *out_ids);
 int     tripi_v2_moe_batch_snapshot(int B, const int32_t *slot_ids);
 int     tripi_v2_moe_batch_commit(
     int B, const int32_t *slot_ids, const int32_t *pos0s,
@@ -599,6 +606,9 @@ int     tripi_v2_q4_slot_reset(int slot_id);
 int     tripi_v2_q4_slot_copy(int dst_slot, int src_slot);
 int     tripi_v2_q4_slot_get_pos(int slot_id);
 int     tripi_v2_q4_slot_get_last_h(int slot_id, float *out_8192);
+size_t  tripi_v2_q4_slot_serialized_size(int slot_id);
+int     tripi_v2_q4_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes);
+int     tripi_v2_q4_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos);
 int     tripi_v2_q4_batch_snapshot(int B, const int32_t *slot_ids);
 int     tripi_v2_q4_batch_forward(
     int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
@@ -619,6 +629,7 @@ int     tripi_v2_q4_batch_mtp_feed(
     const int32_t *flat_toks, const float *flat_h_nextn_opt
 );
 void    tripi_v2_q4_head_batch_logits_f16(const float *h_all, int M_tok, uint16_t *out_logits_f16);
+void    tripi_v2_q4_head_batch_argmax(const float *h_all, int M_tok, int32_t *out_ids);
 void    tripi_v2_q4_set_next_kv_config(int kv_type);
 int     tripi_v2_q4_configure_kv(int kv_type);
 int     tripi_v2_q4_get_kv_type(void);

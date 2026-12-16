@@ -7,6 +7,7 @@
 #include "tripi_scheduler.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,29 +39,31 @@ static int min_i(int a, int b) { return (a < b) ? a : b; }
 static int max_i(int a, int b) { return (a > b) ? a : b; }
 
 static size_t read_mem_available_bytes(void) {
-    FILE *fp = fopen("/proc/meminfo", "r");
-    if (!fp) return 4ULL << 30;
-    char line[256];
-    size_t avail = 4ULL << 30;
-    while (fgets(line, sizeof(line), fp)) {
-        unsigned long long kb = 0;
-        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-            avail = (size_t)kb * 1024u;
-            break;
-        }
-    }
-    fclose(fp);
-    return avail;
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 4ULL << 30;
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 4ULL << 30;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "MemAvailable:");
+    if (!p) return 4ULL << 30;
+    p += 13;
+    while (*p == ' ' || *p == '\t') p++;
+    char *endp = NULL;
+    unsigned long long kb = strtoull(p, &endp, 10);
+    if (endp == p) return 4ULL << 30;
+    return (size_t)kb * 1024u;
 }
 
 /* ============================================================================
  * Per-Request Non-Blocking Backpressured SSE Queue + Dual Refcounting
  * ============================================================================ */
 typedef struct SseNode {
-    int32_t         tok_id;
-    char           *data;
-    size_t          len;
     struct SseNode *next;
+    int32_t         tok_id;
+    size_t          len;
+    char            data[];
 } SseNode;
 
 struct TriPiSchedReq {
@@ -114,6 +118,7 @@ struct TriPiSchedReq {
     /* Bounded SSE output queue + completion state (protected by mu) */
     pthread_mutex_t    mu;
     pthread_cond_t     done_cv;
+    pthread_cond_t     drain_cv;
     int                wake_efd;
     SseNode           *q_head;
     SseNode           *q_tail;
@@ -148,6 +153,7 @@ typedef struct {
     int (*fn)(void *ctx);
     void *ctx;
     int   rc;
+    bool  started;
     bool  done;
 } ExclusiveJob;
 
@@ -162,7 +168,7 @@ struct TriPiScheduler {
     pthread_mutex_t       mu;
     pthread_cond_t        wake_cv;
     pthread_cond_t        excl_cv;
-    bool                  stop;
+    atomic_bool           stop;
     uint64_t              next_gen;
     uint64_t              lru_clock;
 
@@ -170,6 +176,16 @@ struct TriPiScheduler {
     TriPiSchedReq        *wait_head;
     TriPiSchedReq        *wait_tail;
     int                   n_waiting;
+    int                   n_waiting_batch;
+    atomic_int            waiting_batch_atomic;
+    atomic_int            eff_batch_atomic;
+    TriPiSchedReq        *single_active;
+
+    /* Short-lived /proc/meminfo cache (protected by mu) */
+    size_t                cached_mem_avail;
+    uint64_t              cached_mem_avail_ms;
+    int                   mixed_pf_chunk;
+    char                  checkpoint_dir[512];
 
     /* Optional exclusive barrier (e.g. Mali-G720 vision encode) */
     ExclusiveJob         *excl_job;
@@ -187,6 +203,7 @@ struct TriPiScheduler {
     int32_t              *flat_ids;
     int32_t              *argmax_buf;
     float                *h_batch_buf;
+    float                *h_greedy_buf;
     float                *logits_buf;
 
     /* Rolling committed-token economics per batch class (0:B=1, 1:B=2, 2:B=3..4, 3:B=5..8) */
@@ -231,7 +248,6 @@ static void req_destroy(TriPiSchedReq *r) {
     SseNode *n = r->q_head;
     while (n) {
         SseNode *nx = n->next;
-        free(n->data);
         free(n);
         n = nx;
     }
@@ -244,6 +260,7 @@ static void req_destroy(TriPiSchedReq *r) {
     free(r->gen_ids);
     free(r->decoded_tail);
     free(r->itl_ms);
+    pthread_cond_destroy(&r->drain_cv);
     pthread_cond_destroy(&r->done_cv);
     pthread_mutex_destroy(&r->mu);
     free(r);
@@ -276,20 +293,48 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
         }
     }
 
+    int req_B = max_i(1, min_i(s->cfg.max_batch, TRIPI_SCHED_MAX_BATCH));
+    size_t per_slot = sched_estimate_slot_bytes(s);
     size_t budget = s->cfg.kv_mem_budget_bytes;
+    int mem_cap = 1;
     if (budget == 0) {
-        size_t avail = read_mem_available_bytes();
+        uint64_t now_ms = sched_mono_ms();
+        size_t avail = 0;
+        bool used_cache = (s->cached_mem_avail > 0 && now_ms >= s->cached_mem_avail_ms &&
+                           (now_ms - s->cached_mem_avail_ms) < 500ULL);
+        if (used_cache) {
+            avail = s->cached_mem_avail;
+        } else {
+            avail = read_mem_available_bytes();
+            s->cached_mem_avail    = avail;
+            s->cached_mem_avail_ms = now_ms;
+            s->stats.meminfo_reads++;
+        }
         budget = avail / 4u;
         if (budget < (256u << 20)) budget = (256u << 20);
+        mem_cap = (int)(budget / per_slot);
+        if (mem_cap < 1) mem_cap = 1;
+        /* Near admission limit under memory pressure: force a fresh /proc/meminfo read */
+        if (used_cache && (mem_cap <= req_B || s->n_active + 1 >= mem_cap)) {
+            avail = read_mem_available_bytes();
+            s->cached_mem_avail    = avail;
+            s->cached_mem_avail_ms = now_ms;
+            s->stats.meminfo_reads++;
+            budget = avail / 4u;
+            if (budget < (256u << 20)) budget = (256u << 20);
+            mem_cap = (int)(budget / per_slot);
+            if (mem_cap < 1) mem_cap = 1;
+        } else if (used_cache) {
+            s->stats.meminfo_cache_hits++;
+        }
+    } else {
+        mem_cap = (int)(budget / per_slot);
+        if (mem_cap < 1) mem_cap = 1;
     }
-    size_t per_slot = sched_estimate_slot_bytes(s);
-    int mem_cap = (int)(budget / per_slot);
-    if (mem_cap < 1) mem_cap = 1;
 
     int avail_slots = slot_pool - pinned;
     if (avail_slots < 1) avail_slots = 1;
 
-    int req_B = max_i(1, min_i(s->cfg.max_batch, TRIPI_SCHED_MAX_BATCH));
     int eff = min_i(min_i(req_B, avail_slots), min_i(mem_cap, compat));
     if (eff < 1) eff = 1;
 
@@ -299,6 +344,7 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
     s->stats.prefix_entries      = entries;
     s->stats.prefix_pinned       = pinned;
     s->stats.effective_batch_cap = eff;
+    atomic_store_explicit(&s->eff_batch_atomic, eff, memory_order_release);
     return eff;
 }
 
@@ -342,6 +388,241 @@ static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_copy(dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_copy(dst_slot, src_slot);
     return -1;
+}
+
+static size_t backend_slot_serialized_size(TriPiScheduler *s, int slot_id) {
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_serialized_size(slot_id);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_serialized_size(slot_id);
+    return 0;
+}
+
+static int backend_slot_serialize(TriPiScheduler *s, int slot_id, void *buf, size_t cap, size_t *out_bytes) {
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_serialize(slot_id, buf, cap, out_bytes);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_serialize(slot_id, buf, cap, out_bytes);
+    return -1;
+}
+
+static int backend_slot_deserialize(TriPiScheduler *s, int slot_id, const void *buf, size_t len, int *out_n_pos) {
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_deserialize(slot_id, buf, len, out_n_pos);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_deserialize(slot_id, buf, len, out_n_pos);
+    return -1;
+}
+
+/* ============================================================================
+ * B1: Persistent TCKP0001 Disk Checkpoints (Atomic 0600 in 0700 dir, SHA-256 Bound)
+ * ============================================================================ */
+typedef struct {
+    char     magic[8];          /* "TCKP0001" */
+    uint32_t version;           /* 1 */
+    uint32_t family;
+    uint32_t nl;
+    uint32_t H;
+    uint32_t NH;
+    uint32_t NKV;
+    uint32_t HD;
+    uint32_t kv_type;
+    int32_t  n_pos;
+    uint32_t flags;             /* bit0 = has_recurrent */
+    uint64_t payload_bytes;
+    uint8_t  key_sha256[32];    /* SHA-256 of prefix_key_hex (binds model+tok+tmpl+kv+tenant+conv+prefix) */
+    uint8_t  tokens_sha256[32]; /* SHA-256 of exact int32_t tokens[0..n_pos-1] */
+    uint8_t  payload_sha256[32];/* SHA-256 of serialized backend state blob */
+    uint8_t  header_sha256[32]; /* SHA-256 of preceding header bytes */
+    uint8_t  reserved[72];
+} TriPiDiskCkptHeader;
+
+_Static_assert(sizeof(TriPiDiskCkptHeader) == 256, "TriPiDiskCkptHeader must be 256 bytes");
+
+static int write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_all_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static void sched_sha256_raw(const void *data, size_t len, uint8_t out[TRIPI_SHA256_BYTES]) {
+    TriPiSha256 h;
+    tripi_sha256_init(&h);
+    if (data && len > 0) tripi_sha256_update(&h, data, len);
+    tripi_sha256_final(&h, out);
+}
+
+static int sched_disk_ckpt_save(TriPiScheduler *s, int slot_id, uint64_t req_gen,
+                                const char *key_hex, const int32_t *toks, int32_t n_toks,
+                                uint64_t *out_total_bytes) {
+    if (out_total_bytes) *out_total_bytes = 0;
+    if (!s->checkpoint_dir[0] || !key_hex || strlen(key_hex) != 64u || !toks || n_toks <= 0) return -1;
+    size_t blob_sz = backend_slot_serialized_size(s, slot_id);
+    if (blob_sz < 16u || blob_sz > (2ULL << 30)) return -2;
+
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) return -3;
+    size_t written_sz = 0;
+    if (backend_slot_serialize(s, slot_id, blob, blob_sz, &written_sz) != 0 || written_sz != blob_sz) {
+        free(blob);
+        return -4;
+    }
+
+    TriPiDiskCkptHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "TCKP0001", 8u);
+    hdr.version       = 1u;
+    hdr.family        = (uint32_t)s->info.family;
+    hdr.nl            = (uint32_t)s->info.nl;
+    hdr.H             = (uint32_t)s->info.H;
+    hdr.NH            = (uint32_t)s->info.NH;
+    hdr.NKV           = (uint32_t)s->info.NKV;
+    hdr.HD            = (uint32_t)s->info.HD;
+    hdr.kv_type       = (uint32_t)s->info.kv_type;
+    hdr.n_pos         = n_toks;
+    hdr.flags         = s->info.has_recurrent ? 1u : 0u;
+    hdr.payload_bytes = (uint64_t)blob_sz;
+    sched_sha256_raw(key_hex, 64u, hdr.key_sha256);
+    sched_sha256_raw(toks, (size_t)n_toks * sizeof(int32_t), hdr.tokens_sha256);
+    sched_sha256_raw(blob, blob_sz, hdr.payload_sha256);
+    sched_sha256_raw(&hdr, offsetof(TriPiDiskCkptHeader, header_sha256), hdr.header_sha256);
+
+    char tmp_path[640], dst_path[640];
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp.%ld.%llu.tckp",
+                      s->checkpoint_dir, (long)getpid(), (unsigned long long)req_gen);
+    int n2 = snprintf(dst_path, sizeof(dst_path), "%s/%s.tckp", s->checkpoint_dir, key_hex);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(tmp_path) || n2 <= 0 || (size_t)n2 >= sizeof(dst_path)) {
+        free(blob);
+        return -5;
+    }
+    int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        free(blob);
+        return -6;
+    }
+    int rc = 0;
+    if (write_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
+        write_all_fd(fd, blob, blob_sz) != 0 ||
+        fsync(fd) != 0) {
+        rc = -7;
+    }
+    if (close(fd) != 0) rc = -8;
+    free(blob);
+    if (rc != 0) {
+        unlink(tmp_path);
+        return rc;
+    }
+    if (rename(tmp_path, dst_path) != 0) {
+        unlink(tmp_path);
+        return -9;
+    }
+    if (out_total_bytes) *out_total_bytes = (uint64_t)(sizeof(hdr) + blob_sz);
+    return 0;
+}
+
+/* Returns: 1 = restored valid checkpoint, 0 = not found, -1 = found but rejected/corrupt/incompatible */
+static int sched_disk_ckpt_load(TriPiScheduler *s, int slot_id,
+                                const char *key_hex, const int32_t *toks, int32_t n_toks,
+                                uint64_t *out_total_bytes) {
+    if (out_total_bytes) *out_total_bytes = 0;
+    if (!s->checkpoint_dir[0] || !key_hex || strlen(key_hex) != 64u || !toks || n_toks <= 0) return 0;
+
+    char path[640];
+    int n = snprintf(path, sizeof(path), "%s/%s.tckp", s->checkpoint_dir, key_hex);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return 0;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(TriPiDiskCkptHeader)) {
+        close(fd);
+        return -1;
+    }
+    TriPiDiskCkptHeader hdr;
+    if (read_all_fd(fd, &hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (memcmp(hdr.magic, "TCKP0001", 8u) != 0 || hdr.version != 1u) {
+        close(fd);
+        return -1;
+    }
+    uint8_t exp_hdr_sha[32];
+    sched_sha256_raw(&hdr, offsetof(TriPiDiskCkptHeader, header_sha256), exp_hdr_sha);
+    if (memcmp(exp_hdr_sha, hdr.header_sha256, 32u) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (hdr.family  != (uint32_t)s->info.family ||
+        hdr.nl      != (uint32_t)s->info.nl ||
+        hdr.H       != (uint32_t)s->info.H ||
+        hdr.NH      != (uint32_t)s->info.NH ||
+        hdr.NKV     != (uint32_t)s->info.NKV ||
+        hdr.HD      != (uint32_t)s->info.HD ||
+        hdr.kv_type != (uint32_t)s->info.kv_type ||
+        hdr.n_pos   != n_toks ||
+        hdr.payload_bytes < 16u ||
+        hdr.payload_bytes > (2ULL << 30) ||
+        (uint64_t)st.st_size != (uint64_t)sizeof(hdr) + hdr.payload_bytes) {
+        close(fd);
+        return -1;
+    }
+    uint8_t exp_key_sha[32], exp_tok_sha[32];
+    sched_sha256_raw(key_hex, 64u, exp_key_sha);
+    sched_sha256_raw(toks, (size_t)n_toks * sizeof(int32_t), exp_tok_sha);
+    if (memcmp(exp_key_sha, hdr.key_sha256, 32u) != 0 ||
+        memcmp(exp_tok_sha, hdr.tokens_sha256, 32u) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    size_t blob_sz = (size_t)hdr.payload_bytes;
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) {
+        close(fd);
+        return -1;
+    }
+    if (read_all_fd(fd, blob, blob_sz) != 0) {
+        free(blob);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    uint8_t got_pay_sha[32];
+    sched_sha256_raw(blob, blob_sz, got_pay_sha);
+    if (memcmp(got_pay_sha, hdr.payload_sha256, 32u) != 0) {
+        free(blob);
+        return -1;
+    }
+    int restored_pos = 0;
+    int drc = backend_slot_deserialize(s, slot_id, blob, blob_sz, &restored_pos);
+    free(blob);
+    if (drc != 0 || restored_pos != n_toks) {
+        return -1;
+    }
+    if (out_total_bytes) *out_total_bytes = (uint64_t)(sizeof(hdr) + blob_sz);
+    return 1;
 }
 
 static int sched_evict_one_unpinned_prefix_locked(TriPiScheduler *s) {
@@ -475,24 +756,22 @@ static int sched_reserve_prefix_slot_locked(TriPiScheduler *s, const char *key_h
  * ============================================================================ */
 static bool req_push_piece(TriPiSchedReq *r, int32_t tok_id, const char *piece, size_t len) {
     if (!r->stream || len == 0) return true;
-    SseNode *node = (SseNode *)malloc(sizeof(SseNode));
-    char *cp = (char *)malloc(len + 1u);
-    if (!node || !cp) { free(node); free(cp); return false; }
-    memcpy(cp, piece, len);
-    cp[len] = '\0';
-    node->tok_id = tok_id;
-    node->data   = cp;
-    node->len    = len;
+    SseNode *node = (SseNode *)malloc(sizeof(SseNode) + len + 1u);
+    if (!node) return false;
     node->next   = NULL;
+    node->tok_id = tok_id;
+    node->len    = len;
+    memcpy(node->data, piece, len);
+    node->data[len] = '\0';
 
-    bool hit_pause = false, hit_hard = false;
+    bool was_empty = false, hit_pause = false, hit_hard = false;
     pthread_mutex_lock(&r->mu);
     if (r->client_closed || r->cancelled) {
         pthread_mutex_unlock(&r->mu);
-        free(cp);
         free(node);
         return false;
     }
+    was_empty = (r->q_head == NULL);
     if (r->q_tail) r->q_tail->next = node;
     else           r->q_head = node;
     r->q_tail = node;
@@ -509,7 +788,7 @@ static bool req_push_piece(TriPiSchedReq *r, int32_t tok_id, const char *piece, 
         hit_hard = true;
     }
     pthread_mutex_unlock(&r->mu);
-    efd_signal(r->wake_efd);
+    if (was_empty || hit_hard) efd_signal(r->wake_efd);
 
     if (hit_pause || hit_hard) {
         pthread_mutex_lock(&r->owner->mu);
@@ -695,39 +974,158 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
 
 /* ============================================================================
  * Path B: Single-Stream Fallback (Dense, Gemma-4, Dense-27B, GPT-OSS, Streaming, Multimodal)
+ *         + Seamless Single-Stream -> Continuous-Batch Live Migration on Peer Arrival
  * ============================================================================ */
 typedef struct {
     TriPiScheduler *sched;
     TriPiSchedReq  *req;
+    bool            can_migrate;
+    bool            any_emitted;
 } SingleCbCtx;
+
+static inline bool sched_is_stopped(const TriPiScheduler *s) {
+    return atomic_load_explicit(&s->stop, memory_order_acquire);
+}
+
+static bool single_yield_check(void *user) {
+    SingleCbCtx *sc = (SingleCbCtx *)user;
+    if (!sc->can_migrate || sched_is_stopped(sc->sched)) return false;
+    return atomic_load_explicit(&sc->sched->waiting_batch_atomic, memory_order_acquire) > 0 &&
+           atomic_load_explicit(&sc->sched->eff_batch_atomic, memory_order_acquire) >= 2;
+}
 
 static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *user) {
     SingleCbCtx *sc = (SingleCbCtx *)user;
     TriPiSchedReq *r = sc->req;
-    if (sc->sched->stop) return 1;
-    if (!req_push_piece(r, tok_id, piece, len)) return 1;
-    /* Wait briefly if paused on high-water backpressure, cancel if stalled past deadline */
-    for (;;) {
-        bool paused = false;
-        if (!req_check_backpressure(r, &paused)) return 1;
-        if (!paused || sc->sched->stop) break;
-        usleep(5000);
+    if (sched_is_stopped(sc->sched)) return 1;
+    if (len > 0) {
+        sc->any_emitted = true;
+        if (r->stream && !req_push_piece(r, tok_id, piece, len)) return 1;
     }
-    return sc->sched->stop ? 1 : 0;
+    /* Wait on drain_cv if paused on high-water backpressure, cancel if stalled past deadline */
+    bool cancel_stall = false;
+    bool abort_req    = false;
+    pthread_mutex_lock(&r->mu);
+    for (;;) {
+        if (r->client_closed || r->cancelled || sched_is_stopped(sc->sched)) {
+            abort_req = true;
+            break;
+        }
+        if (!r->paused) break;
+        uint64_t now = sched_mono_ms();
+        uint64_t elapsed = (now >= r->paused_since_ms) ? (now - r->paused_since_ms) : 0ULL;
+        if (r->stall_deadline_ms > 0 && elapsed >= (uint64_t)r->stall_deadline_ms) {
+            r->cancelled = true;
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "backpressure");
+            cancel_stall = true;
+            abort_req    = true;
+            break;
+        }
+        uint64_t wait_ms = 50ULL;
+        if (r->stall_deadline_ms > 0) {
+            uint64_t rem = (uint64_t)r->stall_deadline_ms - elapsed;
+            if (rem < wait_ms) wait_ms = rem;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec  += (time_t)(wait_ms / 1000ULL);
+        ts.tv_nsec += (long)((wait_ms % 1000ULL) * 1000000ULL);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        (void)pthread_cond_timedwait(&r->drain_cv, &r->mu, &ts);
+    }
+    pthread_mutex_unlock(&r->mu);
+    if (cancel_stall) {
+        efd_signal(r->wake_efd);
+        pthread_mutex_lock(&r->owner->mu);
+        r->owner->stats.sse_cancels++;
+        pthread_mutex_unlock(&r->owner->mu);
+    }
+    return abort_req ? 1 : 0;
 }
 
-static void run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
-    SingleCbCtx sc = { s, r };
+static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
+    bool can_migrate = (s->info.can_batch && !s->info.has_stream &&
+                        s->info.kv_window == 0 && r->prompt_embeds == NULL);
+    SingleCbCtx sc = { s, r, can_migrate, false };
     int32_t *out_ids = NULL;
     int n_out = 0;
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
+    double t_pf0 = sched_mono_sec();
 
-    int rc = tripi_engine_generate_embeds(
+    int rc = tripi_engine_generate_embeds_ex(
         s->eng, r->prompt_ids, r->prompt_embeds, r->n_prompt, &r->gp,
         r->stream ? single_token_cb : NULL,
         r->stream ? &sc : NULL,
+        can_migrate ? single_yield_check : NULL,
+        can_migrate ? &sc : NULL,
+        &r->rng_state,
         &out_ids, &n_out, &st);
+
+    /* Seamless single-stream -> continuous-batch live migration on peer arrival */
+    if (can_migrate && rc == 0 && strcmp(st.finish_reason, "yield") == 0 &&
+        out_ids != NULL && n_out > 0 && n_out < r->gp.max_new &&
+        (r->n_prompt + n_out - 1) < s->info.tmax) {
+        int live_pos = r->n_prompt + n_out - 1;
+        pthread_mutex_lock(&s->mu);
+        int sid = sched_alloc_active_slot_locked(s, r->req_gen);
+        pthread_mutex_unlock(&s->mu);
+        if (sid >= 0) {
+            if (tripi_engine_save_live_slot(s->eng, sid, live_pos) == 0) {
+                r->slot_id        = sid;
+                free(r->gen_ids);
+                r->gen_ids        = out_ids;
+                r->n_gen          = n_out;
+                r->gen_cap        = n_out;
+                r->pf_done        = r->n_prompt;
+                r->pos            = live_pos;
+                r->cur_tok        = out_ids[n_out - 1];
+                r->have_cur_tok   = true;
+                r->checked_prefix = true;
+                r->prefix_saved   = true;
+                r->sdec.first_emitted = sc.any_emitted;
+                r->passes         = st.passes + 1;
+                r->drafted        = st.drafted;
+                r->accepted       = st.accepted;
+                r->pld_accepted   = st.pld_l1_accepted + st.pld_l2_accepted;
+                r->t_pf_start     = t_pf0;
+                r->t_pf_end       = t_pf0 + st.prefill_s;
+                r->t_last_tok     = sched_mono_sec();
+                r->stats.prompt_tokens = 0;
+                r->stats.finish_reason[0] = '\0';
+                if (r->n_stops > 0) {
+                    int tail_n = (n_out > 64) ? 64 : n_out;
+                    size_t tlen = 0;
+                    char *td = tripi_tok_decode(tripi_engine_tokenizer(s->eng),
+                                                out_ids + (n_out - tail_n), tail_n, true, &tlen);
+                    if (td && tlen > 0) {
+                        size_t keep = (tlen > 512u) ? 512u : tlen;
+                        r->decoded_tail = (char *)malloc(keep + 1u);
+                        if (r->decoded_tail) {
+                            memcpy(r->decoded_tail, td + (tlen - keep), keep);
+                            r->decoded_tail[keep] = '\0';
+                            r->tail_len = keep;
+                            r->tail_cap = keep + 1u;
+                        }
+                    }
+                    free(td);
+                }
+                pthread_mutex_lock(&s->mu);
+                s->single_active = NULL;
+                s->active[s->n_active++] = r;
+                s->stats.active_requests = s->n_active;
+                s->stats.single_to_batch_migrations++;
+                if (s->n_active > s->stats.max_observed_batch) s->stats.max_observed_batch = s->n_active;
+                pthread_mutex_unlock(&s->mu);
+                return true;
+            }
+            pthread_mutex_lock(&s->mu);
+            sched_free_active_slot_locked(s, sid, r->req_gen);
+            pthread_mutex_unlock(&s->mu);
+        }
+        rc = -1;
+        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+    }
 
     if (out_ids && n_out > 0) {
         free(r->gen_ids);
@@ -738,7 +1136,13 @@ static void run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         free(out_ids);
     }
     r->stats = st;
+    /* Clear published single_active pointer under s->mu BEFORE releasing scheduler ref in req_finish */
+    pthread_mutex_lock(&s->mu);
+    s->single_active = NULL;
+    s->stats.active_requests = s->n_active;
+    pthread_mutex_unlock(&s->mu);
     req_finish(s, r, rc, st.finish_reason[0] ? st.finish_reason : (rc == 0 ? "stop" : "error"));
+    return false;
 }
 
 /* ============================================================================
@@ -786,6 +1190,23 @@ static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
     return -1;
 }
 
+static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r) {
+    return s->info.can_batch && !s->info.has_stream && r && r->prompt_embeds == NULL;
+}
+
+static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
+    if (M_tok <= 0) return 0;
+    if (s->info.family == TRIPI_FAMILY_QWEN4) {
+        tripi_v2_q4_head_batch_argmax(h_rows, M_tok, out_ids);
+        return 0;
+    }
+    if (s->info.family == TRIPI_FAMILY_MOE) {
+        tripi_v2_moe_head_batch_argmax(h_rows, M_tok, out_ids);
+        return 0;
+    }
+    return -1;
+}
+
 static int batch_class_idx(int B) {
     if (B <= 1) return 0;
     if (B == 2) return 1;
@@ -809,6 +1230,10 @@ static void sched_admit_batch_locked(TriPiScheduler *s) {
         if (!s->wait_head) s->wait_tail = NULL;
         r->q_next = NULL;
         s->n_waiting--;
+        if (req_is_batch_eligible(s, r) && s->n_waiting_batch > 0) {
+            s->n_waiting_batch--;
+            atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+        }
 
         r->slot_id    = sid;
         r->t_pf_start = sched_mono_sec();
@@ -867,18 +1292,70 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                 pthread_mutex_unlock(&s->mu);
             }
         } else {
-            backend_slot_reset(s, r->slot_id);
+            bool restored_disk = false;
+            if (s->checkpoint_dir[0] && r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0]) {
+                uint64_t fbytes = 0;
+                int lrc = sched_disk_ckpt_load(s, r->slot_id, r->prefix_key, r->prompt_ids, r->prefix_len, &fbytes);
+                if (lrc == 1) {
+                    r->pf_done      = r->prefix_len;
+                    r->pos          = r->prefix_len;
+                    r->prefix_hit   = true;
+                    r->prefix_saved = true;
+                    restored_disk   = true;
+
+                    /* Also warm-populate RAM prefix cache so subsequent hits avoid disk I/O */
+                    int eidx = -1;
+                    pthread_mutex_lock(&s->mu);
+                    s->stats.disk_ckpt_hits++;
+                    s->stats.disk_ckpt_last_bytes = fbytes;
+                    s->stats.prefix_hits++;
+                    if (s->stats.prefix_misses > 0) s->stats.prefix_misses--;
+                    int dst_sid = sched_reserve_prefix_slot_locked(s, r->prefix_key, r->prompt_ids, r->prefix_len, &eidx);
+                    pthread_mutex_unlock(&s->mu);
+                    if (dst_sid >= 0 && eidx >= 0) {
+                        int crc = backend_slot_copy(s, dst_sid, r->slot_id);
+                        pthread_mutex_lock(&s->mu);
+                        if (crc == 0) {
+                            s->prefixes[eidx].complete = true;
+                            if (r->pin_checkpoint) r->pinned_entry_idx = eidx;
+                            else s->prefixes[eidx].pin_count--;
+                        } else {
+                            free(s->prefixes[eidx].tokens);
+                            memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
+                            s->slot_state[dst_sid] = 0;
+                        }
+                        (void)sched_compute_effective_B_locked(s);
+                        pthread_mutex_unlock(&s->mu);
+                    }
+                } else if (lrc < 0) {
+                    pthread_mutex_lock(&s->mu);
+                    s->stats.disk_ckpt_rejects++;
+                    pthread_mutex_unlock(&s->mu);
+                }
+            }
+            if (!restored_disk) {
+                backend_slot_reset(s, r->slot_id);
+            }
         }
     }
 }
 
+static void sched_finish_active_slot(TriPiScheduler *s, int idx, int rc, const char *reason) {
+    pthread_mutex_lock(&s->mu);
+    TriPiSchedReq *r = s->active[idx];
+    s->active[idx] = NULL;
+    pthread_mutex_unlock(&s->mu);
+    if (r) req_finish(s, r, rc, reason);
+}
+
 static void sched_compact_active(TriPiScheduler *s) {
+    pthread_mutex_lock(&s->mu);
     int out = 0;
     for (int i = 0; i < s->n_active; i++) {
         if (s->active[i] != NULL) s->active[out++] = s->active[i];
     }
+    for (int i = out; i < s->n_active; i++) s->active[i] = NULL;
     s->n_active = out;
-    pthread_mutex_lock(&s->mu);
     s->stats.active_requests = s->n_active;
     pthread_mutex_unlock(&s->mu);
 }
@@ -927,133 +1404,204 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         TriPiSchedReq *r = s->active[i];
         bool paused = false;
         if (!req_check_backpressure(r, &paused)) {
-            s->active[i] = NULL;
-            req_finish(s, r, 0, "cancelled");
+            sched_finish_active_slot(s, i, 0, "cancelled");
         }
     }
     sched_compact_active(s);
     if (s->n_active == 0) return;
 
-    /* 2. Check if any active non-paused request still needs prefill (chunked <= 512 flattened rows) */
+    /* 2. Check ready prefill and decode candidates (supports F16 mixed prefill + decode passengers!) */
     int32_t sids[TRIPI_SCHED_MAX_BATCH], pos0s[TRIPI_SCHED_MAX_BATCH], lens[TRIPI_SCHED_MAX_BATCH];
     int     idx_map[TRIPI_SCHED_MAX_BATCH];
-    int     n_pf = 0, total_rows = 0;
-    bool    any_sampled = false;
-    bool    any_finishes_pf = false;
+    bool    is_pf_slot[TRIPI_SCHED_MAX_BATCH];
+    bool    needs_tok[TRIPI_SCHED_MAX_BATCH];
+    bool    is_sampled[TRIPI_SCHED_MAX_BATCH];
+    int     dec_cands[TRIPI_SCHED_MAX_BATCH];
+    int     n_pf_cands = 0, n_dec_cands = 0;
 
     for (int i = 0; i < s->n_active; i++) {
         TriPiSchedReq *r = s->active[i];
-        if (r->pf_done >= r->n_prompt) continue;
         bool paused = false;
         (void)req_check_backpressure(r, &paused);
         if (paused) continue;
-
-        /* Stop exactly at prefix_len boundary if we want to save an immutable checkpoint! */
-        int32_t target_end = r->n_prompt;
-        if (!r->prefix_saved && r->prefix_len >= 16 && r->prefix_len < r->n_prompt &&
-            r->pf_done < r->prefix_len && r->prefix_key[0]) {
-            target_end = r->prefix_len;
+        if (r->pf_done < r->n_prompt) {
+            n_pf_cands++;
+        } else if (r->have_cur_tok) {
+            dec_cands[n_dec_cands++] = i;
         }
-        int32_t rem = target_end - r->pf_done;
-        int32_t avail_rows = TRIPI_SCHED_MAX_FLAT_ROWS - total_rows;
-        if (avail_rows <= 0) break;
-        int32_t chunk = (rem < avail_rows) ? rem : avail_rows;
-        if (chunk <= 0) continue;
-
-        sids[n_pf]    = r->slot_id;
-        pos0s[n_pf]   = r->pf_done;
-        lens[n_pf]    = chunk;
-        idx_map[n_pf] = i;
-        memcpy(s->flat_ids + total_rows, r->prompt_ids + r->pf_done, (size_t)chunk * sizeof(int32_t));
-        total_rows += chunk;
-        if (r->pf_done + chunk == r->n_prompt) {
-            any_finishes_pf = true;
-            if (r->gp.temperature > 0.0f || r->gp.repeat_penalty > 1.0f) any_sampled = true;
-        }
-        n_pf++;
     }
 
-    if (n_pf > 0) {
-        int rc = 0;
-        if (any_finishes_pf && any_sampled) {
-            /* Emit 1 final hidden row per slot (B rows) */
-            rc = batch_forward_dispatch(s, n_pf, sids, pos0s, lens, s->flat_ids, 0, NULL, s->h_batch_buf);
-        } else if (any_finishes_pf) {
-            rc = batch_forward_dispatch(s, n_pf, sids, pos0s, lens, s->flat_ids, 0, s->argmax_buf, NULL);
-        } else {
-            rc = batch_forward_dispatch(s, n_pf, sids, pos0s, lens, s->flat_ids, 0, NULL, NULL);
-        }
-        if (rc != 0) {
-            for (int b = 0; b < n_pf; b++) {
-                TriPiSchedReq *r = s->active[idx_map[b]];
-                s->active[idx_map[b]] = NULL;
-                req_finish(s, r, rc, "error");
+    if (n_pf_cands > 0) {
+        int n_tot = 0, total_rows = 0;
+        bool any_needs_tok = false;
+        int pf_budget = (n_dec_cands > 0)
+                      ? min_i(s->mixed_pf_chunk, TRIPI_SCHED_MAX_FLAT_ROWS - n_dec_cands)
+                      : TRIPI_SCHED_MAX_FLAT_ROWS;
+        if (pf_budget < 1) pf_budget = 1;
+
+        for (int i = 0; i < s->n_active; i++) {
+            TriPiSchedReq *r = s->active[i];
+            if (r->pf_done >= r->n_prompt) continue;
+            bool paused = false;
+            (void)req_check_backpressure(r, &paused);
+            if (paused) continue;
+
+            /* Stop exactly at prefix_len boundary if we want to save an immutable checkpoint! */
+            int32_t target_end = r->n_prompt;
+            if (!r->prefix_saved && r->prefix_len >= 16 && r->prefix_len < r->n_prompt &&
+                r->pf_done < r->prefix_len && r->prefix_key[0]) {
+                target_end = r->prefix_len;
             }
+            int32_t rem = target_end - r->pf_done;
+            int32_t avail_rows = pf_budget - total_rows;
+            if (avail_rows <= 0) break;
+            int32_t chunk = (rem < avail_rows) ? rem : avail_rows;
+            if (chunk <= 0) continue;
+
+            sids[n_tot]       = r->slot_id;
+            pos0s[n_tot]      = r->pf_done;
+            lens[n_tot]       = chunk;
+            idx_map[n_tot]    = i;
+            is_pf_slot[n_tot] = true;
+            needs_tok[n_tot]  = (r->pf_done + chunk == r->n_prompt);
+            is_sampled[n_tot] = (r->gp.temperature > 0.0f || r->gp.repeat_penalty > 1.0f);
+            if (needs_tok[n_tot]) any_needs_tok = true;
+            memcpy(s->flat_ids + total_rows, r->prompt_ids + r->pf_done, (size_t)chunk * sizeof(int32_t));
+            total_rows += chunk;
+            n_tot++;
+        }
+
+        /* Carry ready active decode streams as 1-token passengers alongside chunked prefill */
+        int n_dec_pass = 0;
+        for (int d = 0; d < n_dec_cands && n_tot < TRIPI_SCHED_MAX_BATCH && total_rows < TRIPI_SCHED_MAX_FLAT_ROWS; d++) {
+            int i = dec_cands[d];
+            TriPiSchedReq *r = s->active[i];
+            sids[n_tot]       = r->slot_id;
+            pos0s[n_tot]      = r->pos;
+            lens[n_tot]       = 1;
+            idx_map[n_tot]    = i;
+            is_pf_slot[n_tot] = false;
+            needs_tok[n_tot]  = true;
+            is_sampled[n_tot] = (r->gp.temperature > 0.0f || r->gp.repeat_penalty > 1.0f);
+            any_needs_tok     = true;
+            s->flat_ids[total_rows++] = r->cur_tok;
+            n_dec_pass++;
+            n_tot++;
+        }
+
+        if (n_tot > 0) {
+            /* Emit ONLY the B final hidden rows when any slot needs a token (skips intermediate prefill LM heads!) */
+            int rc = any_needs_tok
+                   ? batch_forward_dispatch(s, n_tot, sids, pos0s, lens, s->flat_ids, 0, NULL, s->h_batch_buf)
+                   : batch_forward_dispatch(s, n_tot, sids, pos0s, lens, s->flat_ids, 0, NULL, NULL);
+            if (rc != 0) {
+                for (int b = 0; b < n_tot; b++) {
+                    sched_finish_active_slot(s, idx_map[b], rc, "error");
+                }
+                sched_compact_active(s);
+                return;
+            }
+
+            /* Batched greedy LM-head argmax ONLY for slots that need a greedy token this step */
+            int     greedy_pos[TRIPI_SCHED_MAX_BATCH];
+            int32_t greedy_ids[TRIPI_SCHED_MAX_BATCH];
+            int     n_greedy = 0;
+            if (any_needs_tok) {
+                for (int b = 0; b < n_tot; b++) {
+                    greedy_pos[b] = -1;
+                    if (needs_tok[b] && !is_sampled[b]) {
+                        memcpy(s->h_greedy_buf + (size_t)n_greedy * (size_t)s->info.H,
+                               s->h_batch_buf  + (size_t)b        * (size_t)s->info.H,
+                               (size_t)s->info.H * sizeof(float));
+                        greedy_pos[b] = n_greedy++;
+                    }
+                }
+                if (n_greedy > 0) {
+                    (void)batch_head_argmax_dispatch(s, n_greedy, s->h_greedy_buf, greedy_ids);
+                }
+            }
+
+            for (int b = 0; b < n_tot; b++) {
+                TriPiSchedReq *r = s->active[idx_map[b]];
+                if (is_pf_slot[b]) {
+                    r->pf_done += lens[b];
+                    r->pos      = r->pf_done;
+
+                    /* Publish immutable split-prefix checkpoint right at prefix_len boundary! */
+                    if (!r->prefix_saved && r->prefix_len >= 16 && r->pf_done == r->prefix_len && r->prefix_key[0]) {
+                        r->prefix_saved = true;
+                        int eidx = -1;
+                        pthread_mutex_lock(&s->mu);
+                        int dst_sid = sched_reserve_prefix_slot_locked(s, r->prefix_key, r->prompt_ids, r->prefix_len, &eidx);
+                        pthread_mutex_unlock(&s->mu);
+                        if (dst_sid >= 0 && eidx >= 0) {
+                            int crc = backend_slot_copy(s, dst_sid, r->slot_id);
+                            pthread_mutex_lock(&s->mu);
+                            if (crc == 0) {
+                                s->prefixes[eidx].complete = true;
+                                s->stats.prefix_saves++;
+                                if (r->pin_checkpoint) {
+                                    r->pinned_entry_idx = eidx; /* Keep pin_count == 1 while active */
+                                } else {
+                                    s->prefixes[eidx].pin_count--;
+                                }
+                            } else {
+                                free(s->prefixes[eidx].tokens);
+                                memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
+                                s->slot_state[dst_sid] = 0;
+                            }
+                            (void)sched_compute_effective_B_locked(s);
+                            pthread_mutex_unlock(&s->mu);
+                        }
+                        if (s->checkpoint_dir[0]) {
+                            uint64_t fbytes = 0;
+                            if (sched_disk_ckpt_save(s, r->slot_id, r->req_gen, r->prefix_key,
+                                                     r->prompt_ids, r->prefix_len, &fbytes) == 0) {
+                                pthread_mutex_lock(&s->mu);
+                                s->stats.disk_ckpt_saves++;
+                                s->stats.disk_ckpt_last_bytes = fbytes;
+                                pthread_mutex_unlock(&s->mu);
+                            }
+                        }
+                    }
+
+                    if (r->pf_done == r->n_prompt) {
+                        r->t_pf_end = sched_mono_sec();
+                        r->passes++;
+                        int32_t tok0 = (greedy_pos[b] >= 0)
+                                     ? greedy_ids[greedy_pos[b]]
+                                     : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H);
+                        bool stop = false;
+                        if (tok0 < 0 || !req_record_token(s, r, tok0, &stop) || stop) {
+                            sched_finish_active_slot(s, idx_map[b], (tok0 < 0) ? -1 : 0, "stop");
+                        } else {
+                            r->cur_tok      = tok0;
+                            r->have_cur_tok = true;
+                        }
+                    }
+                } else {
+                    /* Decode passenger step */
+                    r->pos++;
+                    r->passes++;
+                    int32_t next_tok = (greedy_pos[b] >= 0)
+                                     ? greedy_ids[greedy_pos[b]]
+                                     : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H);
+                    bool stop = false;
+                    if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
+                        sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
+                    } else {
+                        r->cur_tok = next_tok;
+                    }
+                }
+            }
+            pthread_mutex_lock(&s->mu);
+            s->stats.batched_steps++;
+            s->stats.batched_tokens += (uint64_t)total_rows;
+            if (n_dec_pass > 0) s->stats.mixed_prefill_decode_steps++;
+            pthread_mutex_unlock(&s->mu);
             sched_compact_active(s);
             return;
         }
-
-        int row_off = 0;
-        for (int b = 0; b < n_pf; b++) {
-            TriPiSchedReq *r = s->active[idx_map[b]];
-            int32_t chunk = lens[b];
-            r->pf_done += chunk;
-            r->pos      = r->pf_done;
-
-            /* Publish immutable split-prefix checkpoint right at prefix_len boundary! */
-            if (!r->prefix_saved && r->prefix_len >= 16 && r->pf_done == r->prefix_len && r->prefix_key[0]) {
-                r->prefix_saved = true;
-                int eidx = -1;
-                pthread_mutex_lock(&s->mu);
-                int dst_sid = sched_reserve_prefix_slot_locked(s, r->prefix_key, r->prompt_ids, r->prefix_len, &eidx);
-                pthread_mutex_unlock(&s->mu);
-                if (dst_sid >= 0 && eidx >= 0) {
-                    int crc = backend_slot_copy(s, dst_sid, r->slot_id);
-                    pthread_mutex_lock(&s->mu);
-                    if (crc == 0) {
-                        s->prefixes[eidx].complete = true;
-                        s->stats.prefix_saves++;
-                        if (r->pin_checkpoint) {
-                            r->pinned_entry_idx = eidx; /* Keep pin_count == 1 while active */
-                        } else {
-                            s->prefixes[eidx].pin_count--;
-                        }
-                    } else {
-                        free(s->prefixes[eidx].tokens);
-                        memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                        s->slot_state[dst_sid] = 0;
-                    }
-                    (void)sched_compute_effective_B_locked(s);
-                    pthread_mutex_unlock(&s->mu);
-                }
-            }
-
-            if (r->pf_done == r->n_prompt) {
-                r->t_pf_end = sched_mono_sec();
-                r->passes++;
-                int32_t tok0 = -1;
-                if (any_sampled) {
-                    tok0 = sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H);
-                } else {
-                    tok0 = s->argmax_buf[row_off + chunk - 1];
-                }
-                bool stop = false;
-                if (tok0 < 0 || !req_record_token(s, r, tok0, &stop) || stop) {
-                    s->active[idx_map[b]] = NULL;
-                    req_finish(s, r, (tok0 < 0) ? -1 : 0, "stop");
-                } else {
-                    r->cur_tok      = tok0;
-                    r->have_cur_tok = true;
-                }
-            }
-            row_off += chunk;
-        }
-        pthread_mutex_lock(&s->mu);
-        s->stats.batched_steps++;
-        s->stats.batched_tokens += (uint64_t)total_rows;
-        pthread_mutex_unlock(&s->mu);
-        sched_compact_active(s);
-        return;
     }
 
     /* 3. Continuous Batched Decode Step across all ready non-paused active requests */
@@ -1079,8 +1627,16 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         n_dec++;
     }
     if (n_dec == 0) {
-        /* All active requests are currently paused on SSE backpressure; wait briefly for drain */
-        usleep(5000);
+        /* All active requests are currently paused on SSE backpressure; wait on wake_cv for drain/cancel/arrival */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50000000L; /* 50 ms cap so stall deadlines still fire promptly */
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_mutex_lock(&s->mu);
+        if (!sched_is_stopped(s) && !s->excl_job && s->n_waiting == 0) {
+            (void)pthread_cond_timedwait(&s->wake_cv, &s->mu, &ts);
+        }
+        pthread_mutex_unlock(&s->mu);
         return;
     }
 
@@ -1122,9 +1678,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
             if (rc == 0) rc = batch_forward_dispatch(s, n_dec, sids, pos0s, m_vers, s->flat_ids, 1, s->argmax_buf, NULL);
             if (rc != 0) {
                 for (int b = 0; b < n_dec; b++) {
-                    TriPiSchedReq *r = s->active[idx_map[b]];
-                    s->active[idx_map[b]] = NULL;
-                    req_finish(s, r, rc, "error");
+                    sched_finish_active_slot(s, idx_map[b], rc, "error");
                 }
                 sched_compact_active(s);
                 return;
@@ -1172,8 +1726,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                 commit_rows[b] = max_i(1, min_i(rows_in_kv, mv));
                 total_committed += emitted;
                 if (stopped) {
-                    s->active[idx_map[b]] = NULL;
-                    req_finish(s, r, 0, "stop");
+                    sched_finish_active_slot(s, idx_map[b], 0, "stop");
                 }
                 off += mv;
             }
@@ -1213,9 +1766,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         }
         if (rc != 0) {
             for (int b = 0; b < n_dec; b++) {
-                TriPiSchedReq *r = s->active[idx_map[b]];
-                s->active[idx_map[b]] = NULL;
-                req_finish(s, r, rc, "error");
+                sched_finish_active_slot(s, idx_map[b], rc, "error");
             }
             sched_compact_active(s);
             return;
@@ -1229,8 +1780,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                              : s->argmax_buf[b];
             bool stop = false;
             if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
-                s->active[idx_map[b]] = NULL;
-                req_finish(s, r, (next_tok < 0) ? -1 : 0, "stop");
+                sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
             } else {
                 r->cur_tok = next_tok;
             }
@@ -1254,47 +1804,61 @@ static void sched_step_active_batch(TriPiScheduler *s) {
  * ============================================================================ */
 static void *scheduler_main(void *arg) {
     TriPiScheduler *s = (TriPiScheduler *)arg;
+    /* Scheduler thread executes tid=0 of the A720 v2 pool; pin it directly to P.cpu_ids[0]. */
+    tripi_v2_pin_caller();
     for (;;) {
         TriPiSchedReq *single_req = NULL;
         ExclusiveJob  *excl = NULL;
 
         pthread_mutex_lock(&s->mu);
-        while (!s->stop && s->n_active == 0 && s->n_waiting == 0 && !s->excl_job) {
+        while (!sched_is_stopped(s) && s->n_active == 0 && s->n_waiting == 0 && !s->excl_job) {
             pthread_cond_wait(&s->wake_cv, &s->mu);
         }
-        if (s->stop) {
+        if (sched_is_stopped(s)) {
             /* Cancel all queued requests cleanly */
             while (s->wait_head) {
                 TriPiSchedReq *r = s->wait_head;
                 s->wait_head = r->q_next;
                 r->q_next = NULL;
                 s->n_waiting--;
+                if (req_is_batch_eligible(s, r) && s->n_waiting_batch > 0) {
+                    s->n_waiting_batch--;
+                    atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+                }
                 pthread_mutex_unlock(&s->mu);
                 req_finish(s, r, -ECANCELED, "shutdown");
                 pthread_mutex_lock(&s->mu);
             }
             s->wait_tail = NULL;
+            s->n_waiting_batch = 0;
+            atomic_store_explicit(&s->waiting_batch_atomic, 0, memory_order_release);
             if (s->excl_job) {
                 s->excl_job->rc   = -ECANCELED;
                 s->excl_job->done = true;
                 s->excl_job       = NULL;
                 pthread_cond_broadcast(&s->excl_cv);
             }
-            pthread_mutex_unlock(&s->mu);
+            TriPiSchedReq *to_cancel[TRIPI_SCHED_MAX_BATCH];
+            int n_cancel = 0;
             for (int i = 0; i < s->n_active; i++) {
                 if (s->active[i]) {
-                    TriPiSchedReq *r = s->active[i];
+                    to_cancel[n_cancel++] = s->active[i];
                     s->active[i] = NULL;
-                    req_finish(s, r, -ECANCELED, "shutdown");
                 }
             }
             s->n_active = 0;
+            s->stats.active_requests = 0;
+            pthread_mutex_unlock(&s->mu);
+            for (int i = 0; i < n_cancel; i++) {
+                req_finish(s, to_cancel[i], -ECANCELED, "shutdown");
+            }
             break;
         }
 
         /* Service exclusive barrier (e.g., Mali-G720 vision encode) between steps */
         if (s->excl_job) {
             excl = s->excl_job;
+            excl->started = true;
             s->excl_job = NULL;
             pthread_mutex_unlock(&s->mu);
             excl->rc = excl->fn ? excl->fn(excl->ctx) : 0;
@@ -1311,7 +1875,7 @@ static void *scheduler_main(void *arg) {
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += (long)s->cfg.coalesce_us * 1000L;
             while (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            while (!s->stop && s->n_waiting == 1 && !s->excl_job) {
+            while (!sched_is_stopped(s) && s->n_waiting == 1 && !s->excl_job) {
                 if (pthread_cond_timedwait(&s->wake_cv, &s->mu, &ts) == ETIMEDOUT) break;
             }
         }
@@ -1322,16 +1886,17 @@ static void *scheduler_main(void *arg) {
             if (!s->wait_head) s->wait_tail = NULL;
             single_req->q_next = NULL;
             s->n_waiting--;
+            if (req_is_batch_eligible(s, single_req) && s->n_waiting_batch > 0) {
+                s->n_waiting_batch--;
+                atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+            }
+            s->single_active = single_req;
             s->stats.active_requests = 1;
             s->stats.queued_requests = s->n_waiting;
             if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
             pthread_mutex_unlock(&s->mu);
 
-            run_single_stream_request(s, single_req);
-
-            pthread_mutex_lock(&s->mu);
-            s->stats.active_requests = 0;
-            pthread_mutex_unlock(&s->mu);
+            (void)run_single_stream_request(s, single_req);
             continue;
         }
 
@@ -1373,14 +1938,39 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     }
     if (s->cfg.sse_stall_deadline_ms <= 0) s->cfg.sse_stall_deadline_ms = 5000;
 
-    for (int i = 0; i < 4; i++) s->spec_k_class[i] = 3;
+    if (s->cfg.checkpoint_dir && s->cfg.checkpoint_dir[0]) {
+        struct stat st;
+        bool dir_ok = false;
+        if (mkdir(s->cfg.checkpoint_dir, 0700) == 0) {
+            dir_ok = true;
+        } else if (errno == EEXIST && stat(s->cfg.checkpoint_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            (void)chmod(s->cfg.checkpoint_dir, 0700);
+            dir_ok = true;
+        }
+        if (dir_ok) {
+            snprintf(s->checkpoint_dir, sizeof(s->checkpoint_dir), "%s", s->cfg.checkpoint_dir);
+        }
+    }
 
-    s->flat_ids    = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
-    s->argmax_buf  = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
-    s->h_batch_buf = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
-    s->logits_buf  = (float   *)malloc((size_t)s->info.vocab * sizeof(float));
-    if (!s->flat_ids || !s->argmax_buf || !s->h_batch_buf || !s->logits_buf) {
-        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->logits_buf);
+    for (int i = 0; i < 4; i++) s->spec_k_class[i] = 3;
+    atomic_init(&s->stop, false);
+    atomic_init(&s->waiting_batch_atomic, 0);
+    atomic_init(&s->eff_batch_atomic, 1);
+
+    s->mixed_pf_chunk = 128;
+    const char *mpf_env = getenv("TRIPI_SCHED_MIXED_PF_CHUNK");
+    if (mpf_env && mpf_env[0]) {
+        int v = atoi(mpf_env);
+        if (v >= 16 && v < TRIPI_SCHED_MAX_FLAT_ROWS) s->mixed_pf_chunk = v;
+    }
+
+    s->flat_ids     = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
+    s->argmax_buf   = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
+    s->h_batch_buf  = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
+    s->h_greedy_buf = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
+    s->logits_buf   = (float   *)malloc((size_t)s->info.vocab * sizeof(float));
+    if (!s->flat_ids || !s->argmax_buf || !s->h_batch_buf || !s->h_greedy_buf || !s->logits_buf) {
+        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->logits_buf);
         free(s);
         return NULL;
     }
@@ -1397,23 +1987,33 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         pthread_cond_destroy(&s->excl_cv);
         pthread_cond_destroy(&s->wake_cv);
         pthread_mutex_destroy(&s->mu);
-        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->logits_buf);
+        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->logits_buf);
         free(s);
         return NULL;
     }
     s->thread_started = true;
+    /* Restore creator thread's original affinity so accept/recall/HTTP workers never inherit 1-core A720 pin */
+    tripi_v2_restore_caller_affinity();
     return s;
 }
 
 void tripi_scheduler_stop(TriPiScheduler *s) {
     if (!s) return;
     pthread_mutex_lock(&s->mu);
-    s->stop = true;
-    /* Mark all active requests cancelled so single-stream callback wakes immediately */
+    atomic_store_explicit(&s->stop, true, memory_order_release);
+    /* Mark all active requests cancelled so single-stream and batch waits wake immediately */
+    if (s->single_active) {
+        pthread_mutex_lock(&s->single_active->mu);
+        s->single_active->cancelled = true;
+        pthread_cond_broadcast(&s->single_active->drain_cv);
+        pthread_mutex_unlock(&s->single_active->mu);
+        efd_signal(s->single_active->wake_efd);
+    }
     for (int i = 0; i < s->n_active; i++) {
         if (s->active[i]) {
             pthread_mutex_lock(&s->active[i]->mu);
             s->active[i]->cancelled = true;
+            pthread_cond_broadcast(&s->active[i]->drain_cv);
             pthread_mutex_unlock(&s->active[i]->mu);
             efd_signal(s->active[i]->wake_efd);
         }
@@ -1442,25 +2042,29 @@ void tripi_scheduler_destroy(TriPiScheduler *s) {
     free(s->flat_ids);
     free(s->argmax_buf);
     free(s->h_batch_buf);
+    free(s->h_greedy_buf);
     free(s->logits_buf);
     free(s);
 }
 
 int tripi_scheduler_run_exclusive(TriPiScheduler *s, int (*fn)(void *ctx), void *ctx) {
     if (!s || !fn) return -EINVAL;
-    ExclusiveJob job = { fn, ctx, 0, false };
+    ExclusiveJob job = { fn, ctx, 0, false, false };
     pthread_mutex_lock(&s->mu);
-    while (!s->stop && s->excl_job != NULL) {
+    while (!sched_is_stopped(s) && s->excl_job != NULL) {
         pthread_cond_wait(&s->excl_cv, &s->mu);
     }
-    if (s->stop) {
+    if (sched_is_stopped(s)) {
         pthread_mutex_unlock(&s->mu);
         return -ECANCELED;
     }
     s->excl_job = &job;
     pthread_cond_broadcast(&s->wake_cv);
-    while (!job.done && !s->stop) {
+    while ((!job.done && !sched_is_stopped(s)) || (job.started && !job.done)) {
         pthread_cond_wait(&s->excl_cv, &s->mu);
+    }
+    if (!job.started && s->excl_job == &job) {
+        s->excl_job = NULL;
     }
     int rc = job.done ? job.rc : -ECANCELED;
     pthread_mutex_unlock(&s->mu);
@@ -1481,12 +2085,13 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     r->stream           = sub->stream;
     r->pin_checkpoint   = sub->pin_checkpoint;
     r->gp               = sub->gp;
-    r->rng_state        = sub->gp.seed ? sub->gp.seed : 0x9E3779B97F4A7C15ULL;
+    r->rng_state        = sub->gp.seed ? sub->gp.seed : 42ULL;
     r->high_water_bytes = s->cfg.sse_high_water_bytes;
     r->hard_water_bytes = s->cfg.sse_hard_water_bytes;
     r->stall_deadline_ms = s->cfg.sse_stall_deadline_ms;
     pthread_mutex_init(&r->mu, NULL);
     pthread_cond_init(&r->done_cv, NULL);
+    pthread_cond_init(&r->drain_cv, NULL);
     tripi_sdec_init(&r->sdec, tripi_engine_tokenizer(s->eng), true);
 
     r->prompt_ids = (int32_t *)malloc((size_t)sub->n_prompt * sizeof(int32_t));
@@ -1524,7 +2129,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     }
 
     pthread_mutex_lock(&s->mu);
-    if (s->stop) {
+    if (sched_is_stopped(s)) {
         pthread_mutex_unlock(&s->mu);
         req_destroy(r);
         return NULL;
@@ -1536,6 +2141,10 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     else              s->wait_head = r;
     s->wait_tail = r;
     s->n_waiting++;
+    if (req_is_batch_eligible(s, r)) {
+        s->n_waiting_batch++;
+        atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+    }
     s->stats.queued_requests = s->n_waiting;
     pthread_cond_broadcast(&s->wake_cv);
     pthread_mutex_unlock(&s->mu);
@@ -1582,6 +2191,7 @@ int tripi_sched_req_pop_chunk(TriPiSchedReq *r, int32_t *out_tok, char **out_dat
         if (r->paused && r->queued_bytes <= (r->high_water_bytes / 2u)) {
             r->paused = false;
             wake_sched = true;
+            pthread_cond_broadcast(&r->drain_cv);
         }
         pthread_mutex_unlock(&r->mu);
         if (wake_sched) {
@@ -1589,11 +2199,54 @@ int tripi_sched_req_pop_chunk(TriPiSchedReq *r, int32_t *out_tok, char **out_dat
             pthread_cond_broadcast(&r->owner->wake_cv);
             pthread_mutex_unlock(&r->owner->mu);
         }
+        char *cp = (char *)malloc(n->len + 1u);
+        if (!cp) {
+            free(n);
+            return -1;
+        }
+        memcpy(cp, n->data, n->len + 1u);
         if (out_tok) *out_tok = n->tok_id;
-        *out_data = n->data;
+        *out_data = cp;
         *out_len  = n->len;
         free(n);
         return 1;
+    }
+    bool done = r->done;
+    efd_drain(r->wake_efd);
+    pthread_mutex_unlock(&r->mu);
+    return done ? -1 : 0;
+}
+
+int tripi_sched_req_drain_chunks(TriPiSchedReq *r, TriPiSseChunkCb cb, void *user) {
+    if (!r) return -1;
+    bool wake_sched = false;
+    pthread_mutex_lock(&r->mu);
+    SseNode *list = r->q_head;
+    if (list) {
+        r->q_head = NULL;
+        r->q_tail = NULL;
+        r->queued_bytes = 0;
+        if (r->paused) {
+            r->paused = false;
+            wake_sched = true;
+            pthread_cond_broadcast(&r->drain_cv);
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (wake_sched) {
+            pthread_mutex_lock(&r->owner->mu);
+            pthread_cond_broadcast(&r->owner->wake_cv);
+            pthread_mutex_unlock(&r->owner->mu);
+        }
+        int count = 0;
+        SseNode *cur = list;
+        while (cur) {
+            SseNode *nx = cur->next;
+            if (cb) cb(cur->tok_id, cur->data, cur->len, user);
+            free(cur);
+            count++;
+            cur = nx;
+        }
+        return count;
     }
     bool done = r->done;
     efd_drain(r->wake_efd);
@@ -1609,6 +2262,7 @@ void tripi_sched_req_cancel(TriPiSchedReq *r, const char *reason) {
     if (reason && reason[0] && !r->stats.finish_reason[0]) {
         snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s", reason);
     }
+    pthread_cond_broadcast(&r->drain_cv);
     pthread_mutex_unlock(&r->mu);
     efd_signal(r->wake_efd);
     pthread_mutex_lock(&r->owner->mu);

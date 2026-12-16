@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -619,7 +620,36 @@ static bool augment_sparse_blob_with_compounds(
     return true;
 }
 
-/* ── Parallel sparse-encode worker (inherits caller's A520 cpu2..4 affinity!) ── */
+/* ── Explicit Cortex-A520 affinity helper for recall workers (configurable via TRIPI_RECALL_CPUS) ── */
+static void recall_pin_a520(void) {
+#ifdef __linux__
+    const char *e = getenv("TRIPI_RECALL_CPUS");
+    if (e && (strcmp(e, "none") == 0 || strcmp(e, "inherit") == 0)) return;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    int nset = 0;
+    if (e && e[0]) {
+        const char *p = e;
+        while (*p) {
+            while (*p == ' ' || *p == ',' || *p == '\t') p++;
+            if (!*p) break;
+            char *endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if (endp == p) break;
+            if (v >= 0 && v < CPU_SETSIZE) { CPU_SET((int)v, &cs); nset++; }
+            p = endp;
+        }
+    }
+    if (nset == 0) {
+        CPU_SET(2, &cs);
+        CPU_SET(3, &cs);
+        CPU_SET(4, &cs);
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+#endif
+}
+
+/* ── Parallel sparse-encode worker (explicitly pinned to Cortex-A520 recall cores) ── */
 
 typedef struct {
     const tripi_recall_ctx_t *ctx;
@@ -651,8 +681,7 @@ static const uint8_t k_empty_sparse_sentinel[16] = {
     0xbd, 0x37, 0x86, 0x35  /* weight = 1e-6f (IEEE-754 LE) */
 };
 
-static void *encode_worker(void *arg) {
-    encode_job_t *j = (encode_job_t *)arg;
+static void encode_worker_run(encode_job_t *j) {
     const size_t ncols = j->ncols;
     const size_t edim  = j->embed_dim;
     fn_sparse_encode_t enc = j->ctx->sparse_encode;
@@ -665,7 +694,7 @@ static void *encode_worker(void *arg) {
         int32_t rc = enc(tptr, tlen, 0u, &sp_ptr, &sp_len);
         if (rc != MDB_OK) {
             j->rc = rc;
-            return NULL;
+            return;
         }
         uint8_t *aug_ptr = NULL;
         size_t   aug_len = 0;
@@ -737,6 +766,11 @@ static void *encode_worker(void *arg) {
         j->row_slices[i].len  = ncols;
     }
     j->rc = MDB_OK;
+}
+
+static void *encode_worker_thread(void *arg) {
+    recall_pin_a520();
+    encode_worker_run((encode_job_t *)arg);
     return NULL;
 }
 
@@ -833,7 +867,7 @@ int32_t tripi_recall_bulk_load_flat(
             .embs = embs, .cells = cells, .row_slices = row_slices,
             .sp_ptrs = sp_ptrs, .sp_lens = sp_lens, .sp_owned = sp_owned, .rc = MDB_OK,
         };
-        encode_worker(&job);
+        encode_worker_run(&job);
         rc = job.rc;
     } else {
         encode_job_t jobs[3];
@@ -857,15 +891,15 @@ int32_t tripi_recall_bulk_load_flat(
             };
             n_jobs = t + 1;
             if (t > 0) {
-                if (pthread_create(&th[t], NULL, encode_worker, &jobs[t]) == 0) {
+                if (pthread_create(&th[t], NULL, encode_worker_thread, &jobs[t]) == 0) {
                     spawned[t] = true;
                 } else {
-                    encode_worker(&jobs[t]);
+                    encode_worker_run(&jobs[t]);
                 }
             }
         }
         if (n_jobs > 0) {
-            encode_worker(&jobs[0]);
+            encode_worker_run(&jobs[0]);
         }
         for (int t = 1; t < n_jobs; t++) {
             if (spawned[t]) {

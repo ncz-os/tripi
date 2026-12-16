@@ -4445,6 +4445,11 @@ static inline int q4_slot_pool_stride(void) {
     return (Q4.spec.idx_kpool > 0) ? Q4.spec.idx_kpool : 4;
 }
 
+static inline int q4_layer_pool_stride(int l) {
+    if (l >= 0 && l < Q4.spec.nl && Q4.layers[l].qsa_kpool > 0) return Q4.layers[l].qsa_kpool;
+    return q4_slot_pool_stride();
+}
+
 static int q4_validate_batch_slots(int B, const int32_t *sids) {
     if (B <= 0 || B > Q4_MAX_BATCH || !sids) return -1;
     uint32_t seen = 0;
@@ -4463,7 +4468,6 @@ static int q4_slot_ensure_internal(int slot_id, int min_cap, int need_spec) {
     if (min_cap > s->tmax) return -2;
     const int n_all = s->nl + (s->has_mtp ? 1 : 0);
     const int idx_hd = s->idx_hd;
-    const int kp_div = q4_slot_pool_stride();
     const int gdn_c  = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
     const size_t gdn_sz  = (size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float);
     const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float);
@@ -4512,12 +4516,15 @@ static int q4_slot_ensure_internal(int slot_id, int min_cap, int need_spec) {
         const int keep_mtp_raw = (sl->mtp_pos > sl->n_pos) ? sl->mtp_pos : sl->n_pos;
         const int keep_mtp = (keep_mtp_raw > 0 && keep_mtp_raw <= sl->kv_cap) ? keep_mtp_raw : keep_trunk;
         for (int l = 0; l < n_all; l++) {
+            const int kp_div = q4_layer_pool_stride(l);
             const int keep = (l >= s->nl) ? keep_mtp : keep_trunk;
-            const int keep_pool = (keep / kp_div) + 1;
+            const int keep_pool = keep / kp_div;
             if (Q4.k_cache[l]) {
                 uint8_t *nk = (uint8_t *)v2_aligned_alloc((size_t)need_cap * kv_rb);
                 uint8_t *nv = (uint8_t *)v2_aligned_alloc((size_t)need_cap * kv_rb);
                 if (!nk || !nv) { free(nk); free(nv); return -4; }
+                memset(nk, 0, (size_t)need_cap * kv_rb);
+                memset(nv, 0, (size_t)need_cap * kv_rb);
                 if (keep > 0 && sl->k_cache[l]) {
                     memcpy(nk, sl->k_cache[l], (size_t)keep * kv_rb);
                     memcpy(nv, sl->v_cache[l], (size_t)keep * kv_rb);
@@ -4531,10 +4538,12 @@ static int q4_slot_ensure_internal(int slot_id, int min_cap, int need_spec) {
                     if (!sl->idx_k_raw[l]) return -4;
                     memset(sl->idx_k_raw[l], 0, raw_ring_bytes);
                 }
-                float *np = (float *)v2_aligned_alloc((size_t)(need_cap / kp_div + 2) * idx_hd * sizeof(float));
+                const size_t pool_alloc = (size_t)(need_cap / kp_div + 2) * (size_t)idx_hd * sizeof(float);
+                float *np = (float *)v2_aligned_alloc(pool_alloc);
                 if (!np) return -4;
-                if (keep > 0 && sl->idx_k_pool[l]) {
-                    memcpy(np, sl->idx_k_pool[l], (size_t)keep_pool * idx_hd * sizeof(float));
+                memset(np, 0, pool_alloc);
+                if (keep_pool > 0 && sl->idx_k_pool[l]) {
+                    memcpy(np, sl->idx_k_pool[l], (size_t)keep_pool * (size_t)idx_hd * sizeof(float));
                 }
                 free(sl->idx_k_pool[l]); sl->idx_k_pool[l] = np;
             }
@@ -4617,7 +4626,7 @@ int tripi_v2_q4_slot_copy(int dst_slot, int src_slot) {
     if (dst_slot == src_slot) return 0;
     Q4StateSlot *src = &Q4_SLOTS[src_slot];
     if (!src->valid) return -1;
-    if (q4_slot_ensure_internal(dst_slot, src->n_pos > 512 ? src->n_pos : 512, 0) != 0) return -1;
+    if (q4_slot_ensure_internal(dst_slot, src->n_pos, 0) != 0) return -1;
     Q4StateSlot *dst = &Q4_SLOTS[dst_slot];
     const TriPiQ4Spec *s = &Q4.spec;
     const int n_all = src->n_all;
@@ -4630,16 +4639,16 @@ int tripi_v2_q4_slot_copy(int dst_slot, int src_slot) {
     const size_t hn_sz   = (size_t)s->HC * s->H * sizeof(float);
     const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
     const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
-    const int n_pool = (n_pos / q4_slot_pool_stride()) + 1;
 
     for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
         if (dst->k_cache[l] && src->k_cache[l] && n_pos > 0) {
             memcpy(dst->k_cache[l], src->k_cache[l], (size_t)n_pos * kv_rb);
             memcpy(dst->v_cache[l], src->v_cache[l], (size_t)n_pos * kv_rb);
         }
         if (dst->idx_k_raw[l] && src->idx_k_raw[l] && n_pos > 0) {
-            memcpy(dst->idx_k_raw[l],  src->idx_k_raw[l],  raw_ring_bytes);
-            memcpy(dst->idx_k_pool[l], src->idx_k_pool[l], (size_t)n_pool * idx_hd * sizeof(float));
+            memcpy(dst->idx_k_raw[l], src->idx_k_raw[l], raw_ring_bytes);
+            if (n_pool > 0) memcpy(dst->idx_k_pool[l], src->idx_k_pool[l], (size_t)n_pool * (size_t)idx_hd * sizeof(float));
         }
         if (dst->conv_state[l] && src->conv_state[l]) memcpy(dst->conv_state[l], src->conv_state[l], conv_sz);
         if (dst->gdn_state[l]  && src->gdn_state[l])  memcpy(dst->gdn_state[l],  src->gdn_state[l],  gdn_sz);
@@ -4667,6 +4676,136 @@ int tripi_v2_q4_slot_get_last_h(int slot_id, float *out_8192) {
     return 0;
 }
 
+static size_t q4_slot_blob_size_for_pos(int n_pos) {
+    if (!Q4.active || n_pos < 0 || n_pos > Q4.spec.tmax) return 0;
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all  = s->nl + (s->has_mtp ? 1 : 0);
+    const int idx_hd = s->idx_hd;
+    const int gdn_c  = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
+    const size_t gdn_sz  = (size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float);
+    const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float);
+    const size_t ple_sz  = (size_t)(s->ple_conv_k - 1) * s->ple_ngram * s->HC * s->H * sizeof(float);
+    const size_t hn_sz   = (size_t)s->HC * s->H * sizeof(float);
+    const size_t kv_rb   = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
+    const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
+
+    size_t total = 16u; /* int32_t header: { n_pos, n_all, kv_type, idx_hd } */
+    for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
+        if (Q4.k_cache[l] && n_pos > 0)    total += 2u * (size_t)n_pos * kv_rb;
+        if (Q4.idx_k_raw[l] && n_pos > 0)  total += raw_ring_bytes + (size_t)n_pool * (size_t)idx_hd * sizeof(float);
+        if (Q4.conv_state[l])              total += conv_sz;
+        if (Q4.gdn_state[l])               total += gdn_sz;
+    }
+    total += ple_sz + (size_t)n_pos * sizeof(int32_t) + hn_sz;
+    return total;
+}
+
+size_t tripi_v2_q4_slot_serialized_size(int slot_id) {
+    if (!Q4.active || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !Q4_SLOTS[slot_id].valid) return 0;
+    return q4_slot_blob_size_for_pos(Q4_SLOTS[slot_id].n_pos);
+}
+
+int tripi_v2_q4_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!Q4.active || !buf || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !Q4_SLOTS[slot_id].valid) return -1;
+    const Q4StateSlot *src = &Q4_SLOTS[slot_id];
+    const int n_pos = src->n_pos;
+    size_t need = q4_slot_blob_size_for_pos(n_pos);
+    if (need == 0 || buf_cap < need) return -2;
+
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all  = s->nl + (s->has_mtp ? 1 : 0);
+    const int idx_hd = s->idx_hd;
+    const int gdn_c  = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
+    const size_t gdn_sz  = (size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float);
+    const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float);
+    const size_t ple_sz  = (size_t)(s->ple_conv_k - 1) * s->ple_ngram * s->HC * s->H * sizeof(float);
+    const size_t hn_sz   = (size_t)s->HC * s->H * sizeof(float);
+    const size_t kv_rb   = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
+    const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
+
+    uint8_t *p = (uint8_t *)buf;
+    int32_t hdr[4] = { n_pos, n_all, Q4.kv_type, idx_hd };
+    memcpy(p, hdr, sizeof(hdr));
+    p += sizeof(hdr);
+
+    for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
+        if (Q4.k_cache[l] && n_pos > 0) {
+            memcpy(p, src->k_cache[l], (size_t)n_pos * kv_rb); p += (size_t)n_pos * kv_rb;
+            memcpy(p, src->v_cache[l], (size_t)n_pos * kv_rb); p += (size_t)n_pos * kv_rb;
+        }
+        if (Q4.idx_k_raw[l] && n_pos > 0) {
+            memcpy(p, src->idx_k_raw[l], raw_ring_bytes); p += raw_ring_bytes;
+            if (n_pool > 0) {
+                memcpy(p, src->idx_k_pool[l], (size_t)n_pool * (size_t)idx_hd * sizeof(float));
+                p += (size_t)n_pool * (size_t)idx_hd * sizeof(float);
+            }
+        }
+        if (Q4.conv_state[l]) { memcpy(p, src->conv_state[l], conv_sz); p += conv_sz; }
+        if (Q4.gdn_state[l])  { memcpy(p, src->gdn_state[l],  gdn_sz);  p += gdn_sz; }
+    }
+    memcpy(p, src->ple_conv_state, ple_sz); p += ple_sz;
+    if (n_pos > 0) { memcpy(p, src->tok_hist, (size_t)n_pos * sizeof(int32_t)); p += (size_t)n_pos * sizeof(int32_t); }
+    memcpy(p, src->last_h_nextn, hn_sz); p += hn_sz;
+    if (out_bytes) *out_bytes = need;
+    return 0;
+}
+
+int tripi_v2_q4_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos) {
+    if (out_n_pos) *out_n_pos = 0;
+    if (!Q4.active || !buf || len < 16u || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+    const uint8_t *p = (const uint8_t *)buf;
+    int32_t hdr[4];
+    memcpy(hdr, p, sizeof(hdr));
+    p += sizeof(hdr);
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all_exp = s->nl + (s->has_mtp ? 1 : 0);
+    const int n_pos = hdr[0], n_all = hdr[1], kv_type = hdr[2], idx_hd = hdr[3];
+    if (n_pos < 0 || n_pos > s->tmax || n_all != n_all_exp || kv_type != Q4.kv_type || idx_hd != s->idx_hd) return -2;
+    size_t expect = q4_slot_blob_size_for_pos(n_pos);
+    if (expect == 0 || len != expect) return -3;
+    if (q4_slot_ensure_internal(slot_id, n_pos, 0) != 0) return -4;
+
+    Q4StateSlot *dst = &Q4_SLOTS[slot_id];
+    const int gdn_c  = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
+    const size_t gdn_sz  = (size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float);
+    const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float);
+    const size_t ple_sz  = (size_t)(s->ple_conv_k - 1) * s->ple_ngram * s->HC * s->H * sizeof(float);
+    const size_t hn_sz   = (size_t)s->HC * s->H * sizeof(float);
+    const size_t kv_rb   = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
+    const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
+
+    for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
+        if (Q4.k_cache[l] && n_pos > 0) {
+            memcpy(dst->k_cache[l], p, (size_t)n_pos * kv_rb); p += (size_t)n_pos * kv_rb;
+            memcpy(dst->v_cache[l], p, (size_t)n_pos * kv_rb); p += (size_t)n_pos * kv_rb;
+        }
+        if (Q4.idx_k_raw[l] && n_pos > 0) {
+            memcpy(dst->idx_k_raw[l], p, raw_ring_bytes); p += raw_ring_bytes;
+            if (n_pool > 0) {
+                memcpy(dst->idx_k_pool[l], p, (size_t)n_pool * (size_t)idx_hd * sizeof(float));
+                p += (size_t)n_pool * (size_t)idx_hd * sizeof(float);
+            }
+        }
+        if (Q4.conv_state[l]) { memcpy(dst->conv_state[l], p, conv_sz); p += conv_sz; }
+        if (Q4.gdn_state[l])  { memcpy(dst->gdn_state[l],  p, gdn_sz);  p += gdn_sz; }
+    }
+    memcpy(dst->ple_conv_state, p, ple_sz); p += ple_sz;
+    if (n_pos > 0) { memcpy(dst->tok_hist, p, (size_t)n_pos * sizeof(int32_t)); p += (size_t)n_pos * sizeof(int32_t); }
+    for (int i = n_pos; i < dst->kv_cap; i++) dst->tok_hist[i] = -1;
+    memcpy(dst->last_h_nextn, p, hn_sz); p += hn_sz;
+    dst->n_pos = n_pos;
+    dst->mtp_pos = n_pos;
+    dst->gdn_spec_active = 0;
+    dst->gdn_spec_written = 0;
+    dst->valid = 1;
+    if (out_n_pos) *out_n_pos = n_pos;
+    return 0;
+}
+
 int tripi_v2_q4_slot_save(int slot_id, int n_pos, const float *last_h_nextn_opt) {
     if (!Q4.active || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || n_pos < 0 || n_pos > Q4.spec.tmax) return -1;
     if (q4_slot_ensure_internal(slot_id, n_pos, 0) != 0) return -1;
@@ -4682,15 +4821,15 @@ int tripi_v2_q4_slot_save(int slot_id, int n_pos, const float *last_h_nextn_opt)
     Q4StateSlot *sl = &Q4_SLOTS[slot_id];
     const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
     const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
-    const int n_pool = (n_pos / 4) + 1;
     for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
         if (Q4.k_cache[l] && n_pos > 0) {
             memcpy(sl->k_cache[l], Q4.k_cache[l], (size_t)n_pos * kv_rb);
             memcpy(sl->v_cache[l], Q4.v_cache[l], (size_t)n_pos * kv_rb);
         }
         if (Q4.idx_k_raw[l] && n_pos > 0) {
-            memcpy(sl->idx_k_raw[l],  Q4.idx_k_raw[l],  raw_ring_bytes);
-            memcpy(sl->idx_k_pool[l], Q4.idx_k_pool[l], (size_t)n_pool * idx_hd * sizeof(float));
+            memcpy(sl->idx_k_raw[l], Q4.idx_k_raw[l], raw_ring_bytes);
+            if (n_pool > 0) memcpy(sl->idx_k_pool[l], Q4.idx_k_pool[l], (size_t)n_pool * (size_t)idx_hd * sizeof(float));
         }
         if (Q4.conv_state[l]) memcpy(sl->conv_state[l], Q4.conv_state[l], conv_sz);
         if (Q4.gdn_state[l])  memcpy(sl->gdn_state[l],  Q4.gdn_state[l],  gdn_sz);
@@ -4722,7 +4861,6 @@ int tripi_v2_q4_slot_load(int slot_id, int *out_n_pos, float *out_last_h_nextn_o
     const size_t hn_sz   = (size_t)s->HC * s->H * sizeof(float);
     const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
     const size_t raw_ring_bytes = (size_t)Q4_IDX_RAW_RING * idx_hd * sizeof(float);
-    const int n_pool = (n_pos / 4) + 1;
 
     Q4.gdn_spec_active = 0;
     Q4.gdn_spec_written = 0;
@@ -4730,13 +4868,14 @@ int tripi_v2_q4_slot_load(int slot_id, int *out_n_pos, float *out_last_h_nextn_o
     Q4.spec_capture = 0;
 
     for (int l = 0; l < n_all; l++) {
+        const int n_pool = n_pos / q4_layer_pool_stride(l);
         if (Q4.k_cache[l] && sl->k_cache[l] && n_pos > 0) {
             memcpy(Q4.k_cache[l], sl->k_cache[l], (size_t)n_pos * kv_rb);
             memcpy(Q4.v_cache[l], sl->v_cache[l], (size_t)n_pos * kv_rb);
         }
         if (Q4.idx_k_raw[l] && sl->idx_k_raw[l] && n_pos > 0) {
-            memcpy(Q4.idx_k_raw[l],  sl->idx_k_raw[l],  raw_ring_bytes);
-            memcpy(Q4.idx_k_pool[l], sl->idx_k_pool[l], (size_t)n_pool * idx_hd * sizeof(float));
+            memcpy(Q4.idx_k_raw[l], sl->idx_k_raw[l], raw_ring_bytes);
+            if (n_pool > 0) memcpy(Q4.idx_k_pool[l], sl->idx_k_pool[l], (size_t)n_pool * (size_t)idx_hd * sizeof(float));
         }
         if (Q4.conv_state[l] && sl->conv_state[l]) memcpy(Q4.conv_state[l], sl->conv_state[l], conv_sz);
         if (Q4.gdn_state[l]  && sl->gdn_state[l])  memcpy(Q4.gdn_state[l],  sl->gdn_state[l],  gdn_sz);
@@ -5557,4 +5696,10 @@ void tripi_v2_q4_head_batch_logits_f16(const float *h_all, int M_tok, uint16_t *
     if (!Q4.active || M_tok <= 0 || !h_all || !out_logits_f16) return;
     const TriPiQ4Spec *s = &Q4.spec;
     v2_run_head_batch_logits_f16(s->output_w, s->output_type, s->vocab, s->H, h_all, M_tok, out_logits_f16);
+}
+
+void tripi_v2_q4_head_batch_argmax(const float *h_all, int M_tok, int32_t *out_ids) {
+    if (!Q4.active || M_tok <= 0 || !h_all || !out_ids) return;
+    const TriPiQ4Spec *s = &Q4.spec;
+    v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_all, M_tok, out_ids);
 }
