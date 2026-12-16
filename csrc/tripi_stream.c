@@ -15,12 +15,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -175,6 +177,7 @@ typedef struct {
 typedef struct {
     int32_t  slot_idx;
     int32_t  is_staging;
+    int32_t  is_demand;       // 1 = foreground demand / prewarm, 0 = speculative prefetch
     int32_t  layer;
     int32_t  expert;
     uint64_t req_gen;
@@ -182,6 +185,7 @@ typedef struct {
 } IoWorkItem;
 
 #define IO_QUEUE_CAP 4096
+#define WAKE_CQE_TAG UINT64_MAX
 
 // Exact bounded raw-row hash cache for N-gram PLE
 typedef struct {
@@ -264,11 +268,19 @@ struct TriPiStreamStore {
     uint64_t          tick;
     uint64_t          next_gen;
 
-    // Ring queue of I/O work items submitted to A520 worker
-    IoWorkItem        work_q[IO_QUEUE_CAP];
-    int               wq_head;
-    int               wq_tail;
-    int               wq_count;
+    // Dual-priority ring queues of I/O work items submitted to A520 worker (Phase 6 F18)
+    IoWorkItem        demand_q[IO_QUEUE_CAP];
+    int               dq_head;
+    int               dq_tail;
+    int               dq_count;
+    IoWorkItem        prefetch_q[IO_QUEUE_CAP];
+    int               pq_head;
+    int               pq_tail;
+    int               pq_count;
+    int               wake_efd;           // eventfd for waking single-issuer io_uring on demand arrival
+    int               wake_signaled;      // 1 while wake_efd is non-empty (protected by st->mu)
+    int               io_uring_inflight;  // 1 while worker is in/entering io_uring_wait_cqe (protected by st->mu)
+    int               f18_enabled;        // 1 = demand-first + eventfd wake (TRIPI_STREAM_F18=0 disables)
     int               stop_worker;
     pthread_t         io_thread;
     int               io_thread_started;
@@ -289,6 +301,12 @@ struct TriPiStreamStore {
     uint64_t          prefetch_late_bytes;
     uint64_t          prefetch_evicted_unused_bytes;
     uint64_t          foreground_io_wait_ns;
+    uint64_t          wait_cqe_inflight_sum;
+    uint64_t          wait_cqe_samples;
+    uint64_t          demand_wakeups;
+    uint64_t          demand_prioritized;
+    uint64_t          prefetch_promoted;
+    int32_t           uring_active;
     uint64_t          pf_probe_counter;
     uint64_t          quarantine_drops;
     uint64_t          nvme_bytes_read;
@@ -415,6 +433,88 @@ static void pin_thread_cpu_mask(int cpu_mask) {
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
+// Must be called with st->mu held. Publishes completion and unmaps failed arena slots (fail-closed).
+static void complete_slot_locked(TriPiStreamStore *st, const IoWorkItem *wi, int rc) {
+    StreamSlot *sl = wi->is_staging
+        ? &st->staging_slots[wi->slot_idx]
+        : &st->arena_slots[wi->slot_idx];
+    if (sl->req_gen != wi->req_gen) return;
+    sl->io_status = rc;
+    if (rc != 0) {
+        if (rc == -EBADMSG) st->checksum_errors++;
+        else if (rc != -ECANCELED) st->io_errors++;
+        if (!wi->is_staging) {
+            size_t key = (size_t)wi->layer * st->n_experts + wi->expert;
+            if (st->exp_to_slot[key] == wi->slot_idx) {
+                st->exp_to_slot[key] = -1;
+            }
+            sl->prefetch_unused = 0;
+            sl->layer = -1;
+            sl->expert = -1;
+        }
+    } else if (!wi->is_staging && (sl->prefetch_unused || sl->prefetch_inflight_hit)) {
+        const TriPiExpertDesc *dc = &st->descs[(size_t)wi->layer * st->n_experts + wi->expert];
+        st->prefetch_completed_bytes += dc->aligned_bytes ? dc->aligned_bytes : dc->total_bytes;
+    }
+    sl->state = SLOT_READY;
+}
+
+#ifdef TRIPI_HAS_LIBURING
+static int submit_uring_retry(struct io_uring *ring) {
+    int rc;
+    do {
+        rc = io_uring_submit(ring);
+    } while (rc == -EINTR || rc == -EAGAIN);
+    return rc;
+}
+
+static void flush_uring_pending(
+    TriPiStreamStore *st,
+    struct io_uring *ring,
+    IoWorkItem *inflight,
+    uint8_t *inflight_used,
+    int *in_flight_cnt,
+    int *pending_read_ids,
+    int *n_pending_reads,
+    int *poll_pending,
+    int *poll_armed,
+    int *poll_supported
+) {
+    int target = *n_pending_reads + *poll_pending;
+    if (target <= 0) return;
+    int tot_sub = 0;
+    int sub_err = 0;
+    while (tot_sub < target) {
+        int r = submit_uring_retry(ring);
+        if (r > 0) {
+            tot_sub += r;
+        } else {
+            sub_err = (r < 0) ? r : -EIO;
+            break;
+        }
+    }
+    if (tot_sub < target) {
+        if (*poll_pending) {
+            *poll_armed = 0;
+            *poll_supported = 0;
+        }
+        if (tot_sub < *n_pending_reads) {
+            pthread_mutex_lock(&st->mu);
+            for (int k = tot_sub; k < *n_pending_reads; k++) {
+                int idx = pending_read_ids[k];
+                complete_slot_locked(st, &inflight[idx], sub_err);
+                inflight_used[idx] = 0;
+                (*in_flight_cnt)--;
+            }
+            pthread_cond_broadcast(&st->cv_done);
+            pthread_mutex_unlock(&st->mu);
+        }
+    }
+    *n_pending_reads = 0;
+    *poll_pending = 0;
+}
+#endif
+
 static void *stream_io_worker(void *arg) {
     TriPiStreamStore *st = (TriPiStreamStore *)arg;
     pin_thread_cpu_mask(st->cfg.io_cpu_mask ? st->cfg.io_cpu_mask : 0x1C); // cpu2..4 (A520)
@@ -433,13 +533,14 @@ static void *stream_io_worker(void *arg) {
     struct io_uring ring;
     int ring_ok = 0;
     if (use_uring) {
+        unsigned ring_entries = st->f18_enabled ? (unsigned)(qd * 2 + 8) : (unsigned)(qd * 2);
         struct io_uring_params params;
         memset(&params, 0, sizeof(params));
         params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER;
-        int rrc = io_uring_queue_init_params((unsigned)(qd * 2), &ring, &params);
+        int rrc = io_uring_queue_init_params(ring_entries, &ring, &params);
         if (rrc != 0) {
             memset(&params, 0, sizeof(params));
-            rrc = io_uring_queue_init_params((unsigned)(qd * 2), &ring, &params);
+            rrc = io_uring_queue_init_params(ring_entries, &ring, &params);
         }
         ring_ok = (rrc == 0);
     }
@@ -447,6 +548,9 @@ static void *stream_io_worker(void *arg) {
     int ring_ok = 0;
     (void)use_uring;
 #endif
+    pthread_mutex_lock(&st->mu);
+    st->uring_active = ring_ok;
+    pthread_mutex_unlock(&st->mu);
 
     IoWorkItem batch[256];
 #ifdef TRIPI_HAS_LIBURING
@@ -454,39 +558,102 @@ static void *stream_io_worker(void *arg) {
     uint8_t    inflight_used[256];
     memset(inflight_used, 0, sizeof(inflight_used));
     int        in_flight_cnt = 0;
+    int        poll_armed = 0;
+    int        poll_supported = (st->f18_enabled && st->wake_efd >= 0);
 #endif
 
     while (1) {
         int nb = 0;
+        int n_dem = 0;
+        int n_pf = 0;
+        int was_full = 0;
         pthread_mutex_lock(&st->mu);
+        if (st->stop_worker && st->pq_count > 0) {
+            while (st->pq_count > 0) {
+                IoWorkItem wi = st->prefetch_q[st->pq_head];
+                st->pq_head = (st->pq_head + 1) % IO_QUEUE_CAP;
+                st->pq_count--;
+                complete_slot_locked(st, &wi, -ECANCELED);
+            }
+            pthread_cond_broadcast(&st->cv_done);
+        }
 #ifdef TRIPI_HAS_LIBURING
-        while (st->wq_count == 0 && in_flight_cnt == 0 && !st->stop_worker) {
+        if (in_flight_cnt == 0) st->io_uring_inflight = 0;
+        while (st->dq_count == 0 && st->pq_count == 0 && in_flight_cnt == 0 && !st->stop_worker) {
             pthread_cond_wait(&st->cv_work, &st->mu);
         }
-        if (st->stop_worker && st->wq_count == 0 && in_flight_cnt == 0) {
+        if (st->stop_worker && st->dq_count == 0 && st->pq_count == 0 && in_flight_cnt == 0) {
+            st->io_uring_inflight = 0;
             pthread_mutex_unlock(&st->mu);
             break;
         }
         int room = qd - in_flight_cnt;
         if (room > 256 - in_flight_cnt) room = 256 - in_flight_cnt;
-        int take = (room > 0 && st->wq_count > 0) ? st->wq_count : 0;
-        if (take > room) take = room;
+        if (room < 0) room = 0;
 #else
-        while (st->wq_count == 0 && !st->stop_worker) {
+        while (st->dq_count == 0 && st->pq_count == 0 && !st->stop_worker) {
             pthread_cond_wait(&st->cv_work, &st->mu);
         }
-        if (st->stop_worker && st->wq_count == 0) {
+        if (st->stop_worker && st->dq_count == 0 && st->pq_count == 0) {
             pthread_mutex_unlock(&st->mu);
             break;
         }
-        int take = st->wq_count;
-        if (take > qd) take = qd;
-        if (take > 256) take = 256;
+        int room = qd;
+        if (room > 256) room = 256;
 #endif
-        for (int i = 0; i < take; i++) {
-            batch[nb++] = st->work_q[st->wq_head];
-            st->wq_head = (st->wq_head + 1) % IO_QUEUE_CAP;
-            st->wq_count--;
+        was_full = (st->dq_count >= IO_QUEUE_CAP || st->pq_count >= IO_QUEUE_CAP);
+        if (room > 0) {
+            if (!st->f18_enabled) {
+                int take = st->dq_count < room ? st->dq_count : room;
+                for (int i = 0; i < take; i++) {
+                    batch[nb++] = st->demand_q[st->dq_head];
+                    st->dq_head = (st->dq_head + 1) % IO_QUEUE_CAP;
+                    st->dq_count--;
+                }
+                n_dem = nb;
+            } else {
+                int take_d = st->dq_count < room ? st->dq_count : room;
+                if (take_d > 0 && st->pq_count > 0) {
+                    st->demand_prioritized += (uint64_t)take_d;
+                }
+                for (int i = 0; i < take_d; i++) {
+                    batch[nb++] = st->demand_q[st->dq_head];
+                    st->dq_head = (st->dq_head + 1) % IO_QUEUE_CAP;
+                    st->dq_count--;
+                }
+                n_dem = take_d;
+
+                if (st->pq_count > 0 && !st->stop_worker) {
+                    const IoWorkItem *pf_head = &st->prefetch_q[st->pq_head];
+                    const TriPiExpertDesc *pf_desc =
+                        &st->descs[(size_t)pf_head->layer * st->n_experts + pf_head->expert];
+                    int pf_contig = (ring_ok && (pf_desc->flags & TRIPI_EXP_FLAG_CONTIGUOUS));
+                    int take_p = 0;
+                    if (pf_contig) {
+                        /* Reserve demand headroom so speculative prefetches leave QD slots for foreground misses */
+                        int dem_reserve = (qd >= 8) ? 4 : (qd >= 4 ? 1 : 0);
+                        int pf_cap = qd - dem_reserve;
+#ifdef TRIPI_HAS_LIBURING
+                        int pf_room = pf_cap - (in_flight_cnt + n_dem);
+#else
+                        int pf_room = pf_cap - n_dem;
+#endif
+                        if (pf_room > room - n_dem) pf_room = room - n_dem;
+                        if (pf_room > 0) {
+                            take_p = st->pq_count < pf_room ? st->pq_count : pf_room;
+                        }
+                    } else if (n_dem == 0) {
+                        /* Serial pread fallback: execute at most 1 prefetch before re-checking demand_q */
+                        take_p = 1;
+                    }
+                    for (int i = 0; i < take_p; i++) {
+                        batch[nb++] = st->prefetch_q[st->pq_head];
+                        st->pq_head = (st->pq_head + 1) % IO_QUEUE_CAP;
+                        st->pq_count--;
+                    }
+                    n_pf = take_p;
+                }
+            }
         }
         if (nb > 0) {
 #ifdef TRIPI_HAS_LIBURING
@@ -495,15 +662,17 @@ static void *stream_io_worker(void *arg) {
             st->qd_sum += (uint64_t)nb;
 #endif
             st->qd_samples += 1;
+            if (was_full) pthread_cond_broadcast(&st->cv_done);
         }
         pthread_mutex_unlock(&st->mu);
 
-        if (nb > 1) qsort(batch, (size_t)nb, sizeof(IoWorkItem), cmp_work_lba);
+        if (n_dem > 1) qsort(batch, (size_t)n_dem, sizeof(IoWorkItem), cmp_work_lba);
+        if (n_pf > 1)  qsort(batch + n_dem, (size_t)n_pf, sizeof(IoWorkItem), cmp_work_lba);
 
 #ifdef TRIPI_HAS_LIBURING
         // Fast pipelined path: contiguous .tstream bundles on io_uring + O_DIRECT!
-        // Submits newly arrived work while prior CQEs are still in flight, and publishes
-        // each completed CQE immediately so demand misses wake A720 without waiting on prefetches.
+        // Submits newly arrived work while prior CQEs are still in flight, wakes immediately on
+        // demand arrival via eventfd POLL_ADD (single-issuer preserved), and publishes each CQE immediately.
         int all_contig = ring_ok;
         for (int i = 0; i < nb && all_contig; i++) {
             const TriPiExpertDesc *d = &st->descs[(size_t)batch[i].layer * st->n_experts + batch[i].expert];
@@ -511,11 +680,35 @@ static void *stream_io_worker(void *arg) {
         }
 
         if (all_contig && (in_flight_cnt > 0 || nb > 0)) {
+            int pending_read_ids[256];
+            int n_pending_reads = 0;
+            int poll_pending = 0;
+
             if (nb > 0) {
                 int scan = 0;
                 for (int i = 0; i < nb; i++) {
                     while (scan < 256 && inflight_used[scan]) scan++;
-                    if (scan >= 256) break;
+                    if (scan >= 256) {
+                        pthread_mutex_lock(&st->mu);
+                        complete_slot_locked(st, &batch[i], -EBUSY);
+                        pthread_cond_broadcast(&st->cv_done);
+                        pthread_mutex_unlock(&st->mu);
+                        continue;
+                    }
+                    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+                    if (!sqe) {
+                        flush_uring_pending(st, &ring, inflight, inflight_used, &in_flight_cnt,
+                                            pending_read_ids, &n_pending_reads, &poll_pending,
+                                            &poll_armed, &poll_supported);
+                        sqe = io_uring_get_sqe(&ring);
+                    }
+                    if (!sqe) {
+                        pthread_mutex_lock(&st->mu);
+                        complete_slot_locked(st, &batch[i], -EAGAIN);
+                        pthread_cond_broadcast(&st->cv_done);
+                        pthread_mutex_unlock(&st->mu);
+                        continue;
+                    }
                     inflight[scan] = batch[i];
                     inflight_used[scan] = 1;
                     StreamSlot *sl = batch[i].is_staging
@@ -523,31 +716,95 @@ static void *stream_io_worker(void *arg) {
                         : &st->arena_slots[batch[i].slot_idx];
                     const TriPiExpertDesc *d = &st->descs[(size_t)batch[i].layer * st->n_experts + batch[i].expert];
                     size_t rlen = is_direct ? d->aligned_bytes : d->total_bytes;
-                    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
-                    if (!sqe) {
-                        io_uring_submit(&ring);
-                        sqe = io_uring_get_sqe(&ring);
-                    }
                     io_uring_prep_read(sqe, d->fd_gate, sl->buf, (unsigned)rlen, d->off_bundle);
                     io_uring_sqe_set_data64(sqe, (uint64_t)scan);
                     in_flight_cnt++;
+                    pending_read_ids[n_pending_reads++] = scan;
                     scan++;
                 }
-                io_uring_submit(&ring);
             }
 
             if (in_flight_cnt > 0) {
+                int skip_blocking_wait = 0;
+                if (poll_supported) {
+                    int room_now = qd - in_flight_cnt;
+                    if (room_now > 256 - in_flight_cnt) room_now = 256 - in_flight_cnt;
+                    int need_arm_poll = 0;
+                    pthread_mutex_lock(&st->mu);
+                    if (room_now > 0 && st->dq_count > 0) {
+                        skip_blocking_wait = 1;
+                    } else {
+                        st->io_uring_inflight = 1;
+                        if (room_now > 0 && !poll_armed && !st->stop_worker) {
+                            uint64_t ev = 0;
+                            for (;;) {
+                                ssize_t rr = read(st->wake_efd, &ev, sizeof(ev));
+                                if (rr == (ssize_t)sizeof(ev)) continue;
+                                if (rr < 0 && errno == EINTR) continue;
+                                break;
+                            }
+                            st->wake_signaled = 0;
+                            need_arm_poll = 1;
+                        }
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                    if (need_arm_poll) {
+                        struct io_uring_sqe *psqe = io_uring_get_sqe(&ring);
+                        if (!psqe) {
+                            flush_uring_pending(st, &ring, inflight, inflight_used, &in_flight_cnt,
+                                                pending_read_ids, &n_pending_reads, &poll_pending,
+                                                &poll_armed, &poll_supported);
+                            psqe = io_uring_get_sqe(&ring);
+                        }
+                        if (psqe) {
+                            io_uring_prep_poll_add(psqe, st->wake_efd, POLLIN);
+                            io_uring_sqe_set_data64(psqe, WAKE_CQE_TAG);
+                            poll_armed = 1;
+                            poll_pending = 1;
+                        }
+                    }
+                }
+                flush_uring_pending(st, &ring, inflight, inflight_used, &in_flight_cnt,
+                                    pending_read_ids, &n_pending_reads, &poll_pending,
+                                    &poll_armed, &poll_supported);
+
+                if (in_flight_cnt <= 0) continue;
+
                 int done_ids[256];
                 int done_st[256];
                 int n_done = 0;
                 uint64_t bytes_done = 0;
+                uint64_t wait_depth = 0;
+                int got_wakeup = 0;
 
                 struct io_uring_cqe *cqe = NULL;
-                int wrc = io_uring_wait_cqe(&ring, &cqe);
+                int wrc = 0;
+                if (skip_blocking_wait) {
+                    wrc = io_uring_peek_cqe(&ring, &cqe);
+                } else {
+                    wait_depth = (uint64_t)in_flight_cnt;
+                    do {
+                        wrc = io_uring_wait_cqe(&ring, &cqe);
+                    } while (wrc == -EINTR);
+                }
                 while (wrc == 0 && cqe) {
-                    int idx = (int)io_uring_cqe_get_data64(cqe);
+                    uint64_t udata = io_uring_cqe_get_data64(cqe);
                     int res = cqe->res;
                     io_uring_cqe_seen(&ring, cqe);
+                    if (udata == WAKE_CQE_TAG) {
+                        poll_armed = 0;
+                        if (res >= 0 && (res & POLLIN)) {
+                            got_wakeup = 1;
+                        } else {
+                            /* Unsupported or errored poll CQE: disable eventfd polling cleanly */
+                            poll_supported = 0;
+                        }
+                        if (in_flight_cnt == 0 || n_done >= 256) break;
+                        cqe = NULL;
+                        wrc = io_uring_peek_cqe(&ring, &cqe);
+                        continue;
+                    }
+                    int idx = (int)udata;
                     const IoWorkItem *wi = &inflight[idx];
                     const TriPiExpertDesc *d = &st->descs[(size_t)wi->layer * st->n_experts + wi->expert];
                     size_t expected = is_direct ? d->aligned_bytes : d->total_bytes;
@@ -580,29 +837,25 @@ static void *stream_io_worker(void *arg) {
                     wrc = io_uring_peek_cqe(&ring, &cqe);
                 }
 
-                if (n_done > 0) {
+                if (n_done > 0 || !skip_blocking_wait || got_wakeup) {
                     pthread_mutex_lock(&st->mu);
-                    st->nvme_bytes_read += bytes_done;
-                    st->nvme_read_ops += (uint64_t)n_done;
-                    for (int k = 0; k < n_done; k++) {
-                        int idx = done_ids[k];
-                        const IoWorkItem *wi = &inflight[idx];
-                        StreamSlot *sl = wi->is_staging
-                            ? &st->staging_slots[wi->slot_idx]
-                            : &st->arena_slots[wi->slot_idx];
-                        if (sl->req_gen == wi->req_gen) {
-                            sl->io_status = done_st[k];
-                            if (done_st[k] == -EBADMSG) st->checksum_errors++;
-                            else if (done_st[k] != 0) st->io_errors++;
-                            if (done_st[k] == 0 && !wi->is_staging && (sl->prefetch_unused || sl->prefetch_inflight_hit)) {
-                                const TriPiExpertDesc *dc = &st->descs[(size_t)wi->layer * st->n_experts + wi->expert];
-                                st->prefetch_completed_bytes += dc->aligned_bytes ? dc->aligned_bytes : dc->total_bytes;
-                            }
-                            sl->state = SLOT_READY;
-                        }
-                        inflight_used[idx] = 0;
+                    if (!skip_blocking_wait) {
+                        st->wait_cqe_inflight_sum += wait_depth;
+                        st->wait_cqe_samples += 1;
                     }
-                    pthread_cond_broadcast(&st->cv_done);
+                    if (got_wakeup) {
+                        st->demand_wakeups += 1;
+                    }
+                    if (n_done > 0) {
+                        st->nvme_bytes_read += bytes_done;
+                        st->nvme_read_ops += (uint64_t)n_done;
+                        for (int k = 0; k < n_done; k++) {
+                            int idx = done_ids[k];
+                            complete_slot_locked(st, &inflight[idx], done_st[k]);
+                            inflight_used[idx] = 0;
+                        }
+                        pthread_cond_broadcast(&st->cv_done);
+                    }
                     pthread_mutex_unlock(&st->mu);
                 }
             }
@@ -625,15 +878,7 @@ static void *stream_io_worker(void *arg) {
             pthread_mutex_lock(&st->mu);
             st->nvme_bytes_read += b_read;
             st->nvme_read_ops += ops;
-            if (sl->req_gen == batch[i].req_gen) {
-                sl->io_status = rc;
-                if (rc == -EBADMSG) st->checksum_errors++;
-                else if (rc != 0) st->io_errors++;
-                if (rc == 0 && !batch[i].is_staging && (sl->prefetch_unused || sl->prefetch_inflight_hit)) {
-                    st->prefetch_completed_bytes += d->aligned_bytes ? d->aligned_bytes : d->total_bytes;
-                }
-                sl->state = SLOT_READY;
-            }
+            complete_slot_locked(st, &batch[i], rc);
             pthread_cond_broadcast(&st->cv_done);
             pthread_mutex_unlock(&st->mu);
         }
@@ -729,13 +974,61 @@ static int pick_staging_slot_locked(TriPiStreamStore *st) {
     return -1;
 }
 
-static void enqueue_work_locked(TriPiStreamStore *st, IoWorkItem item) {
-    while (st->wq_count >= IO_QUEUE_CAP) {
-        pthread_cond_wait(&st->cv_done, &st->mu);
+static void wake_io_worker_locked(TriPiStreamStore *st, int is_demand, int broadcast) {
+    if (broadcast) pthread_cond_broadcast(&st->cv_work);
+    else           pthread_cond_signal(&st->cv_work);
+    if (st->f18_enabled && is_demand && st->io_uring_inflight && st->wake_efd >= 0 && !st->wake_signaled) {
+        uint64_t one = 1;
+        ssize_t wr;
+        do {
+            wr = write(st->wake_efd, &one, sizeof(one));
+        } while (wr < 0 && errno == EINTR);
+        if (wr == (ssize_t)sizeof(one) || (wr < 0 && errno == EAGAIN)) {
+            st->wake_signaled = 1;
+        }
     }
-    st->work_q[st->wq_tail] = item;
-    st->wq_tail = (st->wq_tail + 1) % IO_QUEUE_CAP;
-    st->wq_count++;
+}
+
+static void enqueue_work_locked(TriPiStreamStore *st, IoWorkItem item) {
+    if (item.is_demand || !st->f18_enabled) {
+        while (st->dq_count >= IO_QUEUE_CAP) {
+            wake_io_worker_locked(st, 1, 0);
+            pthread_cond_wait(&st->cv_done, &st->mu);
+        }
+        st->demand_q[st->dq_tail] = item;
+        st->dq_tail = (st->dq_tail + 1) % IO_QUEUE_CAP;
+        st->dq_count++;
+    } else {
+        while (st->pq_count >= IO_QUEUE_CAP) {
+            wake_io_worker_locked(st, 0, 0);
+            pthread_cond_wait(&st->cv_done, &st->mu);
+        }
+        st->prefetch_q[st->pq_tail] = item;
+        st->pq_tail = (st->pq_tail + 1) % IO_QUEUE_CAP;
+        st->pq_count++;
+    }
+}
+
+static int promote_prefetch_to_demand_locked(TriPiStreamStore *st, int slot_idx, uint64_t req_gen) {
+    if (!st->f18_enabled || st->pq_count <= 0) return 0;
+    for (int i = 0; i < st->pq_count; i++) {
+        int pos = (st->pq_head + i) % IO_QUEUE_CAP;
+        IoWorkItem wi = st->prefetch_q[pos];
+        if (!wi.is_staging && wi.slot_idx == slot_idx && wi.req_gen == req_gen) {
+            for (int j = i; j + 1 < st->pq_count; j++) {
+                int cur = (st->pq_head + j) % IO_QUEUE_CAP;
+                int nxt = (st->pq_head + j + 1) % IO_QUEUE_CAP;
+                st->prefetch_q[cur] = st->prefetch_q[nxt];
+            }
+            st->pq_count--;
+            st->pq_tail = (st->pq_head + st->pq_count) % IO_QUEUE_CAP;
+            wi.is_demand = 1;
+            enqueue_work_locked(st, wi);
+            st->prefetch_promoted++;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -754,6 +1047,14 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
     st->cfg = *cfg;
     st->n_layers = cfg->n_layers;
     st->n_experts = cfg->n_experts;
+    st->wake_efd = -1;
+    st->f18_enabled = 1;
+    {
+        const char *env_f18 = getenv("TRIPI_STREAM_F18");
+        if (env_f18 && env_f18[0] == '0' && env_f18[1] == '\0') {
+            st->f18_enabled = 0;
+        }
+    }
 
     pthread_mutex_init(&st->mu, NULL);
     pthread_cond_init(&st->cv_work, NULL);
@@ -835,6 +1136,9 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
 
     // Start dedicated A520 I/O thread for non-mmap backends
     if (!(cfg->io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base)) {
+        if (st->f18_enabled && cfg->io_backend == TRIPI_STREAM_IO_URING_DIRECT) {
+            st->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        }
         if (pthread_create(&st->io_thread, NULL, stream_io_worker, st) == 0) {
             st->io_thread_started = 1;
         } else {
@@ -850,9 +1154,13 @@ void tripi_stream_destroy(TriPiStreamStore *st) {
     if (st->io_thread_started) {
         pthread_mutex_lock(&st->mu);
         st->stop_worker = 1;
-        pthread_cond_broadcast(&st->cv_work);
+        wake_io_worker_locked(st, 1, 1);
         pthread_mutex_unlock(&st->mu);
         pthread_join(st->io_thread, NULL);
+    }
+    if (st->wake_efd >= 0) {
+        close(st->wake_efd);
+        st->wake_efd = -1;
     }
     if (st->arena_mem) munmap(st->arena_mem, st->arena_bytes);
     if (st->staging_mem) munmap(st->staging_mem, st->staging_bytes);
@@ -941,12 +1249,12 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
             sl->req_gen = ++st->next_gen;
             st->exp_to_slot[key] = sidx;
             const TriPiExpertDesc *d = &st->descs[key];
-            IoWorkItem wi = { sidx, 0, l, e, sl->req_gen,
+            IoWorkItem wi = { sidx, 0, 1, l, e, sl->req_gen,
                               ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
             enqueue_work_locked(st, wi);
             slots[n_sub++] = sidx;
         }
-        if (n_sub > 0) pthread_cond_signal(&st->cv_work);
+        if (n_sub > 0) wake_io_worker_locked(st, 1, 0);
         for (int i = 0; i < n_sub; i++) {
             StreamSlot *sl = &st->arena_slots[slots[i]];
             while (sl->state == SLOT_LOADING) pthread_cond_wait(&st->cv_done, &st->mu);
@@ -986,6 +1294,7 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
         }
     }
     for (int i = 0; i < n_exp; i++) {
+        if (is_speculative && st->f18_enabled && st->pq_count >= IO_QUEUE_CAP - 1) break;
         int e = experts[i];
         if (e < 0 || e >= st->n_experts) continue;
         size_t key = (size_t)layer * st->n_experts + e;
@@ -1019,7 +1328,7 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
         sl->req_gen = ++st->next_gen;
         st->exp_to_slot[key] = sidx;
         const TriPiExpertDesc *d = &st->descs[key];
-        IoWorkItem wi = { sidx, 0, layer, e, sl->req_gen,
+        IoWorkItem wi = { sidx, 0, is_speculative ? 0 : 1, layer, e, sl->req_gen,
                           ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
         enqueue_work_locked(st, wi);
         if (is_speculative) {
@@ -1028,7 +1337,7 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
         }
         submitted++;
     }
-    if (submitted > 0) pthread_cond_signal(&st->cv_work);
+    if (submitted > 0) wake_io_worker_locked(st, is_speculative ? 0 : 1, 0);
     pthread_mutex_unlock(&st->mu);
     return submitted;
 }
@@ -1068,14 +1377,16 @@ int tripi_stream_begin_batch(
         return 0;
     }
 
+    /* Validate all expert IDs upfront before pinning or mutating cache state */
+    for (int i = 0; i < n_exp; i++) {
+        if (experts[i] < 0 || experts[i] >= st->n_experts) return -EINVAL;
+    }
+
     int submitted = 0;
+    int promoted = 0;
     pthread_mutex_lock(&st->mu);
     for (int i = 0; i < n_exp; i++) {
         int e = experts[i];
-        if (e < 0 || e >= st->n_experts) {
-            pthread_mutex_unlock(&st->mu);
-            return -EINVAL;
-        }
         size_t key = (size_t)layer * st->n_experts + e;
         const TriPiExpertDesc *d = &st->descs[key];
 
@@ -1100,8 +1411,8 @@ int tripi_stream_begin_batch(
             sl->pin_count++;
             sl->last_tick = ++st->tick;
             if (sl->freq < 1000000u) sl->freq++;
-            int is_ready = (sl->state == SLOT_READY);
-            if (is_ready) {
+            int is_ready_ok = (sl->state == SLOT_READY && sl->io_status == 0);
+            if (is_ready_ok) {
                 if (sl->prefetch_unused) {
                     sl->prefetch_unused = 0;
                     st->prefetch_ready_hits++;
@@ -1110,7 +1421,10 @@ int tripi_stream_begin_batch(
                 }
                 st->cache_hits++;
                 hits++;
-                fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, sidx, 0, 1, sl->io_status);
+                fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, sidx, 0, 1, 0);
+            } else if (sl->state == SLOT_READY) {
+                /* Fail-closed guard: never expose a failed slot as a valid cache hit */
+                fill_view_from_buf(&views_out[i], d, NULL, layer, e, sidx, 0, 0, sl->io_status);
             } else {
                 // Already LOADING from prefetch (or concurrent demand): do NOT inflate cache_hits!
                 if (sl->prefetch_unused) {
@@ -1121,6 +1435,9 @@ int tripi_stream_begin_batch(
                     uint64_t pb = d->aligned_bytes ? d->aligned_bytes : d->total_bytes;
                     st->prefetch_useful_bytes += pb;
                     st->prefetch_late_bytes   += pb;
+                }
+                if (promote_prefetch_to_demand_locked(st, sidx, sl->req_gen)) {
+                    promoted++;
                 }
                 fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, sidx, 0, 0, 0);
             }
@@ -1142,7 +1459,7 @@ int tripi_stream_begin_batch(
             sl->pin_count = 1;
             sl->io_status = 0;
             sl->req_gen = ++st->next_gen;
-            IoWorkItem wi = { stg, 1, layer, e, sl->req_gen,
+            IoWorkItem wi = { stg, 1, 1, layer, e, sl->req_gen,
                               ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
             enqueue_work_locked(st, wi);
             submitted++;
@@ -1175,14 +1492,14 @@ int tripi_stream_begin_batch(
             sl->last_tick = ++st->tick;
             sl->req_gen = ++st->next_gen;
             st->exp_to_slot[key] = vidx;
-            IoWorkItem wi = { vidx, 0, layer, e, sl->req_gen,
+            IoWorkItem wi = { vidx, 0, 1, layer, e, sl->req_gen,
                               ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
             enqueue_work_locked(st, wi);
             submitted++;
             fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, vidx, 0, 0, 0);
         }
     }
-    if (submitted > 0) pthread_cond_signal(&st->cv_work);
+    if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
     st->io_submit_ns += (stream_now_ns() - t0);
     pthread_mutex_unlock(&st->mu);
     if (n_hits_out) *n_hits_out = hits;
@@ -1266,6 +1583,8 @@ void tripi_stream_reset_stats(TriPiStreamStore *st) {
     st->prefetch_requested_bytes = st->prefetch_completed_bytes = 0;
     st->prefetch_useful_bytes = st->prefetch_late_bytes = 0;
     st->prefetch_evicted_unused_bytes = st->foreground_io_wait_ns = 0;
+    st->wait_cqe_inflight_sum = st->wait_cqe_samples = 0;
+    st->demand_wakeups = st->demand_prioritized = st->prefetch_promoted = 0;
     st->pf_probe_counter = 0;
     st->quarantine_drops = 0;
     st->nvme_bytes_read = st->nvme_read_ops = 0;
@@ -1282,6 +1601,7 @@ void tripi_stream_reset_stats(TriPiStreamStore *st) {
 void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     if (!st || !out) return;
     memset(out, 0, sizeof(*out));
+    pthread_mutex_lock((pthread_mutex_t *)&st->mu);
     out->cache_hits      = st->cache_hits;
     out->cache_misses    = st->cache_misses;
     out->prefetch_issued = st->prefetch_issued;
@@ -1316,6 +1636,13 @@ void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     out->prefetch_late_bytes           = st->prefetch_late_bytes;
     out->prefetch_evicted_unused_bytes = st->prefetch_evicted_unused_bytes;
     out->foreground_io_wait_ns         = st->foreground_io_wait_ns;
+    out->wait_cqe_inflight_sum         = st->wait_cqe_inflight_sum;
+    out->wait_cqe_samples              = st->wait_cqe_samples;
+    out->demand_wakeups                = st->demand_wakeups;
+    out->demand_prioritized            = st->demand_prioritized;
+    out->prefetch_promoted             = st->prefetch_promoted;
+    out->uring_active                  = st->uring_active;
+    pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
 }
 
 // ----------------------------------------------------------------------------

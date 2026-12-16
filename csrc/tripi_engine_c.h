@@ -15,6 +15,7 @@
 
 #include "tripi_gguf.h"
 #include "tripi_planner.h"
+#include "tripi_stream.h"
 #include "tripi_tokenizer.h"
 #include "tripi_pld.h"
 
@@ -200,6 +201,7 @@ void         tripi_engine_destroy(TriPiEngine *eng);
 
 struct TriPiGemma4Runner;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
+bool                   tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out);
 const TriPiTokenizer  *tripi_engine_tokenizer(const TriPiEngine *eng);
 const TriPiGguf       *tripi_engine_gguf(const TriPiEngine *eng);
 TriPiPld              *tripi_engine_pld(TriPiEngine *eng);

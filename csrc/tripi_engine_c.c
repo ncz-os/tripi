@@ -2807,6 +2807,11 @@ void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (!eng || !out) return;
     *out = eng->info;
 }
+bool tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out) {
+    if (!eng || !out || !eng->stream_store) return false;
+    tripi_stream_get_stats(eng->stream_store, out);
+    return true;
+}
 const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) { return eng ? eng->tok : NULL; }
 const TriPiGguf      *tripi_engine_gguf(const TriPiEngine *eng) { return eng ? eng->gguf : NULL; }
 TriPiPld             *tripi_engine_pld(TriPiEngine *eng) { return eng ? eng->pld : NULL; }

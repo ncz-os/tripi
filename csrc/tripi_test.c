@@ -234,6 +234,203 @@ static int test_stream_crc(void) {
     return 0;
 }
 
+static int test_stream_f18_priority(void) {
+    char tpath[256];
+    snprintf(tpath, sizeof(tpath), "/tmp/tripi_f18_test_%d.bin", (int)getpid());
+
+    const int n_layers = 2;
+    const int n_experts = 32;
+    const uint32_t exp_bytes = 64u * 1024u;
+    const int total_exp = n_layers * n_experts;
+
+    uint8_t *wbuf = NULL;
+    EXPECT(posix_memalign((void **)&wbuf, 4096, exp_bytes) == 0 && wbuf != NULL, "f18 alloc wbuf");
+
+    int wfd = open(tpath, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    EXPECT(wfd >= 0, "f18 create temp stream file");
+
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exp, sizeof(TriPiExpertDesc));
+    EXPECT(descs != NULL, "f18 alloc descs");
+
+    for (int i = 0; i < total_exp; i++) {
+        uint8_t seed = (uint8_t)((i * 37 + 13) & 0xFFu);
+        for (uint32_t b = 0; b < exp_bytes; b++) {
+            wbuf[b] = (uint8_t)((seed + (b * 11u) + (b >> 8)) & 0xFFu);
+        }
+        uint64_t off = (uint64_t)i * exp_bytes;
+        ssize_t wr = pwrite(wfd, wbuf, exp_bytes, (off_t)off);
+        EXPECT(wr == (ssize_t)exp_bytes, "f18 write expert %d", i);
+
+        descs[i].fd_up         = -1;
+        descs[i].fd_down       = -1;
+        descs[i].off_bundle    = off;
+        descs[i].aligned_bytes = exp_bytes;
+        descs[i].total_bytes   = exp_bytes;
+        descs[i].off_gate      = 0;
+        descs[i].gate_bytes    = 16384;
+        descs[i].off_up        = 16384;
+        descs[i].up_bytes      = 16384;
+        descs[i].off_down      = 32768;
+        descs[i].down_bytes    = 32768;
+        descs[i].crc32c        = tripi_crc32c(0, wbuf, exp_bytes);
+        descs[i].flags         = TRIPI_EXP_FLAG_CONTIGUOUS;
+    }
+    close(wfd);
+
+    int rfd = open(tpath, O_RDONLY | O_DIRECT);
+    if (rfd < 0) rfd = open(tpath, O_RDONLY);
+    EXPECT(rfd >= 0, "f18 reopen temp stream file");
+    for (int i = 0; i < total_exp; i++) descs[i].fd_gate = rfd;
+
+    const char *prev_f18_env = getenv("TRIPI_STREAM_F18");
+    char saved_f18[32] = {0};
+    int had_f18_env = 0;
+    if (prev_f18_env) {
+        had_f18_env = 1;
+        snprintf(saved_f18, sizeof(saved_f18), "%s", prev_f18_env);
+    }
+
+    for (int f18 = 1; f18 >= 0; f18--) {
+        setenv("TRIPI_STREAM_F18", f18 ? "1" : "0", 1);
+
+        TriPiStreamConfig sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.n_layers           = n_layers;
+        sc.n_experts          = n_experts;
+        sc.max_expert_bytes   = exp_bytes;
+        sc.cache_budget_bytes = (uint64_t)total_exp * exp_bytes;
+        sc.staging_bytes      = 16u * exp_bytes;
+        sc.io_backend         = TRIPI_STREAM_IO_URING_DIRECT;
+        sc.io_queue_depth     = 8;
+        sc.quarantine_pct     = 25; /* 16 quarantine slots out of 64 */
+        sc.verify_crc32c      = 1;
+
+        TriPiStreamStore *ss = tripi_stream_create(&sc);
+        EXPECT(ss != NULL, "f18 stream create f18=%d", f18);
+        EXPECT(tripi_stream_set_descs(ss, descs, total_exp) == 0, "f18 set descs");
+
+        /* Burst 16 speculative prefetches (exact quarantine capacity), then immediately demand L1 + overlap */
+        int32_t pf_l0[16];
+        for (int i = 0; i < 16; i++) pf_l0[i] = i;
+        int pf_sub = tripi_stream_prefetch(ss, 0, pf_l0, 16, 1);
+        EXPECT(pf_sub == 16, "f18 expected 16 admitted prefetches, got %d", pf_sub);
+
+        int32_t dem_l1[6] = { 0, 5, 11, 17, 23, 31 };
+        TriPiExpertView views[6];
+        EXPECT(tripi_stream_acquire_batch(ss, 1, dem_l1, 6, 0, views) == 0, "f18 acquire l1");
+        for (int k = 0; k < 6; k++) {
+            int idx = 1 * n_experts + dem_l1[k];
+            uint8_t seed = (uint8_t)((idx * 37 + 13) & 0xFFu);
+            EXPECT(views[k].status == 0 && views[k].gate != NULL, "f18 view ok l1[%d]", k);
+            EXPECT(views[k].gate[0] == seed &&
+                   views[k].down[100] == (uint8_t)((seed + ((32768u + 100u) * 11u) + ((32768u + 100u) >> 8)) & 0xFFu),
+                   "f18 payload mismatch l1[%d]", k);
+        }
+        tripi_stream_release_batch(ss, views, 6);
+
+        /* Demand actually-admitted speculative experts (14, 15) alongside fresh misses (25, 30) */
+        int32_t dem_l0[4] = { 14, 15, 25, 30 };
+        TriPiExpertView views0[4];
+        EXPECT(tripi_stream_acquire_batch(ss, 0, dem_l0, 4, 0, views0) == 0, "f18 acquire l0");
+        for (int k = 0; k < 4; k++) {
+            int idx = dem_l0[k];
+            uint8_t seed = (uint8_t)((idx * 37 + 13) & 0xFFu);
+            EXPECT(views0[k].status == 0 && views0[k].gate != NULL && views0[k].gate[0] == seed,
+                   "f18 payload mismatch l0[%d]", k);
+        }
+        tripi_stream_release_batch(ss, views0, 4);
+
+        /* Invalid expert ID must fail upfront without pinning earlier slots */
+        int32_t bad_ids[2] = { 0, 999 };
+        TriPiExpertView bad_views[2];
+        EXPECT(tripi_stream_begin_batch(ss, 0, bad_ids, 2, 0, bad_views, NULL) == -EINVAL,
+               "f18 expected -EINVAL on out-of-range expert");
+
+        /* Queue tail prefetches right before destroy to verify clean non-hanging teardown */
+        int32_t pf_tail[8] = { 20, 21, 22, 23, 24, 26, 27, 28 };
+        (void)tripi_stream_prefetch(ss, 0, pf_tail, 8, 1);
+
+        TriPiStreamStats st;
+        tripi_stream_get_stats(ss, &st);
+        EXPECT(st.checksum_errors == 0 && st.io_errors == 0,
+               "f18 crc/io errors f18=%d: crc=%llu io=%llu",
+               f18, (unsigned long long)st.checksum_errors, (unsigned long long)st.io_errors);
+        EXPECT(st.nvme_read_ops >= 10, "f18 expected nvme_read_ops >= 10, got %llu",
+               (unsigned long long)st.nvme_read_ops);
+        if (f18 == 0) {
+            EXPECT(st.demand_wakeups == 0 && st.prefetch_promoted == 0 && st.demand_prioritized == 0,
+                   "f18=0 expected zero wakeups/promotions/prioritizations");
+        }
+        fprintf(stderr, "    [F18=%d] uring=%d ops=%llu wcqe=%llu avgQD=%.2f wake=%llu prio=%llu prom=%llu\n",
+                f18, st.uring_active, (unsigned long long)st.nvme_read_ops,
+                (unsigned long long)st.wait_cqe_samples,
+                st.wait_cqe_samples ? (double)st.wait_cqe_inflight_sum / (double)st.wait_cqe_samples : 0.0,
+                (unsigned long long)st.demand_wakeups,
+                (unsigned long long)st.demand_prioritized,
+                (unsigned long long)st.prefetch_promoted);
+        tripi_stream_destroy(ss);
+    }
+
+    /* Fail-closed regression: corrupted speculative prefetch must NEVER be served as a valid cache hit */
+    {
+        setenv("TRIPI_STREAM_F18", "1", 1);
+        TriPiExpertDesc *bad_descs = (TriPiExpertDesc *)malloc((size_t)total_exp * sizeof(TriPiExpertDesc));
+        EXPECT(bad_descs != NULL, "f18 alloc bad_descs");
+        memcpy(bad_descs, descs, (size_t)total_exp * sizeof(TriPiExpertDesc));
+        bad_descs[1].crc32c ^= 0xA5A55A5Au;
+
+        TriPiStreamConfig sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.n_layers           = n_layers;
+        sc.n_experts          = n_experts;
+        sc.max_expert_bytes   = exp_bytes;
+        sc.cache_budget_bytes = (uint64_t)total_exp * exp_bytes;
+        sc.staging_bytes      = 16u * exp_bytes;
+        sc.io_backend         = TRIPI_STREAM_IO_URING_DIRECT;
+        sc.io_queue_depth     = 8;
+        sc.quarantine_pct     = 25;
+        sc.verify_crc32c      = 1;
+
+        TriPiStreamStore *ss = tripi_stream_create(&sc);
+        EXPECT(ss != NULL, "f18 bad-crc store create");
+        EXPECT(tripi_stream_set_descs(ss, bad_descs, total_exp) == 0, "f18 bad-crc set descs");
+
+        int32_t bad_e = 1;
+        EXPECT(tripi_stream_prefetch(ss, 0, &bad_e, 1, 1) == 1, "f18 bad-crc prefetch submit");
+        for (int spin = 0; spin < 200; spin++) {
+            TriPiStreamStats st;
+            tripi_stream_get_stats(ss, &st);
+            if (st.checksum_errors >= 1) break;
+            usleep(1000);
+        }
+        TriPiExpertView bv;
+        int nhits = -1;
+        EXPECT(tripi_stream_begin_batch(ss, 0, &bad_e, 1, 0, &bv, &nhits) == 0, "f18 bad-crc begin");
+        EXPECT(nhits == 0 && bv.was_hit == 0, "f18 bad-crc must NOT be classified as hit (nhits=%d)", nhits);
+        int wrc = tripi_stream_wait_batch(ss, &bv, 1);
+        EXPECT(wrc == -EBADMSG && bv.status == -EBADMSG, "f18 bad-crc must fail closed with -EBADMSG (got %d)", wrc);
+        tripi_stream_release_batch(ss, &bv, 1);
+
+        TriPiStreamStats st;
+        tripi_stream_get_stats(ss, &st);
+        EXPECT(st.prefetch_ready_hits == 0 && st.prefetch_useful_bytes == 0 && st.checksum_errors >= 1,
+               "f18 bad-crc stats polluted (ready=%llu useful=%llu crc=%llu)",
+               (unsigned long long)st.prefetch_ready_hits,
+               (unsigned long long)st.prefetch_useful_bytes,
+               (unsigned long long)st.checksum_errors);
+        tripi_stream_destroy(ss);
+        free(bad_descs);
+    }
+
+    if (had_f18_env) setenv("TRIPI_STREAM_F18", saved_f18, 1);
+    else             unsetenv("TRIPI_STREAM_F18");
+    close(rfd);
+    free(descs);
+    free(wbuf);
+    unlink(tpath);
+    return 0;
+}
+
 /* ============================================================================
  * 5. GGUF & Tokenizer Roundtrip + Streaming UTF-8 + Chat Templates
  * ============================================================================ */
@@ -4900,6 +5097,7 @@ int main(int argc, char **argv) {
         { "pld_concurrent_snapshots",     test_pld_concurrent_snapshots },
         { "v4_runtime_quant_tree",        test_v4_runtime },
         { "stream_crc32c_bounded",        test_stream_crc },
+        { "stream_f18_priority",          test_stream_f18_priority },
         { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },

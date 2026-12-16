@@ -660,6 +660,41 @@ int main(int argc, char **argv) {
             info.has_gpu_head ? "true" : "false",
             info.has_npu ? "true" : "false");
         tripi_jb_cstr(&jb, st.finish_reason);
+        TriPiStreamStats ss;
+        if (tripi_engine_stream_stats(eng, &ss)) {
+            double avg_wait_inflight = ss.wait_cqe_samples > 0
+                ? (double)ss.wait_cqe_inflight_sum / (double)ss.wait_cqe_samples : 0.0;
+            double avg_qd = ss.qd_samples > 0
+                ? (double)ss.qd_sum / (double)ss.qd_samples : 0.0;
+            tripi_jb_printf(&jb,
+                ",\"stream_stats\":{\"backend\":%d,\"uring_active\":%d,\"cache_hits\":%llu,\"cache_misses\":%llu"
+                ",\"nvme_bytes_read\":%llu,\"nvme_read_ops\":%llu"
+                ",\"io_stall_ms\":%.3f,\"foreground_io_wait_ms\":%.3f,\"foreground_io_wait_ns\":%llu"
+                ",\"prefetch_issued\":%llu,\"prefetch_hits\":%llu,\"prefetch_ready_hits\":%llu"
+                ",\"prefetch_inflight_hits\":%llu,\"prefetch_wasted\":%llu,\"quarantine_drops\":%llu"
+                ",\"prefetch_requested_bytes\":%llu,\"prefetch_completed_bytes\":%llu"
+                ",\"prefetch_useful_bytes\":%llu,\"prefetch_late_bytes\":%llu"
+                ",\"prefetch_evicted_unused_bytes\":%llu,\"prefetch_residual_wait_ms\":%.3f"
+                ",\"avg_qd\":%.3f,\"wait_cqe_avg_inflight\":%.3f,\"wait_cqe_samples\":%llu"
+                ",\"demand_wakeups\":%llu,\"demand_prioritized\":%llu,\"prefetch_promoted\":%llu"
+                ",\"checksum_errors\":%llu,\"io_errors\":%llu}",
+                ss.active_backend, ss.uring_active,
+                (unsigned long long)ss.cache_hits, (unsigned long long)ss.cache_misses,
+                (unsigned long long)ss.nvme_bytes_read, (unsigned long long)ss.nvme_read_ops,
+                (double)ss.io_stall_ns / 1e6, (double)ss.foreground_io_wait_ns / 1e6,
+                (unsigned long long)ss.foreground_io_wait_ns,
+                (unsigned long long)ss.prefetch_issued, (unsigned long long)ss.prefetch_hits,
+                (unsigned long long)ss.prefetch_ready_hits, (unsigned long long)ss.prefetch_inflight_hits,
+                (unsigned long long)ss.prefetch_wasted, (unsigned long long)ss.quarantine_drops,
+                (unsigned long long)ss.prefetch_requested_bytes, (unsigned long long)ss.prefetch_completed_bytes,
+                (unsigned long long)ss.prefetch_useful_bytes, (unsigned long long)ss.prefetch_late_bytes,
+                (unsigned long long)ss.prefetch_evicted_unused_bytes,
+                (double)ss.prefetch_residual_wait_ns / 1e6,
+                avg_qd, avg_wait_inflight, (unsigned long long)ss.wait_cqe_samples,
+                (unsigned long long)ss.demand_wakeups, (unsigned long long)ss.demand_prioritized,
+                (unsigned long long)ss.prefetch_promoted,
+                (unsigned long long)ss.checksum_errors, (unsigned long long)ss.io_errors);
+        }
         tripi_jb_puts(&jb, ",\"text\":");
         tripi_jb_str(&jb, out_text ? out_text : "", out_text_len);
         if (do_ids_json) {

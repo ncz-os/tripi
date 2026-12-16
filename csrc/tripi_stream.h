@@ -110,6 +110,13 @@ typedef struct {
     uint64_t prefetch_late_bytes;
     uint64_t prefetch_evicted_unused_bytes;
     uint64_t foreground_io_wait_ns;
+    /* Phase 6 F18: demand-first io_uring priority & wait_cqe depth telemetry */
+    uint64_t wait_cqe_inflight_sum;
+    uint64_t wait_cqe_samples;
+    uint64_t demand_wakeups;
+    uint64_t demand_prioritized;
+    uint64_t prefetch_promoted;
+    int32_t  uring_active;
 } TriPiStreamStats;
 
 typedef struct {
@@ -131,7 +138,7 @@ typedef struct {
 
 typedef struct TriPiStreamStore TriPiStreamStore;
 
-// Lifecycle
+// Lifecycle (caller must ensure all concurrent acquire/prefetch calls have finished before destroy)
 TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg);
 void              tripi_stream_destroy(TriPiStreamStore *st);
 
