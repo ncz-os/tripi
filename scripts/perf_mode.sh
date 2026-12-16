@@ -6,10 +6,40 @@
 #   ./scripts/perf_mode.sh status  # Show current clocks/governors
 #
 # NOTE: Never writes to Zhouyi NPU devfreq sysfs (firmware boots NPU at full 1.2 GHz).
+# Works with both the device-tree and the ACPI boot (policy and GPU node names differ).
 set -euo pipefail
 
 CMD="${1:-status}"
-POLICIES=(policy0 policy5 policy7 policy9)
+# cpufreq policy names depend on the boot method (device tree vs ACPI), so list them.
+POLICIES=()
+for _p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [[ -d "$_p" ]] && POLICIES+=("$(basename "$_p")")
+done
+
+# The Mali GPU devfreq node is named 15000000.gpu on a device-tree boot and by its
+# ACPI id (for example CIXH5000:00) otherwise. Match on the node name or its driver.
+find_gpu_devfreq() {
+    local d n drv
+    for d in /sys/class/devfreq/*; do
+        [[ -e "$d/min_freq" ]] || continue
+        n="$(basename "$d")"
+        drv="$(basename "$(readlink -f "$d/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+        if [[ "$n" == *.gpu || "$drv" == mali* || "$drv" == panthor* ]]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+GPU_DEVFREQ="$(find_gpu_devfreq || true)"
+
+# The boost switch is absent or read-only with some cpufreq drivers (for example under ACPI).
+set_boost() {
+    if [[ -w /sys/devices/system/cpu/cpufreq/boost ]] || [[ ${EUID:-$(id -u)} -ne 0 && -e /sys/devices/system/cpu/cpufreq/boost ]]; then
+        echo "$1" | "${SUDO[@]}" tee /sys/devices/system/cpu/cpufreq/boost >/dev/null 2>&1 \
+            || echo "note: cpufreq boost not writable on this system; continuing" >&2
+    fi
+}
 SUDO=()
 [[ ${EUID:-$(id -u)} -ne 0 ]] && SUDO=(sudo)
 
@@ -22,23 +52,24 @@ show_status() {
             "$p" "$(cat "$d/affected_cpus")" "$(cat "$d/scaling_governor")" \
             "$(( $(cat "$d/scaling_cur_freq") / 1000 ))" "$(( $(cat "$d/scaling_max_freq") / 1000 ))"
     done
-    if [[ -r /sys/class/devfreq/15000000.gpu/cur_freq ]]; then
-        printf "  GPU 15000000.gpu : gov=%-15s cur=%4d MHz  min=%4d MHz\n" \
-            "$(cat /sys/class/devfreq/15000000.gpu/governor)" \
-            "$(( $(cat /sys/class/devfreq/15000000.gpu/cur_freq) / 1000000 ))" \
-            "$(( $(cat /sys/class/devfreq/15000000.gpu/min_freq) / 1000000 ))"
+    if [[ -n "$GPU_DEVFREQ" && -r "$GPU_DEVFREQ/cur_freq" ]]; then
+        printf "  GPU %-16s: gov=%-15s cur=%4d MHz  min=%4d MHz\n" \
+            "$(basename "$GPU_DEVFREQ")" \
+            "$(cat "$GPU_DEVFREQ/governor")" \
+            "$(( $(cat "$GPU_DEVFREQ/cur_freq") / 1000000 ))" \
+            "$(( $(cat "$GPU_DEVFREQ/min_freq") / 1000000 ))"
     fi
 }
 
 case "$CMD" in
     on)
-        echo 1 | "${SUDO[@]}" tee /sys/devices/system/cpu/cpufreq/boost >/dev/null
+        set_boost 1
         for p in "${POLICIES[@]}"; do
             [[ -d "/sys/devices/system/cpu/cpufreq/$p" ]] || continue
             echo performance | "${SUDO[@]}" tee "/sys/devices/system/cpu/cpufreq/$p/scaling_governor" >/dev/null
         done
-        if [[ -e /sys/class/devfreq/15000000.gpu/min_freq ]]; then
-            echo 1000000000 | "${SUDO[@]}" tee /sys/class/devfreq/15000000.gpu/min_freq >/dev/null
+        if [[ -n "$GPU_DEVFREQ" ]]; then
+            echo 1000000000 | "${SUDO[@]}" tee "$GPU_DEVFREQ/min_freq" >/dev/null
         fi
         if [[ -e /dev/cpu_dma_latency ]]; then
             "${SUDO[@]}" chmod 666 /dev/cpu_dma_latency
@@ -51,9 +82,9 @@ case "$CMD" in
             [[ -d "/sys/devices/system/cpu/cpufreq/$p" ]] || continue
             echo schedutil | "${SUDO[@]}" tee "/sys/devices/system/cpu/cpufreq/$p/scaling_governor" >/dev/null
         done
-        echo 0 | "${SUDO[@]}" tee /sys/devices/system/cpu/cpufreq/boost >/dev/null
-        if [[ -e /sys/class/devfreq/15000000.gpu/min_freq ]]; then
-            echo 72000000 | "${SUDO[@]}" tee /sys/class/devfreq/15000000.gpu/min_freq >/dev/null
+        set_boost 0
+        if [[ -n "$GPU_DEVFREQ" ]]; then
+            echo 72000000 | "${SUDO[@]}" tee "$GPU_DEVFREQ/min_freq" >/dev/null
         fi
         if [[ -e /dev/cpu_dma_latency ]]; then
             "${SUDO[@]}" chmod 600 /dev/cpu_dma_latency
