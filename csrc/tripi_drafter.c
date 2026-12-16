@@ -1160,6 +1160,12 @@ TriPiDrafter *tripi_drafter_open(
     }
     if (rc != 0) { tripi_drafter_close(dr); return NULL; }
 
+    if (dr->mm_size > 0) dr->info.pack_bytes = (uint64_t)dr->mm_size;
+    else if (dr->pack_cache) dr->info.pack_bytes = tripi_pack_cache_bytes(dr->pack_cache);
+    else if (S_ISREG(sb.st_mode)) dr->info.pack_bytes = (uint64_t)sb.st_size;
+    else dr->info.pack_bytes = (uint64_t)dr->info.nl * ((uint64_t)dr->info.H * (uint64_t)dr->info.FF * 3ULL / 2ULL)
+                             + (uint64_t)dr->info.head_N * (uint64_t)dr->info.H / 2ULL;
+
     dr->info.can_tree_verify = false; /* Explicitly gated behind backend branch-aware support */
     dr->info.load_s = now_sec_dr() - t0;
     return dr;

@@ -1207,12 +1207,15 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     bdata = NULL;
 
     /* 5. Run one-time SYNC_TO_GM preload job so on-chip GM holds the text arena! */
+    double gm_preload_s = 0.0;
     if (hdr.gm_text_pages > 0 && hdr.preload_tcb_bid >= 0 && hdr.preload_ntasks > 0) {
+        double t_gm0 = mono_sec();
         if (npu_submit_and_wait_job(npu, (uint32_t)hdr.preload_tcb_bid,
                                     hdr.preload_tcb_off, hdr.preload_ntasks) != 0) {
             fprintf(stderr, "[tripi_npu] SYNC_TO_GM preload job failed\n");
             goto fail;
         }
+        gm_preload_s = mono_sec() - t_gm0;
     }
 
     /* 6. Launch persistent cpu0-pinned worker */
@@ -1240,6 +1243,7 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
         in->s_ladder[i] = hdr.s_ladder[i];
     }
     in->va_hin  = npu->bufs[hdr.bid_h_in].va;
+    in->gm_preload_s = gm_preload_s;
     in->va_dout = npu->bufs[hdr.bid_delta_out].va;
     in->va_tok  = npu->bufs[hdr.bid_tok].va;
     in->va_sg   = npu->bufs[hdr.bid_sel_gu].va;
@@ -2322,11 +2326,14 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
     munmap(mm, (size_t)st.st_size);
     mm = NULL;
 
+    double gm_preload_s = 0.0;
     if (h.gm_text_pages > 0 && h.preload_tcb_bid >= 0 && h.preload_ntasks > 0) {
+        double t_gm0 = mono_sec();
         if (dev_submit_and_wait(&npu->dev, (uint32_t)h.preload_tcb_bid, h.preload_tcb_off, h.preload_ntasks) != 0) {
             set_err(err_buf, err_cap, "SYNC_TO_GM preload failed");
             goto fail;
         }
+        gm_preload_s = mono_sec() - t_gm0;
     }
 
     if (pthread_create(&npu->worker, NULL, dense_worker_loop, npu) != 0) goto fail;
@@ -2348,8 +2355,9 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
         in->va_aout[i]    = (npu->geoms[i].bid_a_out >= 0)  ? npu->dev.bufs[npu->geoms[i].bid_a_out].va  : NULL;
         in->va_woout[i]   = (npu->geoms[i].bid_wo_out >= 0) ? npu->dev.bufs[npu->geoms[i].bid_wo_out].va : NULL;
     }
-    in->wbuf_gb = ((double)h.nl * (double)h.pack_bytes) / 1e9;
-    in->load_s  = mono_sec() - t0;
+    in->wbuf_gb      = ((double)h.nl * (double)h.pack_bytes) / 1e9;
+    in->gm_preload_s = gm_preload_s;
+    in->load_s       = mono_sec() - t0;
     return npu;
 
 fail:
@@ -2644,10 +2652,13 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
         set_err(err_buf, err_cap, "TNPU0003 pinned WBUF SLOT_MAP failed"); goto fail;
     }
 
+    double gm_preload_s = 0.0;
     if (h.gm_text_pages > 0 && h.preload_tcb_bid >= 0 && h.preload_ntasks > 0) {
+        double t_gm0 = mono_sec();
         if (dev_submit_and_wait(&npu->dev, (uint32_t)h.preload_tcb_bid, h.preload_tcb_off, h.preload_ntasks) != 0) {
             set_err(err_buf, err_cap, "TNPU0003 SYNC_TO_GM preload failed"); goto fail;
         }
+        gm_preload_s = mono_sec() - t_gm0;
     }
 
     TriPiNpuG4Info *in = &npu->info;
@@ -2689,7 +2700,9 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
         in->va_aux[i]     = opt_buf_va(&npu->dev, h.bid_aux[i]);
         in->aux_layers[i] = h.aux_layers[i];
     }
-    in->load_s = mono_sec() - t0;
+    in->gm_preload_s = gm_preload_s;
+    in->wbuf_bytes   = npu->dev.stats.wbuf_physical_bytes;
+    in->load_s       = mono_sec() - t0;
     return npu;
 
 fail:

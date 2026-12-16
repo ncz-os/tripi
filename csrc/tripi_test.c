@@ -3832,7 +3832,7 @@ int main(int argc, char **argv) {
     const char *filter = NULL;
     for (int a = 1; a < argc; a++) {
         if (strcmp(argv[a], "--filter") == 0 && a + 1 < argc) filter = argv[++a];
-        else if (strcmp(argv[a], "--strict-board") == 0) g_strict_board = true;
+        else if (strcmp(argv[a], "--strict-board") == 0 || strcmp(argv[a], "--fail-on-skip") == 0) g_strict_board = true;
     }
     TestCase suite[] = {
         { "json_parser_writer_fuzz",      test_json },
@@ -3889,5 +3889,9 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     printf("=== Summary: %d passed, %d skipped, %d failed ===\n", g_pass, g_skip, g_fail);
+    if (g_skip > 0 && !g_strict_board) {
+        fprintf(stderr, "WARNING: %d test(s) skipped due to absent models or hardware; "
+                        "run with --strict-board on a provisioned board to enforce full coverage.\n", g_skip);
+    }
     return (g_fail == 0) ? 0 : 1;
 }

@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdbool.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,8 +28,17 @@
 #include "tripi_engine_c.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
+#include "tripi_pmu.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
+#include "tripi_version.h"
+
+#ifndef TRIPI_GIT_REV
+#define TRIPI_GIT_REV "unknown"
+#endif
+#ifndef TRIPI_BUILD_CFLAGS
+#define TRIPI_BUILD_CFLAGS "unknown"
+#endif
 
 static double mono_sec(void) {
     struct timespec ts;
@@ -59,6 +70,122 @@ static int read_sys_int(const char *path) {
     if (fscanf(f, "%d", &v) != 1) v = -1;
     fclose(f);
     return v;
+}
+
+static void read_sys_str(const char *path, char *out, size_t cap, const char *fallback) {
+    FILE *f = fopen(path, "r");
+    if (!f) { snprintf(out, cap, "%s", fallback); return; }
+    if (!fgets(out, (int)cap, f)) { fclose(f); snprintf(out, cap, "%s", fallback); return; }
+    fclose(f);
+    size_t n = strlen(out);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = '\0';
+    if (n == 0) snprintf(out, cap, "%s", fallback);
+}
+
+static void run_cmd_oneline(const char *cmd, char *out, size_t cap, const char *fallback) {
+    FILE *p = popen(cmd, "r");
+    if (!p) { snprintf(out, cap, "%s", fallback); return; }
+    size_t pos = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), p) && pos + 4 < cap) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l == 0) continue;
+        if (pos > 0 && pos + 3 < cap) { out[pos++] = ';'; out[pos++] = ' '; }
+        size_t avail = cap - 1 - pos;
+        size_t cp = (l < avail) ? l : avail;
+        memcpy(out + pos, line, cp);
+        pos += cp;
+    }
+    pclose(p);
+    out[pos] = '\0';
+    if (pos == 0) snprintf(out, cap, "%s", fallback);
+}
+
+static void hash_path_and_size(const char *path, uint64_t *out_bytes, char out_hash[TRIPI_SHA256_HEX]) {
+    *out_bytes = 0;
+    out_hash[0] = '\0';
+    if (!path || !path[0]) return;
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (S_ISREG(st.st_mode)) {
+        *out_bytes = (uint64_t)st.st_size;
+        (void)tripi_sha256_file_fast(path, out_hash);
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (!d) return;
+        uint64_t total = 0;
+        TriPiSha256 ctx;
+        tripi_sha256_init(&ctx);
+        struct dirent *de;
+        char first_weight[1024] = "";
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char child[1024];
+            snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+            struct stat cst;
+            if (stat(child, &cst) == 0 && S_ISREG(cst.st_mode)) {
+                total += (uint64_t)cst.st_size;
+                tripi_sha256_update(&ctx, de->d_name, strlen(de->d_name));
+                uint64_t sz = (uint64_t)cst.st_size;
+                tripi_sha256_update(&ctx, &sz, sizeof(sz));
+                if (!first_weight[0] && (strstr(de->d_name, ".safetensors") || strstr(de->d_name, ".gguf") || strstr(de->d_name, ".bin"))) {
+                    snprintf(first_weight, sizeof(first_weight), "%s", child);
+                }
+            }
+        }
+        closedir(d);
+        if (first_weight[0]) {
+            char fh[TRIPI_SHA256_HEX];
+            if (tripi_sha256_file_fast(first_weight, fh) == 0) tripi_sha256_update(&ctx, fh, 64);
+        }
+        uint8_t dig[TRIPI_SHA256_BYTES];
+        tripi_sha256_final(&ctx, dig);
+        tripi_sha256_hex(dig, out_hash);
+        *out_bytes = total;
+    }
+}
+
+static void emit_provenance_json(TriPiJsonBuf *jb, bool geomean, const TriPiPmuCaps *caps) {
+    struct utsname u;
+    char kernel[256] = "unknown";
+    if (uname(&u) == 0) {
+        snprintf(kernel, sizeof(kernel), "%s %s %s", u.sysname, u.release, u.machine);
+    }
+    char gov[64], perf_st[512], mesa_ver[128];
+    read_sys_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", gov, sizeof(gov), "unknown");
+    if (file_exists("scripts/perf_mode.sh")) {
+        run_cmd_oneline("bash scripts/perf_mode.sh status 2>/dev/null", perf_st, sizeof(perf_st), "unknown");
+    } else {
+        snprintf(perf_st, sizeof(perf_st), "unavailable");
+    }
+    run_cmd_oneline("dpkg-query -W -f='${Version}' mesa-vulkan-drivers 2>/dev/null", mesa_ver, sizeof(mesa_ver), "unknown");
+    bool aipu_loaded = path_exists("/sys/module/aipu");
+
+    tripi_jb_puts(jb, "\"provenance\":{\"version\":");
+    tripi_jb_cstr(jb, TRIPI_VERSION);
+    tripi_jb_puts(jb, ",\"git_rev\":");
+    tripi_jb_cstr(jb, TRIPI_GIT_REV);
+    tripi_jb_puts(jb, ",\"compiler\":");
+    tripi_jb_cstr(jb, __VERSION__);
+    tripi_jb_puts(jb, ",\"cflags\":");
+    tripi_jb_cstr(jb, TRIPI_BUILD_CFLAGS);
+    tripi_jb_puts(jb, ",\"kernel\":");
+    tripi_jb_cstr(jb, kernel);
+    tripi_jb_puts(jb, ",\"governor\":");
+    tripi_jb_cstr(jb, gov);
+    tripi_jb_puts(jb, ",\"perf_mode\":");
+    tripi_jb_cstr(jb, perf_st);
+    tripi_jb_puts(jb, ",\"mesa_version\":");
+    tripi_jb_cstr(jb, mesa_ver);
+    tripi_jb_printf(jb, ",\"aipu_loaded\":%s,\"pmu_caps\":", aipu_loaded ? "true" : "false");
+    tripi_jb_cstr(jb, caps ? caps->scope : "unprobed");
+    tripi_jb_puts(jb, ",\"prompt_ids\":");
+    if (geomean) tripi_jb_puts(jb, "[\"diverse_512\",\"gm_prose\",\"gm_code\",\"gm_math\"]");
+    else         tripi_jb_puts(jb, "[\"diverse_512\"]");
+    tripi_jb_puts(jb, "}");
 }
 
 static void sample_board_telemetry(int *cpu0_mhz, int *gpu_mhz, double *soc_temp_c) {
@@ -420,36 +547,55 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     }
 
     double pp_arr[64], dec_arr[64], ttft_arr[64], tau_arr[64], p50_arr[64], p95_arr[64], p99_arr[64];
+    double pp50_arr[64], pp95_arr[64], pp99_arr[64], ppmean_arr[64], ptok50_arr[64];
     int n_ok = 0;
     TriPiGenStats last_st = cold_st;
+
+    TriPiPmuCaps pmu_caps;
+    tripi_pmu_probe_caps(&pmu_caps);
+    TriPiPmuSession pmu_sess;
+    double pmu_t0 = mono_sec();
+    uint64_t pmu_prompt_toks = 0, pmu_dec_toks = 0;
+    tripi_pmu_start(&pmu_sess, &pmu_caps);
     for (int r = 0; r < runs && r < 64; r++) {
         TriPiGenStats st;
         if (tripi_engine_generate_ids(eng, pids, n_prompt, &gp, NULL, NULL, NULL, NULL, &st) != 0) {
+            tripi_pmu_stop(&pmu_sess);
             fprintf(stderr, "[bench] ERR  %-28s warm run %d failed\n", bt->id, r);
             free(pids);
             tripi_engine_destroy(eng);
             return -1;
         }
-        pp_arr[n_ok]   = st.pp_tps;
-        dec_arr[n_ok]  = st.decode_tps;
-        ttft_arr[n_ok] = st.ttft_ms;
-        tau_arr[n_ok]  = st.toks_per_pass;
-        p50_arr[n_ok]  = st.itl_p50_ms;
-        p95_arr[n_ok]  = st.itl_p95_ms;
-        p99_arr[n_ok]  = st.itl_p99_ms;
-        last_st        = st;
+        pp_arr[n_ok]     = st.pp_tps;
+        dec_arr[n_ok]    = st.decode_tps;
+        ttft_arr[n_ok]   = st.ttft_ms;
+        tau_arr[n_ok]    = st.toks_per_pass;
+        p50_arr[n_ok]    = st.itl_p50_ms;
+        p95_arr[n_ok]    = st.itl_p95_ms;
+        p99_arr[n_ok]    = st.itl_p99_ms;
+        pp50_arr[n_ok]   = st.pass_p50_ms;
+        pp95_arr[n_ok]   = st.pass_p95_ms;
+        pp99_arr[n_ok]   = st.pass_p99_ms;
+        ppmean_arr[n_ok] = st.pass_mean_ms;
+        ptok50_arr[n_ok] = st.pass_toks_p50;
+        pmu_prompt_toks += (uint64_t)st.prompt_tokens;
+        pmu_dec_toks    += (uint64_t)(st.generated_tokens > 0 ? st.generated_tokens : 0);
+        last_st          = st;
         n_ok++;
     }
+    tripi_pmu_stop(&pmu_sess);
+    double pmu_elapsed_s = mono_sec() - pmu_t0;
 
     /* Optional 3-prompt chat GeoMean (prose, code, math, 128 tokens each, reasoning off) */
-    double geomean_dec = 0.0, geomean_tau = 0.0;
+    double geomean_dec = 0.0, geomean_tau = 0.0, arith_tau = 0.0;
     double gm_tps[3] = { 0.0, 0.0, 0.0 };
     double gm_tau[3] = { 0.0, 0.0, 0.0 };
+    int gm_ok_cnt = 0;
     if (geomean_suite && n_ok > 0) {
         const char *suite_p[3] = { PROMPT_GM_PROSE, PROMPT_CODE, PROMPT_MATH };
         TriPiGenParams gp_gm = gp;
         gp_gm.max_new = 128;
-        double prod = 1.0, sum_tau = 0.0;
+        double prod = 1.0, prod_tau = 1.0, sum_tau = 0.0;
         int cnt = 0;
         for (int s = 0; s < 3; s++) {
             TriPiChatMessage msg = { "user", suite_p[s] };
@@ -467,15 +613,18 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
                     gm_tps[s] = sst.decode_tps;
                     gm_tau[s] = sst.toks_per_pass;
                     prod *= sst.decode_tps;
+                    if (sst.toks_per_pass > 0.0) prod_tau *= sst.toks_per_pass;
                     sum_tau += sst.toks_per_pass;
                     cnt++;
                 }
             }
             free(sp);
         }
+        gm_ok_cnt = cnt;
         if (cnt > 0) {
             geomean_dec = pow(prod, 1.0 / (double)cnt);
-            geomean_tau = sum_tau / (double)cnt;
+            geomean_tau = (prod_tau > 0.0) ? pow(prod_tau, 1.0 / (double)cnt) : 0.0;
+            arith_tau   = sum_tau / (double)cnt;
         }
     }
 
@@ -488,13 +637,23 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         if (dec_arr[i] > best_dec) best_dec = dec_arr[i];
         if (dec_arr[i] < min_dec)  min_dec  = dec_arr[i];
     }
-    double med_pp   = median_dbl(pp_arr, n_ok);
-    double med_dec  = median_dbl(dec_arr, n_ok);
-    double med_ttft = median_dbl(ttft_arr, n_ok);
-    double med_tau  = median_dbl(tau_arr, n_ok);
-    double med_p50  = median_dbl(p50_arr, n_ok);
-    double med_p95  = median_dbl(p95_arr, n_ok);
-    double med_p99  = median_dbl(p99_arr, n_ok);
+    double med_pp     = median_dbl(pp_arr, n_ok);
+    double med_dec    = median_dbl(dec_arr, n_ok);
+    double med_ttft   = median_dbl(ttft_arr, n_ok);
+    double med_tau    = median_dbl(tau_arr, n_ok);
+    double med_p50    = median_dbl(p50_arr, n_ok);
+    double med_p95    = median_dbl(p95_arr, n_ok);
+    double med_p99    = median_dbl(p99_arr, n_ok);
+    double med_pp50   = median_dbl(pp50_arr, n_ok);
+    double med_pp95   = median_dbl(pp95_arr, n_ok);
+    double med_pp99   = median_dbl(pp99_arr, n_ok);
+    double med_ppmean = median_dbl(ppmean_arr, n_ok);
+    double med_ptok50 = median_dbl(ptok50_arr, n_ok);
+
+    uint64_t model_bytes = 0, drafter_bytes = 0;
+    char model_fhash[TRIPI_SHA256_HEX], drafter_fhash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_fhash);
+    hash_path_and_size(cfg.drafter_path, &drafter_bytes, drafter_fhash);
 
     double rss_mib = 0.0, hwm_mib = 0.0;
     tripi_proc_mem_mib(&rss_mib, &hwm_mib);
@@ -504,10 +663,10 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
 
     fprintf(stderr,
             "  %-28s [%s] load=%5.2fs cold_ttft=%6.1fms | pp%d med=%6.2f best=%6.2f | "
-            "tg%d med=%6.2f (tau=%.2f itl_p50=%.1fms) | npu_jobs=%llu fb=%llu wait=%.1fms | "
+            "tg%d med=%6.2f (tau=%.2f pass_p50=%.1fms itl_p50=%.1fms) | npu_jobs=%llu fb=%llu wait=%.1fms | "
             "rss=%.0f+wbuf=%.0fMiB | %dMHz %.1fC\n",
             bt->id, bt->config_class, info.load_s, cold_ttft_ms, n_prompt, med_pp, best_pp,
-            bt->n_decode, med_dec, med_tau, med_p50,
+            bt->n_decode, med_dec, med_tau, med_pp50, med_p50,
             (unsigned long long)last_st.npu_jobs_completed,
             (unsigned long long)last_st.npu_fallback_layers,
             last_st.npu_exposed_wait_s * 1e3,
@@ -515,9 +674,12 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
             cpu0_mhz, temp_c);
     if (geomean_suite && geomean_dec > 0.0) {
         fprintf(stderr,
-                "    -> chat tg128 GeoMean=%6.2f (tau=%.2f) | prose=%5.2f (%.2f) code=%5.2f (%.2f) math=%5.2f (%.2f)\n",
-                geomean_dec, geomean_tau, gm_tps[0], gm_tau[0], gm_tps[1], gm_tau[1], gm_tps[2], gm_tau[2]);
+                "    -> chat tg128 GeoMean=%6.2f (tau_gm=%.2f arith=%.2f) | prose=%5.2f (%.2f) code=%5.2f (%.2f) math=%5.2f (%.2f)\n",
+                geomean_dec, geomean_tau, arith_tau, gm_tps[0], gm_tau[0], gm_tps[1], gm_tau[1], gm_tps[2], gm_tau[2]);
     }
+
+    double cmn_mc_est_mb = pmu_sess.cmn_counting ? ((double)pmu_sess.cmn_hnf_mc_reqs * 64.0 / (1024.0 * 1024.0)) : 0.0;
+    double dsu_bus_est_mb = pmu_sess.dsu_active ? ((double)pmu_sess.dsu_bus_access * 32.0 / (1024.0 * 1024.0)) : 0.0;
 
     tripi_jb_puts(jb, "{\"id\":");
     tripi_jb_cstr(jb, bt->id);
@@ -525,30 +687,62 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     tripi_jb_cstr(jb, bt->config_class);
     tripi_jb_puts(jb, ",\"arch\":");
     tripi_jb_cstr(jb, info.arch);
+    tripi_jb_puts(jb, ",\"model_rel_path\":");
+    tripi_jb_cstr(jb, bt->rel_gguf ? bt->rel_gguf : "");
+    tripi_jb_printf(jb, ",\"model_size_bytes\":%llu,\"model_hash\":", (unsigned long long)model_bytes);
+    tripi_jb_cstr(jb, info.model_fp[0] ? info.model_fp : model_fhash);
+    tripi_jb_puts(jb, ",\"drafter_rel_path\":");
+    tripi_jb_cstr(jb, bt->rel_drafter ? bt->rel_drafter : "");
+    tripi_jb_printf(jb, ",\"drafter_size_bytes\":%llu,\"drafter_hash\":", (unsigned long long)drafter_bytes);
+    tripi_jb_cstr(jb, drafter_fhash);
+    tripi_jb_puts(jb, ",\"npu_rel_path\":");
+    tripi_jb_cstr(jb, bt->rel_npu ? bt->rel_npu : "");
     tripi_jb_puts(jb, ",\"prompt_hash\":");
     tripi_jb_cstr(jb, prompt_hash);
     tripi_jb_printf(jb,
         ",\"prompt_tokens\":%d,\"runs\":%d,\"kv_type\":%d,\"threads\":%d"
         ",\"load_ms\":%.2f,\"cold_ttft_ms\":%.2f,\"tok_us\":%.1f"
+        ",\"load_stages\":{\"gguf_open_ms\":%.2f,\"tok_init_ms\":%.2f,\"pack_cache_open_ms\":%.2f"
+        ",\"weight_pack_ms\":%.2f,\"madvise_ms\":%.2f,\"npu_validate_ms\":%.2f,\"npu_open_ms\":%.2f"
+        ",\"npu_gm_preload_ms\":%.2f,\"drafter_open_ms\":%.2f,\"gpu_head_open_ms\":%.2f,\"pack_cache_hit\":%s}"
         ",\"pp_med_tps\":%.2f,\"pp_avg_tps\":%.2f,\"pp_best_tps\":%.2f,\"ttft_med_ms\":%.2f,\"ttft_avg_ms\":%.2f"
         ",\"tg_tokens\":%d,\"tg_med_tps\":%.2f,\"tg_avg_tps\":%.2f,\"tg_best_tps\":%.2f,\"tg_min_tps\":%.2f"
-        ",\"tg_geomean_tps\":%.2f,\"tg_prose_tps\":%.2f,\"tg_code_tps\":%.2f,\"tg_math_tps\":%.2f"
-        ",\"tau_med\":%.3f,\"tau_geomean\":%.3f,\"tau_prose\":%.3f,\"tau_code\":%.3f,\"tau_math\":%.3f"
+        ",\"tg_geomean_tps\":%.2f,\"tg_prose_tps\":%.2f,\"tg_code_tps\":%.2f,\"tg_math_tps\":%.2f,\"gm_suite_ok\":%d"
+        ",\"tau_med\":%.3f,\"tau_geomean\":%.3f,\"tau_arith_mean\":%.3f,\"tau_prose\":%.3f,\"tau_code\":%.3f,\"tau_math\":%.3f"
         ",\"itl_p50_ms\":%.2f,\"itl_p95_ms\":%.2f,\"itl_p99_ms\":%.2f"
-        ",\"est_mb_per_tok\":%.2f"
+        ",\"pass_p50_ms\":%.2f,\"pass_p95_ms\":%.2f,\"pass_p99_ms\":%.2f,\"pass_mean_ms\":%.2f,\"pass_toks_p50\":%.2f"
+        ",\"logical_mb_per_pass\":%.2f,\"logical_mb_per_tok\":%.2f,\"est_mb_per_tok\":%.2f"
+        ",\"dram_pmu\":{\"scope\":",
+        n_prompt, n_ok, info.kv_type, bt->n_threads,
+        info.load_s * 1e3, cold_ttft_ms, tok_us,
+        info.load_timers.gguf_open_ms, info.load_timers.tok_init_ms, info.load_timers.pack_cache_open_ms,
+        info.load_timers.weight_pack_ms, info.load_timers.madvise_ms, info.load_timers.npu_validate_ms,
+        info.load_timers.npu_open_ms, info.load_timers.npu_gm_preload_ms, info.load_timers.drafter_open_ms,
+        info.load_timers.gpu_head_open_ms, info.load_timers.pack_cache_hit ? "true" : "false",
+        med_pp, n_ok ? (sum_pp / n_ok) : 0.0, best_pp, med_ttft, n_ok ? (sum_ttft / n_ok) : 0.0,
+        bt->n_decode, med_dec, n_ok ? (sum_dec / n_ok) : 0.0, best_dec, n_ok ? min_dec : 0.0,
+        geomean_dec, gm_tps[0], gm_tps[1], gm_tps[2], gm_ok_cnt,
+        med_tau, geomean_tau, arith_tau, gm_tau[0], gm_tau[1], gm_tau[2],
+        med_p50, med_p95, med_p99,
+        med_pp50, med_pp95, med_pp99, med_ppmean, med_ptok50,
+        last_st.logical_bytes_per_pass / (1024.0 * 1024.0),
+        last_st.logical_bytes_per_tok / (1024.0 * 1024.0),
+        last_st.est_active_bytes_per_tok / (1024.0 * 1024.0));
+    tripi_jb_cstr(jb, pmu_sess.scope);
+    tripi_jb_printf(jb,
+        ",\"cmn_active\":%s,\"cmn_counting\":%s,\"dsu_active\":%s,\"cmn_hnf_mc_reqs\":%llu,\"cmn_mc_est_mb_total\":%.2f"
+        ",\"dsu_bus_access\":%llu,\"dsu_bus_est_mb_total\":%.2f,\"elapsed_s\":%.4f,\"prompt_tokens_total\":%llu,\"emitted_tokens_total\":%llu}"
         ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_map_ms\":%.2f,\"npu_exposed_wait_ms\":%.2f"
         ",\"gpu_head_dispatches\":%llu"
         ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"use_pld\":%s,\"stream\":%s"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"npu_wbuf_mib\":%.1f,\"npu_dma_mib\":%.1f"
         ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        n_prompt, n_ok, info.kv_type, bt->n_threads,
-        info.load_s * 1e3, cold_ttft_ms, tok_us,
-        med_pp, n_ok ? (sum_pp / n_ok) : 0.0, best_pp, med_ttft, n_ok ? (sum_ttft / n_ok) : 0.0,
-        bt->n_decode, med_dec, n_ok ? (sum_dec / n_ok) : 0.0, best_dec, n_ok ? min_dec : 0.0,
-        geomean_dec, gm_tps[0], gm_tps[1], gm_tps[2],
-        med_tau, geomean_tau, gm_tau[0], gm_tau[1], gm_tau[2],
-        med_p50, med_p95, med_p99,
-        last_st.est_active_bytes_per_tok / (1024.0 * 1024.0),
+        pmu_sess.cmn_active ? "true" : "false",
+        pmu_sess.cmn_counting ? "true" : "false",
+        pmu_sess.dsu_active ? "true" : "false",
+        (unsigned long long)pmu_sess.cmn_hnf_mc_reqs, cmn_mc_est_mb,
+        (unsigned long long)pmu_sess.dsu_bus_access, dsu_bus_est_mb, pmu_elapsed_s,
+        (unsigned long long)pmu_prompt_toks, (unsigned long long)pmu_dec_toks,
         (unsigned long long)last_st.npu_jobs_completed,
         (unsigned long long)last_st.npu_fallback_layers,
         last_st.npu_exec_s * 1e3, last_st.npu_map_s * 1e3, last_st.npu_exposed_wait_s * 1e3,
@@ -678,7 +872,9 @@ static void bench_recall(TriPiJsonBuf *jb) {
 }
 
 int main(int argc, char **argv) {
-    const char *out_path = "bench/v1_pure_c_full_scoreboard.json";
+    char default_out[256];
+    snprintf(default_out, sizeof(default_out), "bench/v%s_pure_c_full_scoreboard.json", TRIPI_VERSION);
+    const char *out_path = default_out;
     const char *filter   = NULL;
     const char *child_id = NULL;
     int runs             = 3;
@@ -725,14 +921,19 @@ int main(int argc, char **argv) {
     if (sl > 0) self_exe[sl] = '\0';
     else snprintf(self_exe, sizeof(self_exe), "%s", argv[0]);
 
+    TriPiPmuCaps top_caps;
+    tripi_pmu_probe_caps(&top_caps);
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 16384);
     tripi_jb_printf(&jb, "{\"engine\":\"tripi-pure-c\",\"timestamp\":%ld,\"runs_per_model\":%d,"
-                         "\"isolated_subprocesses\":%s,\"models\":[",
+                         "\"isolated_subprocesses\":%s,",
                     (long)time(NULL), runs, in_process ? "false" : "true");
+    emit_provenance_json(&jb, geomean, &top_caps);
+    tripi_jb_puts(&jb, ",\"models\":[");
 
     bool first = true;
     int n_failed = 0;
+    int n_skipped = 0;
     for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
         if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
         if (filter && !strstr(TARGETS[i].id, filter)) continue;
@@ -746,6 +947,8 @@ int main(int argc, char **argv) {
                 first = false;
                 tripi_jb_puts(&jb, "\n    ");
                 tripi_jb_puts(&jb, item.buf);
+            } else if (rc == 2) {
+                n_skipped++;
             } else if (rc < 0) {
                 n_failed++;
             }
@@ -758,6 +961,8 @@ int main(int argc, char **argv) {
                 first = false;
                 tripi_jb_puts(&jb, "\n    ");
                 tripi_jb_puts(&jb, child_json);
+            } else if (rc == 2) {
+                n_skipped++;
             } else if (rc < 0) {
                 fprintf(stderr, "[bench] FAIL isolated child %s failed!\n", TARGETS[i].id);
                 n_failed++;
@@ -768,7 +973,7 @@ int main(int argc, char **argv) {
 
     tripi_jb_puts(&jb, "\n  ]");
     if (!filter) bench_recall(&jb);
-    tripi_jb_printf(&jb, ",\"failed_targets\":%d}\n", n_failed);
+    tripi_jb_printf(&jb, ",\"skipped_targets\":%d,\"failed_targets\":%d}\n", n_skipped, n_failed);
 
     FILE *f = fopen(out_path, "wb");
     if (f) {

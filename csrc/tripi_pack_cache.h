@@ -45,6 +45,9 @@ const uint8_t *tripi_pack_cache_ptr(const TriPiPackCache *pc, uint32_t idx);
 /* Total mapped bytes of cache file. */
 uint64_t tripi_pack_cache_bytes(const TriPiPackCache *pc);
 
+/* Wall time spent inside madvise(MADV_WILLNEED) during open (ms). */
+double tripi_pack_cache_madvise_ms(const TriPiPackCache *pc);
+
 /* Unmap and release cache handle. */
 void tripi_pack_cache_close(TriPiPackCache *pc);
 

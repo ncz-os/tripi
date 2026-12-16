@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -41,6 +42,7 @@ struct TriPiPackCache {
     size_t     size;
     uint32_t   n_entries;
     uint64_t  *offs;
+    double     madvise_ms;
 };
 
 static uint64_t align64_u64(uint64_t v) {
@@ -174,7 +176,13 @@ TriPiPackCache *tripi_pack_cache_open(
     pc->size      = fsz;
     pc->n_entries = n_items;
     pc->offs      = offs;
-    madvise(base, fsz, MADV_WILLNEED);
+    {
+        struct timespec tm0, tm1;
+        clock_gettime(CLOCK_MONOTONIC, &tm0);
+        madvise(base, fsz, MADV_WILLNEED);
+        clock_gettime(CLOCK_MONOTONIC, &tm1);
+        pc->madvise_ms = (double)(tm1.tv_sec - tm0.tv_sec) * 1e3 + (double)(tm1.tv_nsec - tm0.tv_nsec) * 1e-6;
+    }
     return pc;
 }
 
@@ -185,6 +193,10 @@ const uint8_t *tripi_pack_cache_ptr(const TriPiPackCache *pc, uint32_t idx) {
 
 uint64_t tripi_pack_cache_bytes(const TriPiPackCache *pc) {
     return pc ? (uint64_t)pc->size : 0ULL;
+}
+
+double tripi_pack_cache_madvise_ms(const TriPiPackCache *pc) {
+    return pc ? pc->madvise_ms : 0.0;
 }
 
 void tripi_pack_cache_close(TriPiPackCache *pc) {

@@ -35,6 +35,9 @@ typedef struct {
     uint64_t kv_payload_bytes;     /* Exact 20,054,016 B = 19.125 MiB FP16 KV rings */
     uint64_t chain_pack_bytes;
     uint64_t head_pack_bytes;
+    uint64_t npu_wbuf_bytes;
+    double   npu_open_s;
+    double   npu_gm_preload_s;
     bool     is_split;
     bool     has_gpu_chain;
     bool     has_gpu_head;

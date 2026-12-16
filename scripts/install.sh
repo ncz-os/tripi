@@ -30,6 +30,7 @@ GLSLC="${GLSLC:-glslc}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 CHECK_ONLY=0
 SKIP_TEST=0
+STRICT_TEST=0
 CLEAN_BUILD=0
 
 usage() {
@@ -39,6 +40,7 @@ Usage: ./scripts/install.sh [OPTIONS]
 Options:
   --check-only   Verify toolchain, CIX P1 devices, and existing artifacts without building
   --skip-test    Skip running `make test` after building
+  --strict-test  Run `make strict-test` (fails if any model/hardware test is skipped)
   --clean        Run `make clean` before building
   -j, --jobs N   Number of parallel build jobs (default: nproc)
   -h, --help     Show this help message
@@ -47,9 +49,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --check-only) CHECK_ONLY=1; shift ;;
-        --skip-test)  SKIP_TEST=1; shift ;;
-        --clean)      CLEAN_BUILD=1; shift ;;
+        --check-only)  CHECK_ONLY=1; shift ;;
+        --skip-test)   SKIP_TEST=1; shift ;;
+        --strict-test) STRICT_TEST=1; shift ;;
+        --clean)       CLEAN_BUILD=1; shift ;;
         -j|--jobs)    JOBS="$2"; shift 2 ;;
         -h|--help)    usage; exit 0 ;;
         *)            echo "[err] Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -109,6 +112,11 @@ log_ok "Build complete:"
 ls -lh build/tripi-* build/libtripi_*.so
 
 if [[ "$SKIP_TEST" -eq 0 ]]; then
-    log_info "Running Pure-C test suite (make test) ..."
-    make test
+    if [[ "$STRICT_TEST" -eq 1 ]]; then
+        log_info "Running strict Pure-C board test suite (make strict-test) ..."
+        make strict-test
+    else
+        log_info "Running Pure-C test suite (make test; use --strict-test on a provisioned board to fail on skips) ..."
+        make test
+    fi
 fi

@@ -132,11 +132,34 @@ typedef struct {
     double   itl_p50_ms;
     double   itl_p95_ms;
     double   itl_p99_ms;
+    /* Per-decode-pass wall latency and tokens/pass (I1: unbiased across bursty speculative passes) */
+    double   pass_p50_ms;
+    double   pass_p95_ms;
+    double   pass_p99_ms;
+    double   pass_mean_ms;
+    double   pass_toks_p50;
     uint64_t npu_wbuf_bytes;
     uint64_t npu_dma_bytes;
+    /* Logical kernel weight bytes per pass and per committed token (I2; distinct from DRAM traffic) */
+    double   logical_bytes_per_pass;
+    double   logical_bytes_per_tok;
     double   est_active_bytes_per_tok;
     char     finish_reason[32];
 } TriPiGenStats;
+
+typedef struct {
+    double   gguf_open_ms;
+    double   tok_init_ms;
+    double   pack_cache_open_ms;
+    double   weight_pack_ms;
+    double   madvise_ms;
+    double   npu_validate_ms;
+    double   npu_open_ms;
+    double   npu_gm_preload_ms;
+    double   drafter_open_ms;
+    double   gpu_head_open_ms;
+    bool     pack_cache_hit;
+} TriPiLoadTimers;
 
 typedef struct {
     TriPiModelFamily family;
@@ -158,6 +181,7 @@ typedef struct {
     char             model_fp[65];
     char             tok_fp[65];
     double           load_s;
+    TriPiLoadTimers  load_timers;
 } TriPiEngineInfo;
 
 typedef struct TriPiEngine TriPiEngine;

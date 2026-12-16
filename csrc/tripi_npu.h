@@ -150,6 +150,7 @@ typedef struct {
     int32_t  n_ladder;
     int32_t  s_ladder[TRIPI_NPU_MAX_LADDER];
     double   load_s;
+    double   gm_preload_s;
     double   wbuf_gb;
 
     /* Direct host virtual addresses mapped onto /dev/aipu DMA memory */
@@ -303,6 +304,7 @@ typedef struct {
     void    *va_aout[TRIPI_NPU_MAX_GEOMS];
     void    *va_woout[TRIPI_NPU_MAX_GEOMS];
     double   load_s;
+    double   gm_preload_s;
     double   wbuf_gb;
 } TriPiNpuDenseInfo;
 
@@ -481,6 +483,8 @@ typedef struct {
     void    *va_aux[8];
     int32_t  aux_layers[8];
     double   load_s;
+    double   gm_preload_s;
+    uint64_t wbuf_bytes;
 } TriPiNpuG4Info;
 
 int  tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,

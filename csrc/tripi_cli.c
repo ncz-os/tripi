@@ -622,24 +622,36 @@ int main(int argc, char **argv) {
         tripi_jb_cstr(&jb, info.arch);
         tripi_jb_printf(&jb,
             ",\"family\":%d,\"load_ms\":%.3f,\"tok_us\":%.3f"
+            ",\"load_stages\":{\"gguf_open_ms\":%.2f,\"tok_init_ms\":%.2f,\"pack_cache_open_ms\":%.2f"
+            ",\"weight_pack_ms\":%.2f,\"madvise_ms\":%.2f,\"npu_validate_ms\":%.2f,\"npu_open_ms\":%.2f"
+            ",\"npu_gm_preload_ms\":%.2f,\"drafter_open_ms\":%.2f,\"gpu_head_open_ms\":%.2f,\"pack_cache_hit\":%s}"
             ",\"prompt_tokens\":%d,\"generated_tokens\":%d"
             ",\"prefill_s\":%.6f,\"decode_s\":%.6f,\"total_s\":%.6f"
             ",\"pp_tps\":%.3f,\"decode_tps\":%.3f,\"ttft_ms\":%.3f"
             ",\"itl_p50_ms\":%.3f,\"itl_p95_ms\":%.3f,\"itl_p99_ms\":%.3f"
+            ",\"pass_p50_ms\":%.3f,\"pass_p95_ms\":%.3f,\"pass_p99_ms\":%.3f,\"pass_mean_ms\":%.3f,\"pass_toks_p50\":%.3f"
             ",\"passes\":%d,\"drafted\":%d,\"accepted\":%d"
             ",\"pld_l1_accepted\":%d,\"pld_l2_accepted\":%d,\"mtp_accepted\":%d"
-            ",\"toks_per_pass\":%.4f,\"est_mb_per_tok\":%.2f"
+            ",\"toks_per_pass\":%.4f,\"logical_mb_per_pass\":%.2f,\"logical_mb_per_tok\":%.2f,\"est_mb_per_tok\":%.2f"
             ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_wait_ms\":%.2f,\"gpu_head_dispatches\":%llu"
             ",\"kv_mib\":%.3f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f,\"npu_wbuf_mib\":%.2f,\"npu_dma_mib\":%.2f"
             ",\"has_mtp\":%s,\"has_gpu_head\":%s,\"has_npu\":%s,\"finish_reason\":",
             (int)info.family, info.load_s * 1e3, tok_us,
+            info.load_timers.gguf_open_ms, info.load_timers.tok_init_ms, info.load_timers.pack_cache_open_ms,
+            info.load_timers.weight_pack_ms, info.load_timers.madvise_ms, info.load_timers.npu_validate_ms,
+            info.load_timers.npu_open_ms, info.load_timers.npu_gm_preload_ms, info.load_timers.drafter_open_ms,
+            info.load_timers.gpu_head_open_ms, info.load_timers.pack_cache_hit ? "true" : "false",
             st.prompt_tokens, st.generated_tokens,
             st.prefill_s, st.decode_s, total_s,
             st.pp_tps, st.decode_tps, st.ttft_ms,
             st.itl_p50_ms, st.itl_p95_ms, st.itl_p99_ms,
+            st.pass_p50_ms, st.pass_p95_ms, st.pass_p99_ms, st.pass_mean_ms, st.pass_toks_p50,
             st.passes, st.drafted, st.accepted,
             st.pld_l1_accepted, st.pld_l2_accepted, st.mtp_accepted,
-            st.toks_per_pass, st.est_active_bytes_per_tok / (1024.0 * 1024.0),
+            st.toks_per_pass,
+            st.logical_bytes_per_pass / (1024.0 * 1024.0),
+            st.logical_bytes_per_tok / (1024.0 * 1024.0),
+            st.est_active_bytes_per_tok / (1024.0 * 1024.0),
             (unsigned long long)st.npu_jobs_completed, (unsigned long long)st.npu_fallback_layers,
             st.npu_exec_s * 1e3, st.npu_exposed_wait_s * 1e3, (unsigned long long)st.gpu_head_dispatches,
             (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,

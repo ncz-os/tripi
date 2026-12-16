@@ -410,7 +410,7 @@ static void pin_thread_cpu_mask(int cpu_mask) {
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int c = 0; c < 32; c++) {
-        if (cpu_mask & (1 << c)) CPU_SET(c, &set);
+        if ((uint32_t)cpu_mask & (1u << c)) CPU_SET(c, &set);
     }
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }

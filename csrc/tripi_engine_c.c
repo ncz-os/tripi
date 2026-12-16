@@ -205,6 +205,8 @@ struct TriPiEngine {
     uint64_t           run_gpu_head_dispatches;
     double             run_npu_exposed_wait_s;
     double             est_active_bytes_per_tok;
+    double             drafter_bytes_per_pass;
+    uint64_t           gemma4_wbuf_bytes;
 
     /* Resolved planner state, model fingerprint, persistent pack cache & lazy NPU admission */
     char               model_fp[65];
@@ -226,6 +228,9 @@ struct TriPiEngine {
     int                gen_out_cap;
     double            *gen_itl_buf;
     int                gen_itl_cap;
+    double            *gen_pass_ms_buf;
+    double            *gen_pass_toks_buf;
+    int                gen_pass_cap;
     float             *spec_h0;      /* [HC * H] */
     float             *spec_h1;      /* [HC * H] */
     float             *spec_h2;      /* [HC * H] */
@@ -427,7 +432,8 @@ static void *pack_batch_worker(void *arg) {
 }
 
 static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
-                                    const char *model_fp, TriPiPackCache **out_cache) {
+                                    const char *model_fp, TriPiPackCache **out_cache,
+                                    TriPiLoadTimers *lt) {
     if (pb->n_jobs > 0) {
         TriPiPackItemDesc *descs = (TriPiPackItemDesc *)calloc((size_t)pb->n_jobs, sizeof(TriPiPackItemDesc));
         if (descs) {
@@ -438,10 +444,17 @@ static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
                 descs[i].data_bytes = (uint64_t)j->ne * (uint64_t)j->out_stride;
             }
         }
+        double t_pco0 = now_sec();
         TriPiPackCache *pc = (descs && model_fp && model_fp[0] && out_cache)
                            ? tripi_pack_cache_open(model_fp, "cpu_v1", descs, (uint32_t)pb->n_jobs)
                            : NULL;
+        double pco_ms = (now_sec() - t_pco0) * 1e3;
+        if (lt) lt->pack_cache_open_ms += pco_ms;
         if (pc) {
+            if (lt) {
+                lt->madvise_ms += tripi_pack_cache_madvise_ms(pc);
+                lt->pack_cache_hit = true;
+            }
             for (int i = 0; i < pb->n_jobs; i++) {
                 PackJob *j = &pb->jobs[i];
                 const uint8_t *p = tripi_pack_cache_ptr(pc, (uint32_t)i);
@@ -456,6 +469,7 @@ static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
             return;
         }
 
+        double t_pk0 = now_sec();
         const uint8_t **save_ptrs = descs ? (const uint8_t **)calloc((size_t)pb->n_jobs, sizeof(const uint8_t *)) : NULL;
         bool all_alloc_ok = true;
         for (int i = 0; i < pb->n_jobs; i++) {
@@ -481,6 +495,7 @@ static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
         if (all_alloc_ok && descs && save_ptrs && model_fp && model_fp[0]) {
             (void)tripi_pack_cache_save(model_fp, "cpu_v1", descs, save_ptrs, (uint32_t)pb->n_jobs);
         }
+        if (lt) lt->weight_pack_ms += (now_sec() - t_pk0) * 1e3;
         free(save_ptrs);
         free(descs);
     }
@@ -554,6 +569,7 @@ static float *keep_f32_t_fmt(KeepList *kl, const TriPiGguf *g, const char *fmt, 
 
 static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac) {
     if (!out_t || frac <= 0.0f) return 0;
+    double t_gh0 = now_sec();
     int K = (int)out_t->dims[0];
     int V = (int)out_t->dims[1];
     int gpu_N = (frac >= 0.999f) ? ((V / 256) * 256) : (((int)((double)V * (double)frac) / 256) * 256);
@@ -593,7 +609,10 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
     hdesc[1].out_fmt  = 1; hdesc[1].reserved = 0;
     hdesc[1].data_bytes = (uint64_t)gpu_N * (uint64_t)(K / 32) * sizeof(uint16_t);
 
+    double t_hpco0 = now_sec();
     TriPiPackCache *hpc = eng->model_fp[0] ? tripi_pack_cache_open(eng->model_fp, hkind, hdesc, 2) : NULL;
+    eng->info.load_timers.pack_cache_open_ms += (now_sec() - t_hpco0) * 1e3;
+    if (hpc) eng->info.load_timers.madvise_ms += tripi_pack_cache_madvise_ms(hpc);
     int8_t *wq_alloc = NULL;
     uint16_t *ws_alloc = NULL;
     const int8_t *wq = NULL;
@@ -639,6 +658,7 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
     gh->V      = V;
     gh->active = true;
     eng->info.has_gpu_head = true;
+    eng->info.load_timers.gpu_head_open_ms += (now_sec() - t_gh0) * 1e3;
     return 0;
 }
 
@@ -1338,7 +1358,8 @@ static int load_moe_family(TriPiEngine *eng) {
         L->use_rope = 1;
     }
 #undef MAYBE_ADD_TQ1
-    pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp, &eng->cpu_pack_cache);
+    pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp,
+                            &eng->cpu_pack_cache, &eng->info.load_timers);
     for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
     if (n_tq1_jobs > 0) {
         /* Release raw TQ1_0 page cache pages now that lossless PQ2_0 tensors are active */
@@ -2103,10 +2124,12 @@ static bool discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]) {
 }
 
 static int load_gemma4(TriPiEngine *eng) {
+    double t_nv0 = now_sec();
     if (!discover_gemma4_cache(eng, eng->gemma4_dir)) {
         fprintf(stderr, "tripi_engine: no TNPU0003 Gemma-4 bundle found (pass --npu-cache-dir)\n");
         return -1;
     }
+    eng->info.load_timers.npu_validate_ms += (now_sec() - t_nv0) * 1e3;
     bool allow_split = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
     char gerr[256];
     eng->gemma4_runner = tripi_gemma4_open(eng->gemma4_dir, eng->gguf, eng->cfg.spv_dir,
@@ -2117,6 +2140,9 @@ static int load_gemma4(TriPiEngine *eng) {
     }
     TriPiGemma4Info gi;
     tripi_gemma4_info(eng->gemma4_runner, &gi);
+    eng->info.load_timers.npu_open_ms       += gi.npu_open_s * 1e3;
+    eng->info.load_timers.npu_gm_preload_ms += gi.npu_gm_preload_s * 1e3;
+    eng->gemma4_wbuf_bytes                   = gi.npu_wbuf_bytes;
     eng->HC = 1;
     eng->info.family       = TRIPI_FAMILY_GEMMA4;
     eng->info.nl           = gi.nl;
@@ -2213,6 +2239,7 @@ static bool engine_try_lazy_dense27b_init(TriPiEngine *eng) {
     }
 
     char derr[256];
+    double t_no0 = now_sec();
     TriPiDense27BRunner *dr = tripi_dense27b_open(eng->dense27b_dir, eng->gguf,
                                                   eng->info.nl, eng->info.H, eng->info.FF,
                                                   -1, derr, sizeof(derr));
@@ -2221,6 +2248,12 @@ static bool engine_try_lazy_dense27b_init(TriPiEngine *eng) {
         eng->dense27b_lazy_failed = true;
         eng->dense27b_lazy_pending = false;
         return false;
+    }
+    eng->info.load_timers.npu_open_ms += (now_sec() - t_no0) * 1e3;
+    {
+        TriPiNpuDenseInfo dni;
+        tripi_dense27b_info(dr, &dni);
+        eng->info.load_timers.npu_gm_preload_ms += dni.gm_preload_s * 1e3;
     }
     eng->dense27b_runner = dr;
     eng->plan.mem.npu_wbuf_bytes = eng->npu_needed_wbuf_bytes;
@@ -2247,12 +2280,19 @@ static bool engine_try_lazy_npu_init(TriPiEngine *eng) {
         return false;
     }
 
+    double t_no0 = now_sec();
     TriPiNpuMoe *npu = tripi_npu_moe_open(eng->cfg.npu_cache_dir, eng->cfg.split_e);
     if (!npu || engine_attach_npu_internal(eng, npu, true) != 0) {
         if (npu) tripi_npu_moe_close(npu);
         eng->npu_lazy_failed = true;
         eng->npu_lazy_pending = false;
         return false;
+    }
+    eng->info.load_timers.npu_open_ms += (now_sec() - t_no0) * 1e3;
+    {
+        TriPiNpuMoeInfo mni;
+        tripi_npu_moe_info(npu, &mni);
+        eng->info.load_timers.npu_gm_preload_ms += mni.gm_preload_s * 1e3;
     }
     TriPiNpuMoeStats ns;
     tripi_npu_moe_stats(npu, &ns);
@@ -2289,11 +2329,16 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     tripi_mem_ledger_init(&eng->plan.mem);
 
+    double t_gg0 = now_sec();
     eng->gguf = tripi_gguf_open(eng->cfg.gguf_path);
     if (!eng->gguf) { tripi_engine_destroy(eng); return NULL; }
     (void)tripi_hash_gguf_model(eng->gguf, 0, eng->model_fp);
+    eng->info.load_timers.gguf_open_ms = (now_sec() - t_gg0) * 1e3;
+
+    double t_tk0 = now_sec();
     eng->tok = tripi_tok_from_gguf(eng->gguf);
     if (!eng->tok) { tripi_engine_destroy(eng); return NULL; }
+    eng->info.load_timers.tok_init_ms = (now_sec() - t_tk0) * 1e3;
     eng->pld = tripi_pld_create(3, 12, 2);
 
     const char *arch = tripi_gguf_arch(eng->gguf);
@@ -2421,14 +2466,28 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         tripi_sha256_hex(dig, eng->info.tok_fp);
     }
 
-    /* Estimate active weight bytes read per single M=1 decode token from actual GGUF tensor sizes */
-    {
+    /* Compute logical kernel weight bytes per M=1 pass (I2; distinct from physical DRAM traffic).
+     * For Gemma-4, sum actual packed runtime tier bytes (NPU wbuf + GPU chain + head pack) so
+     * fast/balanced/lossless tiers reflect their true weight footprints rather than the Q8 GGUF.
+     * For non-Gemma models, sum active GGUF tensor bytes and include tied token_embd.weight when
+     * output.weight is absent. */
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        TriPiGemma4Info gi;
+        tripi_gemma4_info(eng->gemma4_runner, &gi);
+        uint64_t g4_b = gi.npu_wbuf_bytes + gi.chain_pack_bytes + gi.head_pack_bytes;
+        eng->est_active_bytes_per_tok = (double)g4_b;
+    } else {
         double act_b = 0.0;
+        bool has_output_w = (tripi_gguf_find_tensor(eng->gguf, "output.weight") != NULL);
         uint64_t nt_all = tripi_gguf_num_tensors(eng->gguf);
         for (uint64_t i = 0; i < nt_all; i++) {
             const TriPiGgufTensor *t = tripi_gguf_tensor_at(eng->gguf, i);
             if (!t || !t->name) continue;
-            if (strstr(t->name, "token_embd.") || strstr(t->name, "per_layer") || strstr(t->name, "nextn.")) continue;
+            if (strstr(t->name, "per_layer") || strstr(t->name, "nextn.")) continue;
+            if (strstr(t->name, "token_embd.")) {
+                if (!has_output_w && strcmp(t->name, "token_embd.weight") == 0) act_b += (double)t->nbytes;
+                continue;
+            }
             if (strstr(t->name, "_exps.") && eng->info.NE > 0 && eng->info.TOPK > 0) {
                 act_b += (double)t->nbytes * ((double)eng->info.TOPK / (double)eng->info.NE);
             } else {
@@ -2446,6 +2505,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     eng->gen_out_buf = (int32_t *)malloc((size_t)eng->gen_out_cap * sizeof(int32_t));
     eng->gen_itl_cap = 512;
     eng->gen_itl_buf = (double *)malloc((size_t)eng->gen_itl_cap * sizeof(double));
+    eng->gen_pass_cap      = 512;
+    eng->gen_pass_ms_buf   = (double *)malloc((size_t)eng->gen_pass_cap * sizeof(double));
+    eng->gen_pass_toks_buf = (double *)malloc((size_t)eng->gen_pass_cap * sizeof(double));
     eng->spec_h0     = (float *)aligned64_alloc((size_t)(eng->HC * eng->info.H) * sizeof(float));
     eng->spec_h1     = (float *)aligned64_alloc((size_t)(eng->HC * eng->info.H) * sizeof(float));
     eng->spec_h2     = (float *)aligned64_alloc((size_t)(eng->HC * eng->info.H) * sizeof(float));
@@ -2453,7 +2515,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     eng->spec_hall   = (float *)aligned64_alloc(17u * (size_t)eng->info.H * sizeof(float));
     eng->gpu_head_rot_buf = (float *)aligned64_alloc(17u * (size_t)eng->info.H * sizeof(float));
     if (!eng->h_buf || !eng->x_raw_buf || !eng->h_nextn_buf || !eng->logits_buf ||
-        !eng->gen_out_buf || !eng->gen_itl_buf || !eng->spec_h0 || !eng->spec_h1 ||
+        !eng->gen_out_buf || !eng->gen_itl_buf || !eng->gen_pass_ms_buf || !eng->gen_pass_toks_buf ||
+        !eng->spec_h0 || !eng->spec_h1 ||
         !eng->spec_h2 || !eng->spec_h3 || !eng->spec_hall || !eng->gpu_head_rot_buf) {
         tripi_engine_destroy(eng);
         return NULL;
@@ -2461,7 +2524,10 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     if (is_dense27b_npu_cand && eng->dense27b_dir[0]) {
         TriPiDenseBundleHeader dhdr;
-        if (tripi_npu_dense_validate_dir(eng->dense27b_dir, &dhdr, NULL, 0) == 0 &&
+        double t_nv0 = now_sec();
+        int vrc = tripi_npu_dense_validate_dir(eng->dense27b_dir, &dhdr, NULL, 0);
+        eng->info.load_timers.npu_validate_ms += (now_sec() - t_nv0) * 1e3;
+        if (vrc == 0 &&
             dhdr.nl == eng->info.nl && dhdr.H == eng->info.H && dhdr.FF == eng->info.FF) {
             eng->plan.npu_available = true;
             snprintf(eng->plan.npu_dir, sizeof(eng->plan.npu_dir), "%s", eng->dense27b_dir);
@@ -2483,8 +2549,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (want_npu) {
         TriPiNpuBundleHeader nhdr;
         char verr[256];
-        if (engine_validate_npu_manifest(eng, eng->cfg.npu_cache_dir) == 0 &&
-            tripi_npu_validate_dir(eng->cfg.npu_cache_dir, &nhdr, verr, sizeof(verr)) == 0) {
+        double t_nv0 = now_sec();
+        int vrc = (engine_validate_npu_manifest(eng, eng->cfg.npu_cache_dir) == 0)
+                ? tripi_npu_validate_dir(eng->cfg.npu_cache_dir, &nhdr, verr, sizeof(verr)) : -1;
+        eng->info.load_timers.npu_validate_ms += (now_sec() - t_nv0) * 1e3;
+        if (vrc == 0) {
             eng->plan.npu_available = true;
             snprintf(eng->plan.npu_dir, sizeof(eng->plan.npu_dir), "%s", eng->cfg.npu_cache_dir);
             eng->npu_needed_wbuf_bytes = (uint64_t)nhdr.nl * nhdr.pack_bytes;
@@ -2505,12 +2574,15 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         int dr_tmax = (eng->info.family == TRIPI_FAMILY_GEMMA4)
                     ? ((eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096)
                     : eng->cfg.tmax;
+        double t_dr0 = now_sec();
         eng->drafter = tripi_drafter_open(eng->cfg.drafter_path, eng->gguf, eng->tok,
                                           eng->cfg.spv_dir, dr_tmax, 1, 1,
                                           eng->cfg.drafter_head_vocab, derr, sizeof(derr));
+        eng->info.load_timers.drafter_open_ms += (now_sec() - t_dr0) * 1e3;
         if (eng->drafter) {
             TriPiDrafterInfo di;
             tripi_drafter_info(eng->drafter, &di);
+            eng->drafter_bytes_per_pass = (double)di.pack_bytes;
             if (eng->info.family == TRIPI_FAMILY_MOE) {
                 tripi_v2_moe_set_aux_layers(di.capture_layers, di.n_aux);
             } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
@@ -2604,6 +2676,8 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     free(eng->logits_buf);
     free(eng->gen_out_buf);
     free(eng->gen_itl_buf);
+    free(eng->gen_pass_ms_buf);
+    free(eng->gen_pass_toks_buf);
     free(eng->spec_h0);
     free(eng->spec_h1);
     free(eng->spec_h2);
@@ -3350,7 +3424,20 @@ typedef struct {
     double             *itl_ms;
     int                 itl_cnt;
     int                 itl_cap;
+    /* Per-decode-pass wall latency (ms) and emitted tokens per pass (I1) */
+    double             *pass_ms;
+    double             *pass_toks;
+    int                 pass_cnt;
+    int                 pass_cap;
 } EmitCtx;
+
+static void record_pass(EmitCtx *ec, double ms, double n_toks) {
+    if (ec && ec->pass_ms && ec->pass_toks && ec->pass_cnt < ec->pass_cap) {
+        ec->pass_ms[ec->pass_cnt]   = ms;
+        ec->pass_toks[ec->pass_cnt] = n_toks;
+        ec->pass_cnt++;
+    }
+}
 
 static int cmp_double_asc(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
@@ -3438,6 +3525,18 @@ int tripi_engine_generate_embeds(
         eng->gen_itl_buf = nb;
         eng->gen_itl_cap = need_cap;
     }
+    if (need_cap > eng->gen_pass_cap) {
+        double *nm = (double *)realloc(eng->gen_pass_ms_buf, (size_t)need_cap * sizeof(double));
+        double *nt = (double *)realloc(eng->gen_pass_toks_buf, (size_t)need_cap * sizeof(double));
+        if (!nm || !nt) {
+            if (nm) eng->gen_pass_ms_buf = nm;
+            if (nt) eng->gen_pass_toks_buf = nt;
+            return -1;
+        }
+        eng->gen_pass_ms_buf   = nm;
+        eng->gen_pass_toks_buf = nt;
+        eng->gen_pass_cap      = need_cap;
+    }
     int32_t *out = eng->gen_out_buf;
     int n_out = 0;
 
@@ -3452,8 +3551,11 @@ int tripi_engine_generate_embeds(
     ec.cb      = cb;
     ec.cb_user = cb_user;
     ec.params  = &gp;
-    ec.itl_cap = need_cap;
-    ec.itl_ms  = eng->gen_itl_buf;
+    ec.itl_cap   = need_cap;
+    ec.itl_ms    = eng->gen_itl_buf;
+    ec.pass_cap  = need_cap;
+    ec.pass_ms   = eng->gen_pass_ms_buf;
+    ec.pass_toks = eng->gen_pass_toks_buf;
 
     eng->run_npu_fallbacks       = 0;
     eng->run_gpu_head_dispatches = 0;
@@ -3743,6 +3845,7 @@ int tripi_engine_generate_embeds(
         if (!aux_ver) { gen_rc = -1; }
 
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int rem = gp.max_new - n_out;
             int max_vd = eng->info.tmax - pos - 1;
             if (max_vd > eff_k) max_vd = eff_k;
@@ -3755,6 +3858,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
+                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
@@ -3812,6 +3916,7 @@ int tripi_engine_generate_embeds(
             st.mtp_accepted += (a_commit - 1);
             st.passes++;
 
+            int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
                 out[n_out++] = toks[j];
@@ -3826,6 +3931,7 @@ int tripi_engine_generate_embeds(
                 cur = toks[a_commit - 1];
                 if (hit_stop) term = true;
             }
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
@@ -3846,6 +3952,7 @@ int tripi_engine_generate_embeds(
         int mtp_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int rem = gp.max_new - n_out;
             int max_vd = eng->info.tmax - pos - 1;
             if (max_vd > 15) max_vd = 15;
@@ -3855,6 +3962,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
+                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
@@ -3943,6 +4051,7 @@ int tripi_engine_generate_embeds(
             else                   st.mtp_accepted    += acc_now;
             st.passes++;
 
+            int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
                 out[n_out++] = toks[j];
@@ -3957,6 +4066,7 @@ int tripi_engine_generate_embeds(
                 cur = toks[a_commit - 1];
                 if (hit_stop) term = true;
             }
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
@@ -3975,6 +4085,7 @@ int tripi_engine_generate_embeds(
         int mtp_pos = pos - 1;
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int rem = gp.max_new - n_out;
             int max_vd = eng->info.tmax - pos - 1;
             if (max_vd > 15) max_vd = 15;
@@ -3987,6 +4098,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
+                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
@@ -4071,6 +4183,7 @@ int tripi_engine_generate_embeds(
             else                   st.mtp_accepted    += acc_now;
             st.passes++;
 
+            int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
                 out[n_out++] = toks[j];
@@ -4085,6 +4198,7 @@ int tripi_engine_generate_embeds(
                 cur = toks[a_commit - 1];
                 if (hit_stop) term = true;
             }
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             memcpy(h_cur, h_all + (size_t)(a_commit - 1) * (size_t)H, (size_t)H * sizeof(float));
             pos += a_commit;
             mtp_pos += a_commit;
@@ -4108,6 +4222,7 @@ int tripi_engine_generate_embeds(
         int e3_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int rem = gp.max_new - n_out;
             int max_vd = eng->info.tmax - pos - 1;
             if (max_vd > 15) max_vd = 15;
@@ -4120,6 +4235,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
+                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
@@ -4178,6 +4294,7 @@ int tripi_engine_generate_embeds(
             else                   st.mtp_accepted    += acc_now;
             st.passes++;
 
+            int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a && n_out < gp.max_new; j++) {
                 out[n_out++] = toks[j];
@@ -4188,6 +4305,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = bonus;
                 if (emit_token(&ec, eng->tok, bonus)) term = true;
             }
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             cur = bonus;
             pos += a;
             if (term) {
@@ -4205,6 +4323,7 @@ int tripi_engine_generate_embeds(
         double ema_plain_ms = 0.0;
         double ema_spec_tok_ms = 0.0;
         while (n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int rem = gp.max_new - n_out;
             int max_d = eng->info.tmax - pos - 1;
             if (max_d > eff_k) max_d = eff_k;
@@ -4229,6 +4348,7 @@ int tripi_engine_generate_embeds(
                 out[n_out++] = cur;
                 pos++;
                 st.passes++;
+                record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                     break;
@@ -4301,6 +4421,7 @@ int tripi_engine_generate_embeds(
             else if (pld_src == 2) st.pld_l2_accepted += (a_commit - 1);
             st.passes++;
 
+            int n_before = n_out;
             bool term = false;
             for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
                 out[n_out++] = toks[j];
@@ -4315,6 +4436,7 @@ int tripi_engine_generate_embeds(
                 cur = toks[a_commit - 1];
                 if (hit_stop) term = true;
             }
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             pos += a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
@@ -4324,6 +4446,7 @@ int tripi_engine_generate_embeds(
     } else if (!stopped) {
         /* Standard M=1 autoregressive loop: skip redundant argmax head when stochastic sampling */
         while (n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = now_sec();
             int32_t nt = -1;
             if (greedy) {
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
@@ -4338,6 +4461,7 @@ int tripi_engine_generate_embeds(
             out[n_out++] = cur;
             pos++;
             st.passes++;
+            record_pass(&ec, (now_sec() - t_pass0) * 1e3, 1.0);
             if (emit_token(&ec, eng->tok, cur)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
@@ -4363,9 +4487,14 @@ int tripi_engine_generate_embeds(
     st.npu_fallback_layers      = eng->run_npu_fallbacks;
     st.gpu_head_dispatches      = eng->run_gpu_head_dispatches;
     st.npu_exposed_wait_s       = eng->run_npu_exposed_wait_s;
-    st.est_active_bytes_per_tok = (st.toks_per_pass > 1.0)
-                                ? (eng->est_active_bytes_per_tok / st.toks_per_pass)
-                                : eng->est_active_bytes_per_tok;
+    {
+        double pass_b = eng->est_active_bytes_per_tok;
+        if (use_drafter) pass_b += eng->drafter_bytes_per_pass;
+        st.logical_bytes_per_pass = pass_b;
+        st.logical_bytes_per_tok  = (st.toks_per_pass > 1e-9)
+                                  ? (pass_b / st.toks_per_pass) : pass_b;
+        st.est_active_bytes_per_tok = st.logical_bytes_per_tok;
+    }
     if (eng->npu_runner) {
         TriPiNpuMoeStats npu_st1;
         tripi_npu_moe_stats(eng->npu_runner, &npu_st1);
@@ -4391,6 +4520,7 @@ int tripi_engine_generate_embeds(
         st.npu_jobs_completed  = g4_st1.npu_jobs_completed  - g4_st0.npu_jobs_completed;
         st.npu_exec_s          = g4_st1.npu_exec_s          - g4_st0.npu_exec_s;
         st.gpu_head_dispatches = g4_st1.gpu_head_dispatches - g4_st0.gpu_head_dispatches;
+        st.npu_wbuf_bytes      = eng->gemma4_wbuf_bytes;
     }
     if (ec.itl_ms && ec.itl_cnt > 0) {
         qsort(ec.itl_ms, (size_t)ec.itl_cnt, sizeof(double), cmp_double_asc);
@@ -4400,6 +4530,20 @@ int tripi_engine_generate_embeds(
         st.itl_p50_ms = ec.itl_ms[i50];
         st.itl_p95_ms = ec.itl_ms[i95];
         st.itl_p99_ms = ec.itl_ms[i99];
+    }
+    if (ec.pass_ms && ec.pass_cnt > 0) {
+        double psum = 0.0;
+        for (int i = 0; i < ec.pass_cnt; i++) psum += ec.pass_ms[i];
+        st.pass_mean_ms = psum / (double)ec.pass_cnt;
+        qsort(ec.pass_ms, (size_t)ec.pass_cnt, sizeof(double), cmp_double_asc);
+        qsort(ec.pass_toks, (size_t)ec.pass_cnt, sizeof(double), cmp_double_asc);
+        int i50 = (int)((ec.pass_cnt - 1) * 0.50);
+        int i95 = (int)((ec.pass_cnt - 1) * 0.95);
+        int i99 = (int)((ec.pass_cnt - 1) * 0.99);
+        st.pass_p50_ms   = ec.pass_ms[i50];
+        st.pass_p95_ms   = ec.pass_ms[i95];
+        st.pass_p99_ms   = ec.pass_ms[i99];
+        st.pass_toks_p50 = ec.pass_toks[i50];
     }
 
     if (out_stats) *out_stats = st;

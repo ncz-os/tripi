@@ -38,6 +38,7 @@ typedef struct {
     int32_t          sample_from_anchor;
     bool             used_mmap_cache;
     bool             can_tree_verify;
+    uint64_t         pack_bytes;
     double           load_s;
 } TriPiDrafterInfo;
 

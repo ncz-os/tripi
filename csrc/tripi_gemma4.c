@@ -1278,6 +1278,9 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
     r->info.tmax_rope        = r->npu_info.tmax_rope;
     r->info.n_aux_layers     = r->npu_info.n_aux_layers;
     r->info.is_split         = (r->npu_info.is_split != 0);
+    r->info.npu_wbuf_bytes   = r->npu_info.wbuf_bytes;
+    r->info.npu_open_s       = r->npu_info.load_s;
+    r->info.npu_gm_preload_s = r->npu_info.gm_preload_s;
     for (int i = 0; i < 8; i++) r->info.aux_layers[i] = r->npu_info.aux_layers[i];
     r->info.kv_payload_bytes =
         12ULL * 2ULL * (uint64_t)r->info.local_kv_ring  * G4_NKV * 256ULL * 2ULL +
