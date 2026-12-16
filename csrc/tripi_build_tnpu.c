@@ -8,10 +8,12 @@
 #define _GNU_SOURCE
 
 #include "tripi_g4_kernels.h"
+#include "tripi_gguf.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_npu.h"
 #include "tripi_v3_asm.h"
+#include "tripi_version.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -604,33 +606,102 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     free(mbuf);
     if (!root) { fprintf(stderr, "tripi-build-tnpu: failed to parse %s\n", meta_path); return -1; }
 
-    int nl           = (int)tripi_json_get_i64(root, "nl", 0);
-    int H            = (int)tripi_json_get_i64(root, "H", 0);
-    int FF           = (int)tripi_json_get_i64(root, "FF", 0);
-    int ff_npu       = (int)tripi_json_get_i64(root, "ff_npu", 0);
-    int attn_npu     = (int)tripi_json_get_i64(root, "attn_npu", 0);
-    int wo_npu       = (int)tripi_json_get_i64(root, "wo_npu", 0);
-    int wo_k         = (int)tripi_json_get_i64(root, "wo_k", 0);
-    int ng_gu        = (int)tripi_json_get_i64(root, "ng_gu", 0);
-    int ng_dn        = (int)tripi_json_get_i64(root, "ng_dn", 0);
-    int ng_ap        = (int)tripi_json_get_i64(root, "ng_ap", 0);
-    int ng_wo        = (int)tripi_json_get_i64(root, "ng_wo", 0);
-    uint64_t S_gu    = (uint64_t)tripi_json_get_i64(root, "S_gu", 0);
-    uint64_t S_dn    = (uint64_t)tripi_json_get_i64(root, "S_dn", 0);
-    uint64_t S_ap    = (uint64_t)tripi_json_get_i64(root, "S_ap", 0);
-    uint64_t S_wo    = (uint64_t)tripi_json_get_i64(root, "S_wo", 0);
-    bool down_had    = tripi_json_get_bool(root, "down_hadamard", false);
-    int had_bs       = (int)tripi_json_get_i64(root, "hadamard_bs", 0);
-    const char *fstr = tripi_json_get_str(root, "fmt", "q4t");
-    bool is_tern     = (strcmp(fstr, "tern") == 0);
-    char fstr_copy[16];
+    int64_t nl64       = tripi_json_get_i64(root, "nl", 0);
+    int64_t H64        = tripi_json_get_i64(root, "H", 0);
+    int64_t FF64       = tripi_json_get_i64(root, "FF", 0);
+    int64_t ff_npu64   = tripi_json_get_i64(root, "ff_npu", 0);
+    int64_t attn_npu64 = tripi_json_get_i64(root, "attn_npu", 0);
+    int64_t wo_npu64   = tripi_json_get_i64(root, "wo_npu", 0);
+    int64_t wo_k64     = tripi_json_get_i64(root, "wo_k", 0);
+    int64_t ng_gu64    = tripi_json_get_i64(root, "ng_gu", 0);
+    int64_t ng_dn64    = tripi_json_get_i64(root, "ng_dn", 0);
+    int64_t ng_ap64    = tripi_json_get_i64(root, "ng_ap", 0);
+    int64_t ng_wo64    = tripi_json_get_i64(root, "ng_wo", 0);
+    int64_t S_gu64     = tripi_json_get_i64(root, "S_gu", 0);
+    int64_t S_dn64     = tripi_json_get_i64(root, "S_dn", 0);
+    int64_t S_ap64     = tripi_json_get_i64(root, "S_ap", 0);
+    int64_t S_wo64     = tripi_json_get_i64(root, "S_wo", 0);
+    bool down_had      = tripi_json_get_bool(root, "down_hadamard", false);
+    int64_t had_bs64   = tripi_json_get_i64(root, "hadamard_bs", 0);
+    const char *fstr   = tripi_json_get_str(root, "fmt", "q4t");
+    const char *tstr   = tripi_json_get_str(root, "tscale", "f16");
+    bool is_tern       = (strcmp(fstr, "tern") == 0);
+    bool is_q4t        = (strcmp(fstr, "q4t") == 0);
+    bool is_f16_sc     = (strcmp(tstr, "f16") == 0);
+    char fstr_copy[16], tstr_copy[16];
     snprintf(fstr_copy, sizeof(fstr_copy), "%s", fstr);
+    snprintf(tstr_copy, sizeof(tstr_copy), "%s", tstr);
     TriPiV3GemmFmt gfmt = is_tern ? TRIPI_V3_GEMM_TERN : TRIPI_V3_GEMM_Q4T;
     tripi_json_free(root);
     fstr = fstr_copy;
 
-    if (nl <= 0 || H <= 0 || ff_npu <= 0 || S_gu == 0 || S_dn == 0) {
-        fprintf(stderr, "tripi-build-tnpu: invalid meta.json in %s\n", cache_dir);
+    if (!is_tern && !is_q4t) {
+        fprintf(stderr, "tripi-build-tnpu: unsupported Dense-27B fmt='%s' in %s/meta.json (expected 'q4t' or 'tern')\n",
+                fstr, cache_dir);
+        return -1;
+    }
+    if (!is_f16_sc) {
+        fprintf(stderr, "tripi-build-tnpu: Dense-27B TNPU0002 VLIW kernels require tscale=f16 (meta.json has tscale='%s'); "
+                        "repack with --tscale f16 (the default)\n", tstr_copy);
+        return -1;
+    }
+    if (nl64 <= 0 || nl64 > 1024 ||
+        H64 <= 0 || H64 > 1048576 || (H64 % 128) != 0 ||
+        FF64 <= 0 || FF64 > 1048576 || ff_npu64 <= 0 || ff_npu64 > FF64 || (ff_npu64 % 128) != 0 ||
+        S_gu64 <= 0 || S_dn64 <= 0 || S_ap64 < 0 || S_wo64 < 0 ||
+        ng_gu64 < 0 || ng_gu64 > 65536 || ng_dn64 < 0 || ng_dn64 > 65536 ||
+        ng_ap64 < 0 || ng_ap64 > 65536 || ng_wo64 < 0 || ng_wo64 > 65536 ||
+        (attn_npu64 < 0 || (attn_npu64 > 0 && (attn_npu64 < 6144 || attn_npu64 > 1048576 || (attn_npu64 % 48) != 0))) ||
+        (wo_k64 < 0 || wo_k64 > 1048576) ||
+        (wo_npu64 < 0 || (wo_npu64 > 0 && (wo_npu64 > H64 || (wo_npu64 % 48) != 0 || wo_k64 <= 0 || (wo_k64 % 128) != 0))) ||
+        (had_bs64 < 0 || had_bs64 > 65536) ||
+        (down_had && (had_bs64 != 1024 || (ff_npu64 % 1024) != 0))) {
+        fprintf(stderr, "tripi-build-tnpu: invalid meta.json in %s (nl=%lld H=%lld FF=%lld ff_npu=%lld attn_npu=%lld wo_npu=%lld wo_k=%lld had=%d bs=%lld)\n",
+                cache_dir, (long long)nl64, (long long)H64, (long long)FF64, (long long)ff_npu64,
+                (long long)attn_npu64, (long long)wo_npu64, (long long)wo_k64, down_had ? 1 : 0, (long long)had_bs64);
+        return -1;
+    }
+    int nl       = (int)nl64;
+    int H        = (int)H64;
+    int FF       = (int)FF64;
+    int ff_npu   = (int)ff_npu64;
+    int attn_npu = (int)attn_npu64;
+    int wo_npu   = (int)wo_npu64;
+    int wo_k     = (wo_npu > 0) ? (int)wo_k64 : 0;
+    int had_bs   = down_had ? (int)had_bs64 : 0;
+    int ng_gu    = (int)ng_gu64;
+    int ng_dn    = (int)ng_dn64;
+    int ng_ap    = (int)ng_ap64;
+    int ng_wo    = (int)ng_wo64;
+    uint64_t S_gu = (uint64_t)S_gu64;
+    uint64_t S_dn = (uint64_t)S_dn64;
+    uint64_t S_ap = (uint64_t)S_ap64;
+    uint64_t S_wo = (uint64_t)S_wo64;
+    int exp_ng_gu = (ff_npu + 47) / 48;
+    int exp_ng_dn = (H + 47) / 48;
+    int exp_ng_ap = (attn_npu > 0) ? ((attn_npu + 47) / 48) : 0;
+    int exp_ng_wo = (wo_npu > 0)   ? ((wo_npu + 47) / 48)   : 0;
+    if (ng_gu != exp_ng_gu || ng_dn != exp_ng_dn || ng_ap != exp_ng_ap || ng_wo != exp_ng_wo) {
+        fprintf(stderr,
+                "tripi-build-tnpu: Dense-27B group count mismatch in %s/meta.json "
+                "(ng_gu=%d/%d ng_dn=%d/%d ng_ap=%d/%d ng_wo=%d/%d)\n",
+                cache_dir, ng_gu, exp_ng_gu, ng_dn, exp_ng_dn, ng_ap, exp_ng_ap, ng_wo, exp_ng_wo);
+        return -1;
+    }
+    uint64_t exp_S_gu = (uint64_t)exp_ng_gu * (uint64_t)tripi_v3_gemm_b_group_bytes(gfmt, 32, 3, H / 128);
+    uint64_t exp_S_dn = (uint64_t)exp_ng_dn * (uint64_t)tripi_v3_gemm_b_group_bytes(gfmt, 32, 3, ff_npu / 128);
+    uint64_t exp_S_ap = (attn_npu > 0) ? ((uint64_t)exp_ng_ap * (uint64_t)tripi_v3_gemm_b_group_bytes(gfmt, 32, 3, H / 128)) : 0ULL;
+    uint64_t exp_S_wo = (wo_npu > 0)   ? ((uint64_t)exp_ng_wo * (uint64_t)tripi_v3_gemm_b_group_bytes(gfmt, 32, 3, wo_k / 128)) : 0ULL;
+    if (S_gu != exp_S_gu || S_dn != exp_S_dn ||
+        (attn_npu > 0 && S_ap != exp_S_ap) || (wo_npu > 0 && S_wo != exp_S_wo)) {
+        fprintf(stderr,
+                "tripi-build-tnpu: Dense-27B stream byte mismatch in %s/meta.json for fmt=%s tscale=%s "
+                "(S_gu=%llu/%llu S_dn=%llu/%llu S_ap=%llu/%llu S_wo=%llu/%llu)\n",
+                cache_dir, fstr, tstr_copy,
+                (unsigned long long)S_gu, (unsigned long long)exp_S_gu,
+                (unsigned long long)S_dn, (unsigned long long)exp_S_dn,
+                (unsigned long long)S_ap, (unsigned long long)exp_S_ap,
+                (unsigned long long)S_wo, (unsigned long long)exp_S_wo);
         return -1;
     }
 
@@ -1642,7 +1713,44 @@ static int g4_emit_layer_ops(
     return 0;
 }
 
-static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_geoms,
+static int g4_append_gguf_vec(const TriPiGguf *g, const char *name, size_t want_n,
+                              uint8_t **slab, size_t *len, size_t *cap, uint32_t *out_off) {
+    size_t got_n = 0;
+    float *v = tripi_gguf_alloc_f32(g, name, &got_n);
+    if (!v || got_n != want_n) {
+        fprintf(stderr, "tripi-build-tnpu: missing or wrong-size GGUF tensor '%s' (got %zu, want %zu)\n",
+                name, got_n, want_n);
+        free(v);
+        return -1;
+    }
+    int rc = g4_append_vec(slab, len, cap, (const uint8_t *)v, want_n * sizeof(float), out_off);
+    free(v);
+    return rc;
+}
+
+static int g4_append_gguf_vec_plus_scalar(const TriPiGguf *g, const char *name, size_t want_n,
+                                          float tail_scalar, uint8_t **slab, size_t *len, size_t *cap,
+                                          uint32_t *out_off) {
+    size_t got_n = 0;
+    float *v = tripi_gguf_alloc_f32(g, name, &got_n);
+    if (!v || got_n != want_n) {
+        fprintf(stderr, "tripi-build-tnpu: missing or wrong-size GGUF tensor '%s' (got %zu, want %zu)\n",
+                name, got_n, want_n);
+        free(v);
+        return -1;
+    }
+    float *tmp = (float *)malloc((want_n + 1u) * sizeof(float));
+    if (!tmp) { free(v); return -1; }
+    memcpy(tmp, v, want_n * sizeof(float));
+    tmp[want_n] = tail_scalar;
+    free(v);
+    int rc = g4_append_vec(slab, len, cap, (const uint8_t *)tmp, (want_n + 1u) * sizeof(float), out_off);
+    free(tmp);
+    return rc;
+}
+
+static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
+                             const int *geom_list, int n_geoms,
                              const int *aux_list, int n_aux, bool use_gm, bool split_mode) {
     char jp[1024];
     snprintf(jp, sizeof(jp), "%s/gemma4.json", cache_dir);
@@ -1658,12 +1766,27 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
         tripi_json_free(root);
         return -1;
     }
+    if (n_aux < 0 || n_aux > 8) {
+        fprintf(stderr, "tripi-build-tnpu: invalid --aux count %d (expected 0..8)\n", n_aux);
+        tripi_json_free(root);
+        return -1;
+    }
+    for (int ai = 0; ai < n_aux; ai++) {
+        if (aux_list[ai] < 0 || aux_list[ai] >= NL) {
+            fprintf(stderr, "tripi-build-tnpu: --aux layer index %d out of range [0..%d)\n", aux_list[ai], NL);
+            tripi_json_free(root);
+            return -1;
+        }
+    }
 
     const TriPiJson *fmts_obj   = tripi_json_get(root, "fmts");
     const TriPiJson *layers_obj = fmts_obj ? tripi_json_get(fmts_obj, "layers") : NULL;
     const char *def_fmt_s  = fmts_obj ? tripi_json_get_str(fmts_obj, "default", "q8") : "q8";
     const char *head_fmt_s = fmts_obj ? tripi_json_get_str(fmts_obj, "head", def_fmt_s) : "q8";
     const char *ple_fmt_s  = fmts_obj ? tripi_json_get_str(fmts_obj, "ple", "q8") : "q8";
+    const char *gguf_json  = tripi_json_get_str(root, "gguf", NULL);
+    if (!gguf_json || !gguf_json[0]) gguf_json = tripi_json_get_str(root, "embed_gguf", NULL);
+    const char *want_fp    = tripi_json_get_str(root, "model_fingerprint", NULL);
 
     TriPiV3GemmFmt head_fmt, ple_fmt;
     int head_ks = 8, ple_ks = 8;
@@ -1676,14 +1799,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
 
     char err[256];
     err[0] = '\0';
-    if (tripi_v3_self_test(err, sizeof(err)) != 0) {
-        fprintf(stderr, "tripi-build-tnpu: toolchain self-test failed: %s\n", err);
-        tripi_json_free(root);
-        return -1;
-    }
-
-    TriPiV3Bundle *b = tripi_v3_bundle_create(use_gm, err, sizeof(err));
-    if (!b) { fprintf(stderr, "tripi-build-tnpu: bundle_create failed: %s\n", err); tripi_json_free(root); return -1; }
+    TriPiV3Bundle *b = NULL;
 
     int max_m = 12;
     for (int gi = 0; gi < n_geoms; gi++) {
@@ -1703,12 +1819,85 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
     G4StepList step_list;
     memset(&step_list, 0, sizeof(step_list));
 
-    /* Load outside_small.npz & head_q8.npz */
+    /* Initialize ALL cleanup-referenced pointers before the first possible goto fail_g4 */
+    TriPiGguf *g_src = NULL;
     uint8_t *small_slab = NULL;
     size_t small_len = 0, small_cap = 0;
+
+    /* Load small 1D FP32 norm/scale vectors:
+     * Priority: (1) explicit -m <model.gguf>, (2) source GGUF recorded in gemma4.json when readable,
+     * (3) legacy outside_small.npz / head_q8.npz / L{l}_small.npz only if GGUF is absent/unreadable. */
+    bool use_gguf_small = false;
+    const char *gpath = NULL;
+    if (gguf_override && gguf_override[0]) {
+        use_gguf_small = true;
+        gpath = gguf_override;
+    } else if (gguf_json && gguf_json[0]) {
+        struct stat st_g;
+        if (stat(gguf_json, &st_g) == 0 && S_ISREG(st_g.st_mode)) {
+            use_gguf_small = true;
+            gpath = gguf_json;
+        }
+    }
+    if (!use_gguf_small) {
+        char zp_chk[1024];
+        struct stat st_chk;
+        snprintf(zp_chk, sizeof(zp_chk), "%s/outside_small.npz", cache_dir);
+        if (stat(zp_chk, &st_chk) != 0) {
+            /* Neither readable GGUF nor legacy .npz: report exact missing GGUF path */
+            use_gguf_small = true;
+            gpath = gguf_json;
+        }
+    }
+    if (use_gguf_small) {
+        if (!gpath || !gpath[0]) {
+            fprintf(stderr, "tripi-build-tnpu: missing outside_small.npz and no 'gguf' path in %s "
+                            "(pass -m <model.gguf>)\n", jp);
+            goto fail_g4;
+        }
+        g_src = tripi_gguf_open(gpath);
+        if (!g_src) {
+            fprintf(stderr, "tripi-build-tnpu: failed to open Gemma-4 GGUF '%s' for norm vectors "
+                            "(pass -m <model.gguf> if moved)\n", gpath);
+            goto fail_g4;
+        }
+        if (want_fp && want_fp[0]) {
+            char cur_fp[TRIPI_SHA256_HEX];
+            if (tripi_hash_gguf_model(g_src, 0, cur_fp) != 0 || strcmp(cur_fp, want_fp) != 0) {
+                fprintf(stderr, "tripi-build-tnpu: GGUF model_fingerprint mismatch for '%s' vs %s\n",
+                        gpath, jp);
+                goto fail_g4;
+            }
+        }
+        fprintf(stderr, "[tripi-build-tnpu:gemma4] reading small norm/scale vectors directly from GGUF: %s\n", gpath);
+    }
+
     uint32_t off_out_norm = 0, off_ple_norm = 0;
     int ng_ple = 0, ple_k = 0, ng_head = 0, head_k = 0;
-    {
+    if (use_gguf_small) {
+        const TriPiGgufTensor *t_ple  = tripi_gguf_find_tensor(g_src, "per_layer_model_proj.weight");
+        const TriPiGgufTensor *t_emb  = tripi_gguf_find_tensor(g_src, "token_embd.weight");
+        if (!t_ple || t_ple->ndims != 2 || (int)t_ple->dims[0] != H || (int)t_ple->dims[1] != NL * PLE ||
+            !t_emb || t_emb->ndims != 2 || (int)t_emb->dims[0] != H || (int)t_emb->dims[1] <= 0) {
+            fprintf(stderr, "tripi-build-tnpu: Gemma-4 GGUF missing or mismatched per_layer_model_proj/token_embd\n");
+            goto fail_g4;
+        }
+        if ((int)t_emb->dims[1] != vocab) {
+            fprintf(stderr, "tripi-build-tnpu: Gemma-4 GGUF vocab (%llu) != gemma4.json vocab (%d)\n",
+                    (unsigned long long)t_emb->dims[1], vocab);
+            goto fail_g4;
+        }
+        if (g4_append_gguf_vec(g_src, "output_norm.weight", (size_t)H,
+                               &small_slab, &small_len, &small_cap, &off_out_norm) != 0 ||
+            g4_append_gguf_vec(g_src, "per_layer_proj_norm.weight", (size_t)PLE,
+                               &small_slab, &small_len, &small_cap, &off_ple_norm) != 0) {
+            goto fail_g4;
+        }
+        ng_ple  = ((int)t_ple->dims[1] + 47) / 48;
+        ple_k   = (int)t_ple->dims[0];
+        ng_head = (vocab + 47) / 48;
+        head_k  = (int)t_emb->dims[0];
+    } else {
         char zp[1024]; size_t zsz = 0;
         snprintf(zp, sizeof(zp), "%s/outside_small.npz", cache_dir);
         uint8_t *zbuf = read_entire_file(zp, &zsz);
@@ -1743,9 +1932,35 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
         free(zbuf);
     }
 
-    /* Register external weight files for PLE & HEAD (zero-CMA WBUF+SLOT) */
+    /* Validate & register external weight files for PLE & HEAD (zero-CMA WBUF+SLOT) */
     uint64_t ple_wbytes  = (uint64_t)ng_ple  * (uint64_t)tripi_v3_gemm_b_group_bytes(ple_fmt,  ple_ks,  3, ple_k  / (4 * ple_ks));
     uint64_t head_wbytes = (uint64_t)ng_head * (uint64_t)tripi_v3_gemm_b_group_bytes(head_fmt, head_ks, 3, head_k / (4 * head_ks));
+    {
+        char fp_chk[1024];
+        struct stat st_chk;
+        snprintf(fp_chk, sizeof(fp_chk), "%s/ple_proj_q8.bin", cache_dir);
+        if (stat(fp_chk, &st_chk) != 0 || (uint64_t)st_chk.st_size != ple_wbytes) {
+            fprintf(stderr, "tripi-build-tnpu: size mismatch %s (got %lld, want %llu for %s ng=%d K=%d)\n",
+                    fp_chk, (stat(fp_chk, &st_chk) == 0 ? (long long)st_chk.st_size : -1LL),
+                    (unsigned long long)ple_wbytes, ple_fmt_s, ng_ple, ple_k);
+            goto fail_g4;
+        }
+        snprintf(fp_chk, sizeof(fp_chk), "%s/head_q8.bin", cache_dir);
+        if (stat(fp_chk, &st_chk) != 0 || (uint64_t)st_chk.st_size != head_wbytes) {
+            fprintf(stderr, "tripi-build-tnpu: size mismatch %s (got %lld, want %llu for %s ng=%d K=%d; "
+                            "ensure tripi-pack-npu was run without --no-head)\n",
+                    fp_chk, (stat(fp_chk, &st_chk) == 0 ? (long long)st_chk.st_size : -1LL),
+                    (unsigned long long)head_wbytes, head_fmt_s, ng_head, head_k);
+            goto fail_g4;
+        }
+    }
+    if (tripi_v3_self_test(err, sizeof(err)) != 0) {
+        fprintf(stderr, "tripi-build-tnpu: toolchain self-test failed: %s\n", err);
+        goto fail_g4;
+    }
+    b = tripi_v3_bundle_create(use_gm, err, sizeof(err));
+    if (!b) { fprintf(stderr, "tripi-build-tnpu: bundle_create failed: %s\n", err); goto fail_g4; }
+
     int32_t bid_w_ple  = tripi_v3_bundle_add_ext_buf(b, ple_wbytes,  TRIPI_V3_MM_STATIC, "ple_proj_q8.bin");
     int32_t bid_w_head = tripi_v3_bundle_add_ext_buf(b, head_wbytes, TRIPI_V3_MM_STATIC, "head_q8.bin");
     if (bid_w_ple < 0 || bid_w_head < 0) goto fail_g4;
@@ -1754,7 +1969,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
     fmt_used[ple_fmt]  = true;
     fmt_used[head_fmt] = true;
 
-    /* Parse all 35 layers from L{l}_small.npz and register external weight buffers */
+    /* Parse all 35 layers from GGUF (or legacy L{l}_small.npz) and register external weight buffers */
     G4LayerInfo layers[35];
     memset(layers, 0, sizeof(layers));
     for (int l = 0; l < NL; l++) {
@@ -1765,44 +1980,88 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
         ly->ff     = (l < 15) ? 6144 : 12288;
         ly->kv_src = ly->own ? l : (ly->swa ? 13 : 14);
 
-        char zp[1024]; size_t zsz = 0;
-        snprintf(zp, sizeof(zp), "%s/L%d_small.npz", cache_dir, l);
-        uint8_t *zbuf = read_entire_file(zp, &zsz);
-        if (!zbuf) { fprintf(stderr, "tripi-build-tnpu: missing %s\n", zp); goto fail_g4; }
-        const uint8_t *d = NULL; size_t dl = 0;
-        if (npz_find_array(zbuf, zsz, "w_in", &d, &dl) != 0 || dl != (size_t)H * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_w_in) != 0 ||
-            npz_find_array(zbuf, zsz, "w_ffn", &d, &dl) != 0 || dl != (size_t)H * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_w_ffn) != 0 ||
-            npz_find_array(zbuf, zsz, "qnw", &d, &dl) != 0 || dl != (size_t)ly->hd * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_qnw) != 0 ||
-            npz_find_array(zbuf, zsz, "wv_attn", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_attn) != 0 ||
-            npz_find_array(zbuf, zsz, "wv_ffw", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_ffw) != 0 ||
-            npz_find_array(zbuf, zsz, "wv_ple", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
-            g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_ple) != 0) {
-            fprintf(stderr, "tripi-build-tnpu: missing small vectors in L%d_small.npz\n", l);
-            free(zbuf); goto fail_g4;
-        }
-        if (ly->own) {
-            if (npz_find_array(zbuf, zsz, "knw", &d, &dl) != 0 || dl != (size_t)ly->hd * 4u ||
-                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_knw) != 0) {
-                fprintf(stderr, "tripi-build-tnpu: missing knw in L%d_small.npz\n", l);
+        if (use_gguf_small) {
+            char tname[96];
+            snprintf(tname, sizeof(tname), "blk.%d.attn_norm.weight", l);
+            if (g4_append_gguf_vec(g_src, tname, (size_t)H, &small_slab, &small_len, &small_cap, &ly->off_w_in) != 0) goto fail_g4;
+            snprintf(tname, sizeof(tname), "blk.%d.ffn_norm.weight", l);
+            if (g4_append_gguf_vec(g_src, tname, (size_t)H, &small_slab, &small_len, &small_cap, &ly->off_w_ffn) != 0) goto fail_g4;
+            snprintf(tname, sizeof(tname), "blk.%d.attn_q_norm.weight", l);
+            if (g4_append_gguf_vec(g_src, tname, (size_t)ly->hd, &small_slab, &small_len, &small_cap, &ly->off_qnw) != 0) goto fail_g4;
+            snprintf(tname, sizeof(tname), "blk.%d.post_attention_norm.weight", l);
+            if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, 1.0f, &small_slab, &small_len, &small_cap, &ly->off_wv_attn) != 0) goto fail_g4;
+            snprintf(tname, sizeof(tname), "blk.%d.post_ffw_norm.weight", l);
+            if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, 1.0f, &small_slab, &small_len, &small_cap, &ly->off_wv_ffw) != 0) goto fail_g4;
+
+            float layer_sc = 1.0f;
+            snprintf(tname, sizeof(tname), "blk.%d.layer_output_scale.weight", l);
+            if (tripi_gguf_find_tensor(g_src, tname)) {
+                size_t lsn = 0;
+                float *lsv = tripi_gguf_alloc_f32(g_src, tname, &lsn);
+                if (!lsv || lsn != 1u) {
+                    fprintf(stderr, "tripi-build-tnpu: invalid %s element count (%zu != 1)\n", tname, lsn);
+                    free(lsv);
+                    goto fail_g4;
+                }
+                layer_sc = lsv[0];
+                free(lsv);
+            }
+            snprintf(tname, sizeof(tname), "blk.%d.post_norm.weight", l);
+            if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, layer_sc, &small_slab, &small_len, &small_cap, &ly->off_wv_ple) != 0) goto fail_g4;
+
+            if (ly->own) {
+                snprintf(tname, sizeof(tname), "blk.%d.attn_k_norm.weight", l);
+                if (g4_append_gguf_vec(g_src, tname, (size_t)ly->hd, &small_slab, &small_len, &small_cap, &ly->off_knw) != 0) goto fail_g4;
+                const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(g_src, "blk.%d.attn_q.weight", l);
+                if (!tq || tq->ndims != 2 || (int)tq->dims[0] != H || (int)tq->dims[1] != NH * ly->hd) {
+                    fprintf(stderr, "tripi-build-tnpu: missing or invalid blk.%d.attn_q.weight shape in GGUF\n", l);
+                    goto fail_g4;
+                }
+                ly->goff_kv = ((int)tq->dims[1] + 47) / 48;
+                ly->vsame   = (tripi_gguf_find_tensor_fmt(g_src, "blk.%d.attn_v.weight", l) == NULL);
+            } else {
+                ly->vsame = false;
+            }
+        } else {
+            char zp[1024]; size_t zsz = 0;
+            snprintf(zp, sizeof(zp), "%s/L%d_small.npz", cache_dir, l);
+            uint8_t *zbuf = read_entire_file(zp, &zsz);
+            if (!zbuf) { fprintf(stderr, "tripi-build-tnpu: missing %s\n", zp); goto fail_g4; }
+            const uint8_t *d = NULL; size_t dl = 0;
+            if (npz_find_array(zbuf, zsz, "w_in", &d, &dl) != 0 || dl != (size_t)H * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_w_in) != 0 ||
+                npz_find_array(zbuf, zsz, "w_ffn", &d, &dl) != 0 || dl != (size_t)H * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_w_ffn) != 0 ||
+                npz_find_array(zbuf, zsz, "qnw", &d, &dl) != 0 || dl != (size_t)ly->hd * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_qnw) != 0 ||
+                npz_find_array(zbuf, zsz, "wv_attn", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_attn) != 0 ||
+                npz_find_array(zbuf, zsz, "wv_ffw", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_ffw) != 0 ||
+                npz_find_array(zbuf, zsz, "wv_ple", &d, &dl) != 0 || dl != (size_t)(H + 1) * 4u ||
+                g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_wv_ple) != 0) {
+                fprintf(stderr, "tripi-build-tnpu: missing small vectors in L%d_small.npz\n", l);
                 free(zbuf); goto fail_g4;
             }
-            if (npz_find_array(zbuf, zsz, "goff_qkv", &d, &dl) != 0 || dl != 2u * 8u) {
-                fprintf(stderr, "tripi-build-tnpu: missing goff_qkv in L%d_small.npz\n", l);
-                free(zbuf); goto fail_g4;
+            if (ly->own) {
+                if (npz_find_array(zbuf, zsz, "knw", &d, &dl) != 0 || dl != (size_t)ly->hd * 4u ||
+                    g4_append_vec(&small_slab, &small_len, &small_cap, d, dl, &ly->off_knw) != 0) {
+                    fprintf(stderr, "tripi-build-tnpu: missing knw in L%d_small.npz\n", l);
+                    free(zbuf); goto fail_g4;
+                }
+                if (npz_find_array(zbuf, zsz, "goff_qkv", &d, &dl) != 0 || dl != 2u * 8u) {
+                    fprintf(stderr, "tripi-build-tnpu: missing goff_qkv in L%d_small.npz\n", l);
+                    free(zbuf); goto fail_g4;
+                }
+                int64_t gq[2]; memcpy(gq, d, sizeof(gq));
+                ly->goff_kv = (int)gq[1];
             }
-            int64_t gq[2]; memcpy(gq, d, sizeof(gq));
-            ly->goff_kv = (int)gq[1];
+            if (npz_find_array(zbuf, zsz, "vsame", &d, &dl) == 0 && dl == 8u) {
+                int64_t vs = 0; memcpy(&vs, d, 8u);
+                ly->vsame = (vs != 0);
+            }
+            free(zbuf);
         }
-        if (npz_find_array(zbuf, zsz, "vsame", &d, &dl) == 0 && dl == 8u) {
-            int64_t vs = 0; memcpy(&vs, d, 8u);
-            ly->vsame = (vs != 0);
-        }
-        free(zbuf);
 
         char lkey[16];
         snprintf(lkey, sizeof(lkey), "%d", l);
@@ -1848,6 +2107,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const int *geom_list, int n_
     }
 
     /* Pack all small layer vectors into a single DMA buffer */
+    if (g_src) { tripi_gguf_close(g_src); g_src = NULL; }
     int32_t bid_small = tripi_v3_bundle_add_buf(b, small_len, TRIPI_V3_MM_STATIC, 0, small_slab, small_len);
     free(small_slab); small_slab = NULL;
     if (bid_small < 0) goto fail_g4;
@@ -2326,9 +2586,10 @@ io_err_g4:
     close(fd);
     unlink(tmp_p);
 fail_g4:
+    if (g_src) tripi_gguf_close(g_src);
     free(step_list.items);
     free(small_slab);
-    tripi_v3_bundle_destroy(b);
+    if (b) tripi_v3_bundle_destroy(b);
     tripi_json_free(root);
     return -1;
 }
@@ -2956,14 +3217,24 @@ io_err_moe:
 }
 
 static int parse_int_csv(const char *s, int *out, int max_n) {
+    if (!s || !s[0] || !out || max_n <= 0) return -1;
     int n = 0;
     const char *p = s;
-    while (p && *p && n < max_n) {
+    while (*p) {
+        if (n >= max_n) return -1;
         char *end = NULL;
+        errno = 0;
         long v = strtol(p, &end, 10);
-        if (end == p) break;
+        if (end == p || errno != 0 || v < -2147483647L || v > 2147483647L) return -1;
         out[n++] = (int)v;
-        p = (*end == ',') ? (end + 1) : end;
+        if (*end == ',') {
+            p = end + 1;
+            if (*p == '\0') return -1;
+        } else if (*end == '\0') {
+            break;
+        } else {
+            return -1;
+        }
     }
     return n;
 }
@@ -2971,6 +3242,7 @@ static int parse_int_csv(const char *s, int *out, int max_n) {
 int main(int argc, char **argv) {
     const char *mode = NULL;
     const char *cache_dir = NULL;
+    const char *gguf_path = NULL;
     const char *out_path = NULL;
     const char *geoms_str = NULL;
     const char *ladder_str = NULL;
@@ -2983,8 +3255,13 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) self_test = true;
+        else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("tripi-build-tnpu %s (Pure-C11)\n", TRIPI_VERSION);
+            return 0;
+        }
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
         else if (strcmp(argv[i], "--cache") == 0 && i + 1 < argc) cache_dir = argv[++i];
+        else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--gguf") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) gguf_path = argv[++i];
         else if ((strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--geoms") == 0 && i + 1 < argc) geoms_str = argv[++i];
         else if (strcmp(argv[i], "--ladder") == 0 && i + 1 < argc) ladder_str = argv[++i];
@@ -3015,8 +3292,9 @@ int main(int argc, char **argv) {
                 "Usage: %s --self-test\n"
                 "       %s --mode moe --cache <dir> [--ladder s1,s2,...] [--chunk-m 512] [--no-gm]\n"
                 "       %s --mode moe -o <out.tnpu> --nl N --H N --FF N --NE N --TOPK N --split-e N [--ladder ...]\n"
-                "       %s --mode dense27b|gemma4 --cache <dir> [--geoms ...] [--aux 1,11,21,31,33] [--split] [--no-gm]\n",
-                argv[0], argv[0], argv[0], argv[0]);
+                "       %s --mode dense27b --cache <dir> [--geoms ...] [--no-gm]\n"
+                "       %s --mode gemma4 --cache <dir> [-m <model.gguf>] [--geoms ...] [--aux 1,11,21,31,33] [--split] [--no-gm]\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
 
@@ -3040,7 +3318,8 @@ int main(int argc, char **argv) {
         int ng = parse_int_csv(geoms_str ? geoms_str : (split_mode ? "1,4,8,12,24,48" : "1,4,8,12"), gl, TRIPI_NPU_MAX_GEOMS);
         int na = (aux_str && aux_str[0] && strcmp(aux_str, "none") != 0) ? parse_int_csv(aux_str, al, 8) : 0;
         if (ng <= 0) { fprintf(stderr, "invalid --geoms\n"); return 1; }
-        return build_gemma4_tnpu(cache_dir, gl, ng, al, na, use_gm, split_mode) == 0 ? 0 : 1;
+        if (na < 0)  { fprintf(stderr, "invalid --aux\n"); return 1; }
+        return build_gemma4_tnpu(cache_dir, gguf_path, gl, ng, al, na, use_gm, split_mode) == 0 ? 0 : 1;
     }
 
     fprintf(stderr, "Unknown --mode %s\n", mode);

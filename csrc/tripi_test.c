@@ -3573,10 +3573,184 @@ static int compare_files_exact(const char *p1, const char *p2, size_t *out_sz, s
     return (diffs == 0) ? 0 : 1;
 }
 
+static bool file_contains_str(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 262144L) { fclose(f); return false; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return false; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    bool found = (strstr(buf, needle) != NULL);
+    free(buf);
+    return found;
+}
+
+static bool has_zhouyi_toolchain(void) {
+    const char *env = getenv("ZHOUYI_TOOLCHAIN_DIR");
+    if (env && env[0]) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/libaiputoolchain.so", env);
+        if (path_is_file(p)) return true;
+    }
+    return path_is_file("/usr/share/cix/lib/onnxruntime/libaiputoolchain.so");
+}
+
+static float test_f16_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t u = 0;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {
+            e = 113;
+            while ((m & 0x0400u) == 0) { m <<= 1; e--; }
+            m &= 0x03FFu;
+            u = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static double vec_cosine_f32(const float *a, const float *b, int n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < n; i++) {
+        dot += (double)a[i] * (double)b[i];
+        na  += (double)a[i] * (double)a[i];
+        nb  += (double)b[i] * (double)b[i];
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+}
+
 static int test_npu_packers_2b2(void) {
     char root[512];
     resolve_models_root(root, sizeof(root));
-    EXPECT(path_is_file("./build/tripi-pack-npu"), "build/tripi-pack-npu missing");
+    const char *pack_bin  = getenv("TRIPI_TEST_PACK_BIN");
+    const char *build_bin = getenv("TRIPI_TEST_BUILD_BIN");
+    if (!pack_bin  || !pack_bin[0])  pack_bin  = "./build/tripi-pack-npu";
+    if (!build_bin || !build_bin[0]) build_bin = "./build/tripi-build-tnpu";
+    EXPECT(path_is_file(pack_bin),  "tripi-pack-npu binary missing: %s", pack_bin);
+    EXPECT(path_is_file(build_bin), "tripi-build-tnpu binary missing: %s", build_bin);
+
+    /* 0. Standalone builder validation tests (no model fixtures or vendor toolchain required) */
+    {
+        char out_dir[256], mp[320], ep[320], cmd[1536];
+        /* 0a. Dense-27B tscale=f32 must be rejected cleanly with explicit diagnostic */
+        snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_d27f32_%d", (int)getpid());
+        EXPECT(mkdir(out_dir, 0755) == 0 || errno == EEXIST, "mkdir d27f32");
+        snprintf(mp, sizeof(mp), "%s/meta.json", out_dir);
+        snprintf(ep, sizeof(ep), "%s/stderr.txt", out_dir);
+        {
+            FILE *mf = fopen(mp, "wb");
+            EXPECT(mf != NULL, "create controlled dense27b meta.json");
+            fputs("{\"nl\":64,\"H\":5120,\"FF\":17408,\"ff_npu\":9984,\"attn_npu\":6144,\"wo_npu\":0,\"wo_k\":0,"
+                  "\"ng_gu\":208,\"ng_dn\":107,\"ng_ap\":128,\"ng_wo\":0,"
+                  "\"S_gu\":26357760,\"S_dn\":26446272,\"S_ap\":16220160,\"S_wo\":0,"
+                  "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f32\"}\n", mf);
+            fclose(mf);
+        }
+        snprintf(cmd, sizeof(cmd), "%s --mode dense27b --cache %s > /dev/null 2>%s", build_bin, out_dir, ep);
+        int rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b tscale=f32 must exit non-zero");
+        EXPECT(file_contains_str(ep, "require tscale=f16"), "dense27b tscale=f32 missing diagnostic");
+
+        /* 0b. Dense-27B attn_npu < 6144 (below GDN gate width) must be rejected */
+        {
+            FILE *mf = fopen(mp, "wb");
+            EXPECT(mf != NULL, "rewrite dense27b meta.json (attn_npu=3072)");
+            fputs("{\"nl\":64,\"H\":5120,\"FF\":17408,\"ff_npu\":9984,\"attn_npu\":3072,\"wo_npu\":0,\"wo_k\":0,"
+                  "\"ng_gu\":208,\"ng_dn\":107,\"ng_ap\":64,\"ng_wo\":0,"
+                  "\"S_gu\":26357760,\"S_dn\":26446272,\"S_ap\":8110080,\"S_wo\":0,"
+                  "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f16\"}\n", mf);
+            fclose(mf);
+        }
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b attn_npu=3072 must exit non-zero");
+        EXPECT(file_contains_str(ep, "invalid meta.json"), "dense27b attn_npu=3072 missing diagnostic");
+
+        /* 0c. Dense-27B ff_npu > FF and wo_npu > H must be rejected */
+        {
+            FILE *mf = fopen(mp, "wb");
+            EXPECT(mf != NULL, "rewrite dense27b meta.json (ff_npu > FF)");
+            fputs("{\"nl\":64,\"H\":5120,\"FF\":8192,\"ff_npu\":9984,\"attn_npu\":6144,\"wo_npu\":0,\"wo_k\":0,"
+                  "\"ng_gu\":208,\"ng_dn\":107,\"ng_ap\":128,\"ng_wo\":0,"
+                  "\"S_gu\":26357760,\"S_dn\":26446272,\"S_ap\":16220160,\"S_wo\":0,"
+                  "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f16\"}\n", mf);
+            fclose(mf);
+        }
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b ff_npu>FF must exit non-zero");
+        EXPECT(file_contains_str(ep, "invalid meta.json"), "dense27b ff_npu>FF missing diagnostic");
+
+        /* 0d. Dense-27B unknown fmt must be rejected */
+        {
+            FILE *mf = fopen(mp, "wb");
+            EXPECT(mf != NULL, "rewrite dense27b meta.json (unknown fmt)");
+            fputs("{\"nl\":64,\"H\":5120,\"FF\":17408,\"ff_npu\":9984,\"attn_npu\":6144,\"wo_npu\":0,\"wo_k\":0,"
+                  "\"ng_gu\":208,\"ng_dn\":107,\"ng_ap\":128,\"ng_wo\":0,"
+                  "\"S_gu\":26357760,\"S_dn\":26446272,\"S_ap\":16220160,\"S_wo\":0,"
+                  "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"bogus\",\"tscale\":\"f16\"}\n", mf);
+            fclose(mf);
+        }
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b unknown fmt must exit non-zero");
+        EXPECT(file_contains_str(ep, "unsupported Dense-27B fmt"), "dense27b unknown fmt missing diagnostic");
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+        (void)system(cmd);
+
+        /* 0e. Gemma-4 missing GGUF, incomplete legacy NPZ, and malformed/out-of-range --aux must fail cleanly */
+        snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4bad_%d", (int)getpid());
+        EXPECT(mkdir(out_dir, 0755) == 0 || errno == EEXIST, "mkdir g4bad");
+        snprintf(mp, sizeof(mp), "%s/gemma4.json", out_dir);
+        snprintf(ep, sizeof(ep), "%s/stderr.txt", out_dir);
+        {
+            FILE *gf = fopen(mp, "wb");
+            EXPECT(gf != NULL, "create controlled gemma4.json");
+            fputs("{\"NL\":35,\"H\":1536,\"PLE\":256,\"vocab\":262144,\"ple_fmt\":\"q8\",\"head_fmt\":\"q8\","
+                  "\"gguf\":\"/nonexistent/moved_gemma4.gguf\"}\n", gf);
+            fclose(gf);
+        }
+        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 --aux 1,11, > /dev/null 2>%s", build_bin, out_dir, ep);
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 malformed --aux must exit non-zero");
+        EXPECT(file_contains_str(ep, "invalid --aux"), "gemma4 malformed --aux diagnostic");
+
+        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 --aux 40 > /dev/null 2>%s", build_bin, out_dir, ep);
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 out-of-range --aux must exit non-zero");
+        EXPECT(file_contains_str(ep, "out of range"), "gemma4 out-of-range --aux diagnostic");
+
+        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 > /dev/null 2>%s", build_bin, out_dir, ep);
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 missing GGUF must exit cleanly non-zero");
+        EXPECT(file_contains_str(ep, "failed to open Gemma-4 GGUF"), "gemma4 missing GGUF diagnostic");
+        /* Add truncated stale outside_small.npz without readable GGUF: must also fail cleanly */
+        {
+            char npzp[320];
+            snprintf(npzp, sizeof(npzp), "%s/outside_small.npz", out_dir);
+            FILE *nf = fopen(npzp, "wb");
+            EXPECT(nf != NULL, "create corrupt outside_small.npz");
+            fputs("not-a-valid-npz", nf);
+            fclose(nf);
+        }
+        rc = system(cmd);
+        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 incomplete NPZ must exit cleanly non-zero");
+        EXPECT(file_contains_str(ep, "invalid outside_small.npz"), "gemma4 corrupt NPZ diagnostic");
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+        (void)system(cmd);
+        fprintf(stderr, "    [2B.2 standalone] dense27b(tscale/attn/ff/fmt) + gemma4(aux/missing-gguf/bad-npz) guards PASS!\n");
+    }
 
     /* 1. dense-tern: 100% byte-exact parity vs bonsai25-27b-npu-tern-v3 (gate/up+Hadamard/down+fold/attn+qkv_tail/wo) */
     {
@@ -3586,8 +3760,8 @@ static int test_npu_packers_2b2(void) {
         snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_tern_%d", (int)getpid());
         if (path_is_file(gguf) && path_is_dir(ref_dir)) {
             snprintf(cmd, sizeof(cmd),
-                "./build/tripi-pack-npu --mode dense-tern -m %s -o %s --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
-                gguf, out_dir);
+                "%s --mode dense-tern -m %s -o %s --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
+                pack_bin, gguf, out_dir);
             EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-tern failed");
             const char *files[5] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin", "L0_wo.bin" };
             for (int i = 0; i < 5; i++) {
@@ -3612,8 +3786,8 @@ static int test_npu_packers_2b2(void) {
         snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_q4t_%d", (int)getpid());
         if (path_is_file(gguf) && path_is_dir(ref_dir)) {
             snprintf(cmd, sizeof(cmd),
-                "./build/tripi-pack-npu --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 6144 --layers 0-0 2>/dev/null",
-                gguf, out_dir);
+                "%s --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 6144 --layers 0-0 2>/dev/null",
+                pack_bin, gguf, out_dir);
             EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-q4t failed");
             const char *files[4] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin" };
             for (int i = 0; i < 4; i++) {
@@ -3627,12 +3801,97 @@ static int test_npu_packers_2b2(void) {
             fprintf(stderr, "    [2B.2 dense-q4t]  4/4 L0 streams (95.4 MB) exact size & format match vs board ref!\n");
             snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
             (void)system(cmd);
+
+            /* 2b. dense-q4t extended attn_npu=8064 (attn_gate + attn_qkv tail) + wo_npu=2304 exact tail decode check */
+            snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_q4t_8064_%d", (int)getpid());
+            snprintf(cmd, sizeof(cmd),
+                "%s --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
+                pack_bin, gguf, out_dir);
+            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-q4t --attn-npu 8064 --wo-npu 2304 failed");
+            {
+                char pa[1200], pw[1200], pb[1200], jm[1200];
+                struct stat sa, sw;
+                snprintf(pa, sizeof(pa), "%s/L0_attn.bin", out_dir);
+                snprintf(pw, sizeof(pw), "%s/L0_wo.bin", out_dir);
+                snprintf(pb, sizeof(pb), "%s/L0_attn.bin", ref_dir);
+                snprintf(jm, sizeof(jm), "%s/meta.json", out_dir);
+                /* 168 groups * 40 slices * 3168 B = 21,288,960 B; 48 groups * 48 slices * 3168 B = 7,299,072 B */
+                EXPECT(stat(pa, &sa) == 0 && sa.st_size == 21288960LL,
+                       "dense-q4t 8064 L0_attn.bin size mismatch (%lld)", (long long)sa.st_size);
+                EXPECT(stat(pw, &sw) == 0 && sw.st_size == 7299072LL,
+                       "dense-q4t 2304 L0_wo.bin size mismatch (%lld)", (long long)sw.st_size);
+                TriPiJson *mj = tripi_json_parse_file(jm);
+                EXPECT(mj != NULL &&
+                       tripi_json_get_i64(mj, "attn_npu", 0) == 8064 &&
+                       tripi_json_get_i64(mj, "wo_npu", 0) == 2304 &&
+                       tripi_json_get_i64(mj, "ng_ap", 0) == 168 &&
+                       strcmp(tripi_json_get_str(mj, "tscale", ""), "f16") == 0 &&
+                       tripi_json_get_str(mj, "model_fingerprint", "")[0] != '\0',
+                       "dense-q4t 8064 meta.json fields mismatch");
+                tripi_json_free(mj);
+
+                /* Verify groups 0..127 (16,220,160 B) match gate-only ref byte-exact, then unpack group 128 row 0
+                 * (first QKV tail row) and prove exact correlation with blk.0.attn_qkv.weight[qkv_rows - 1920] vs row 0. */
+                FILE *fa = fopen(pa, "rb");
+                FILE *fb = fopen(pb, "rb");
+                EXPECT(fa != NULL && fb != NULL, "open L0_attn.bin for content check");
+                uint8_t ba[65536], bb[65536];
+                size_t prefix_rem = 16220160u;
+                while (prefix_rem > 0) {
+                    size_t n = (prefix_rem < sizeof(ba)) ? prefix_rem : sizeof(ba);
+                    EXPECT(fread(ba, 1, n, fa) == n && fread(bb, 1, n, fb) == n, "read L0_attn prefix");
+                    EXPECT(memcmp(ba, bb, n) == 0, "dense-q4t 8064 L0_attn gate prefix diverged from 6144 ref");
+                    prefix_rem -= n;
+                }
+                fclose(fb);
+
+                /* Decode row 0 of group 128 (40 slices * 3168 B) directly from L0_attn.bin */
+                float decoded_row[5120];
+                uint8_t sl_raw[3168];
+                for (int sl = 0; sl < 40; sl++) {
+                    EXPECT(fread(sl_raw, 1, sizeof(sl_raw), fa) == sizeof(sl_raw), "read group 128 slice");
+                    uint16_t sh = 0;
+                    memcpy(&sh, sl_raw + 3072, sizeof(sh));
+                    float scale = test_f16_to_f32(sh) / 131072.0f;
+                    for (int q = 0; q < 16; q++) {
+                        for (int h = 0; h < 2; h++) {
+                            size_t off = (size_t)q * 64u + (size_t)h * 16u;
+                            int k0 = sl * 128 + (q * 2 + h) * 4;
+                            for (int k = 0; k < 4; k++) {
+                                int qv = (int)(sl_raw[off + (size_t)k] & 0x0Fu) - 8;
+                                decoded_row[k0 + k] = (float)qv * scale;
+                            }
+                        }
+                    }
+                }
+                fclose(fa);
+
+                TriPiGguf *gq = tripi_gguf_open(gguf);
+                EXPECT(gq != NULL, "open qwen3.8 GGUF for QKV tail check");
+                const TriPiGgufTensor *tqkv = tripi_gguf_find_tensor(gq, "blk.0.attn_qkv.weight");
+                EXPECT(tqkv != NULL && tqkv->ndims == 2 && tqkv->dims[0] == 5120 && tqkv->dims[1] >= 1920,
+                       "find blk.0.attn_qkv.weight");
+                int32_t r_tail = (int32_t)tqkv->dims[1] - 1920;
+                int32_t r_head = 0;
+                float ref_tail[5120], ref_head[5120];
+                tripi_v2_dequant_rows_f32(tqkv->ptr, tqkv->ggml_type, &r_tail, 1, 5120, ref_tail);
+                tripi_v2_dequant_rows_f32(tqkv->ptr, tqkv->ggml_type, &r_head, 1, 5120, ref_head);
+                tripi_gguf_close(gq);
+                double cos_tail = vec_cosine_f32(decoded_row, ref_tail, 5120);
+                double cos_head = vec_cosine_f32(decoded_row, ref_head, 5120);
+                EXPECT(cos_tail > 0.98 && fabs(cos_head) < 0.25,
+                       "dense-q4t 8064 QKV tail row mismatch (cos_tail=%.6f vs cos_head=%.6f)", cos_tail, cos_head);
+                fprintf(stderr, "    [2B.2 dense-q4t+] attn_npu=8064 (gate exact + QKV tail row %d cos=%.5f vs row0=%.5f) & wo_npu=2304 PASS!\n",
+                        r_tail, cos_tail, cos_head);
+            }
+            snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+            (void)system(cmd);
         }
     }
 
     /* 3. gemma4-q8 (100% byte-exact vs gemma4-e2b-npu), gemma4-q4t, and gemma4-rco */
     {
-        char gguf[1024], ref_q8[1024], ref_q4t[1024], out_dir[256], cmd[2048];
+        char gguf[1024], ref_q8[1024], ref_q4t[1024], out_dir[256], cmd[4096];
         snprintf(gguf,    sizeof(gguf),    "%s/gemma-4/gemma-4-E2B-it-Q8_0.gguf", root);
         snprintf(ref_q8,  sizeof(ref_q8),  "%s/gemma4-e2b-npu", root);
         snprintf(ref_q4t, sizeof(ref_q4t), "%s/gemma4-e2b-npu-q4t-hgsq0", root);
@@ -3640,8 +3899,8 @@ static int test_npu_packers_2b2(void) {
             /* 3a. gemma4-q8 byte-exact check */
             snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q8_%d", (int)getpid());
             snprintf(cmd, sizeof(cmd),
-                "./build/tripi-pack-npu --mode gemma4-q8 -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
-                gguf, out_dir);
+                "%s --mode gemma4-q8 -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
+                pack_bin, gguf, out_dir);
             EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q8 failed");
             const char *gfiles[7] = { "L0_qkv.bin", "L0_o.bin", "L0_gu.bin", "L0_dn.bin", "L0_pg.bin", "L0_pp.bin", "ple_proj_q8.bin" };
             for (int i = 0; i < 7; i++) {
@@ -3656,12 +3915,12 @@ static int test_npu_packers_2b2(void) {
             snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
             (void)system(cmd);
 
-            /* 3b. gemma4-q4t exact size check vs gemma4-e2b-npu-q4t-hgsq0 */
+            /* 3b. gemma4-q4t exact size check + partial-repack cross-checkpoint & invalid recipe rejection */
             if (path_is_dir(ref_q4t)) {
                 snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q4t_%d", (int)getpid());
                 snprintf(cmd, sizeof(cmd),
-                    "./build/tripi-pack-npu --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
-                    gguf, out_dir);
+                    "%s --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
+                    pack_bin, gguf, out_dir);
                 EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q4t failed");
                 for (int i = 0; i < 6; i++) {
                     char pa[1200], pb[1200];
@@ -3671,8 +3930,40 @@ static int test_npu_packers_2b2(void) {
                     EXPECT(stat(pa, &sa) == 0 && stat(pb, &sb) == 0 && sa.st_size == sb.st_size,
                            "gemma4-q4t %s size mismatch (%lld vs %lld)", gfiles[i], (long long)sa.st_size, (long long)sb.st_size);
                 }
-                fprintf(stderr, "    [2B.2 gemma4-q4t] 6/6 L0 streams exact size match vs gemma4-e2b-npu-q4t-hgsq0!\n");
-                snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+                /* Partial repack over mismatched model_fingerprint must be rejected (R1) */
+                char jp[320], ep[320], rp[320];
+                snprintf(jp, sizeof(jp), "%s/gemma4.json", out_dir);
+                snprintf(ep, sizeof(ep), "%s/err.txt", out_dir);
+                snprintf(rp, sizeof(rp), "%s/bad_recipe.json", out_dir);
+                {
+                    FILE *jf = fopen(jp, "wb");
+                    EXPECT(jf != NULL, "write mismatched gemma4.json");
+                    fputs("{\"NL\":35,\"H\":1536,\"PLE\":256,\"vocab\":262144,\"model_fingerprint\":\"0000000000000000\"}\n", jf);
+                    fclose(jf);
+                }
+                snprintf(cmd, sizeof(cmd),
+                    "%s --mode gemma4-q4t -m %s -o %s --max-layers 1 --no-head > /dev/null 2>%s",
+                    pack_bin, gguf, out_dir, ep);
+                int r1_rc = system(cmd);
+                EXPECT(WIFEXITED(r1_rc) && WEXITSTATUS(r1_rc) != 0, "partial repack over different fingerprint must fail");
+                EXPECT(file_contains_str(ep, "refusing partial repack"), "partial repack mismatch diagnostic");
+
+                /* Recipe with unsupported head format ('tern') must fail before packing (R6) */
+                {
+                    FILE *rf = fopen(rp, "wb");
+                    EXPECT(rf != NULL, "write invalid recipe");
+                    fputs("{\"head\":\"tern\"}\n", rf);
+                    fclose(rf);
+                }
+                snprintf(cmd, sizeof(cmd),
+                    "%s --mode gemma4-rco --recipe %s -m %s -o %s_badrcp --max-layers 1 --no-head > /dev/null 2>%s",
+                    pack_bin, rp, gguf, out_dir, ep);
+                int r6_rc = system(cmd);
+                EXPECT(WIFEXITED(r6_rc) && WEXITSTATUS(r6_rc) != 0, "unsupported head recipe format must fail");
+                EXPECT(file_contains_str(ep, "unsupported Gemma-4 format"), "unsupported head recipe diagnostic");
+
+                fprintf(stderr, "    [2B.2 gemma4-q4t] 6/6 L0 streams exact + cross-checkpoint & bad-recipe guards PASS!\n");
+                snprintf(cmd, sizeof(cmd), "rm -rf %s %s_badrcp", out_dir, out_dir);
                 (void)system(cmd);
             }
 
@@ -3680,8 +3971,8 @@ static int test_npu_packers_2b2(void) {
             {
                 snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4rco_%d", (int)getpid());
                 snprintf(cmd, sizeof(cmd),
-                    "./build/tripi-pack-npu --mode gemma4-rco -m %s -o %s --max-layers 2 --no-head 2>/dev/null",
-                    gguf, out_dir);
+                    "%s --mode gemma4-rco -m %s -o %s --max-layers 2 --no-head 2>/dev/null",
+                    pack_bin, gguf, out_dir);
                 EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-rco failed");
                 char jp[320];
                 snprintf(jp, sizeof(jp), "%s/gemma4.json", out_dir);
@@ -3689,6 +3980,50 @@ static int test_npu_packers_2b2(void) {
                 EXPECT(gj != NULL && tripi_json_get_i64(gj, "NL", 0) == 35, "gemma4-rco gemma4.json parse");
                 tripi_json_free(gj);
                 fprintf(stderr, "    [2B.2 gemma4-rco] mixed-precision L0..L1 + gemma4.json verified!\n");
+                snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+                (void)system(cmd);
+            }
+
+            /* 3d. Gemma-4 GGUF-direct build (zero .npz files, auto-discovery without -m, stale NPZ immunity, -m override) */
+            if (path_is_dir(ref_q4t) && has_zhouyi_toolchain()) {
+                snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4nonpz_%d", (int)getpid());
+                snprintf(cmd, sizeof(cmd),
+                    "%s --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null && "
+                    "for f in %s/*.bin; do ln -sf \"$f\" %s/\"$(basename \"$f\")\"; done && "
+                    "%s --mode gemma4 --cache %s --geoms 1,4 --split 2>/dev/null",
+                    pack_bin, gguf, out_dir, ref_q4t, out_dir, build_bin, out_dir);
+                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 zero-npz auto-GGUF (no -m) build failed");
+                char derr[256] = {0};
+                TriPiG4BundleHeader g4h;
+                EXPECT(tripi_npu_g4_validate_file(out_dir, "tripi_gemma4_split.tnpu", &g4h, derr, sizeof(derr)) == 0,
+                       "zero-npz TNPU0003 validation failed: %s", derr);
+                bool is_split = (g4h.n_chain_steps > 0 && g4h.bid_req_lines >= 0 && g4h.bid_ack_word >= 0);
+                EXPECT(g4h.nl == 35 && g4h.H == 1536 && is_split,
+                       "unexpected zero-npz TNPU0003 header nl=%d H=%d steps=%u req=%d ack=%d",
+                       g4h.nl, g4h.H, g4h.n_chain_steps, g4h.bid_req_lines, g4h.bid_ack_word);
+
+                /* Stale corrupt outside_small.npz must NOT override readable gemma4.json gguf */
+                {
+                    char npzp[320];
+                    snprintf(npzp, sizeof(npzp), "%s/outside_small.npz", out_dir);
+                    FILE *nf = fopen(npzp, "wb");
+                    EXPECT(nf != NULL, "create stale outside_small.npz");
+                    fputs("stale-corrupt-npz", nf);
+                    fclose(nf);
+                }
+                snprintf(cmd, sizeof(cmd),
+                    "%s --mode gemma4 --cache %s --geoms 1 --split 2>/dev/null", build_bin, out_dir);
+                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 must prefer readable GGUF over stale outside_small.npz");
+
+                /* Explicit -m override must recover when recorded gguf path was moved */
+                snprintf(cmd, sizeof(cmd),
+                    "rm -f %s/outside_small.npz && "
+                    "sed 's|\"gguf\": \"[^\"]*\"|\"gguf\": \"/nonexistent/moved_g4.gguf\"|' %s/gemma4.json > %s/gemma4.json.tmp && "
+                    "mv %s/gemma4.json.tmp %s/gemma4.json && "
+                    "%s --mode gemma4 --cache %s --geoms 1 --split -m %s 2>/dev/null",
+                    out_dir, out_dir, out_dir, out_dir, out_dir, build_bin, out_dir, gguf);
+                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 -m override failed");
+                fprintf(stderr, "    [2B.2 gemma4-nonpz] zero-.npz auto-GGUF + stale-NPZ immunity + -m override PASS!\n");
                 snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
                 (void)system(cmd);
             }

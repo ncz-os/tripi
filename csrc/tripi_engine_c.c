@@ -625,9 +625,11 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
         ws_alloc = (uint16_t *)aligned64_alloc((size_t)gpu_N * (size_t)(K / 32) * sizeof(uint16_t));
         if (!wq_alloc || !ws_alloc) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
         int32_t *rids = (int32_t *)malloc((size_t)gpu_N * sizeof(int32_t));
+        if (!rids) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
         for (int i = 0; i < gpu_N; i++) rids[i] = i;
-        tripi_v2_dequant_rows_to_q8(out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
+        int qrc = tripi_v2_dequant_rows_to_q8(out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
         free(rids);
+        if (qrc != 0) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
         if (eng->model_fp[0]) {
             const uint8_t *ptrs[2] = { (const uint8_t *)wq_alloc, (const uint8_t *)ws_alloc };
             (void)tripi_pack_cache_save(eng->model_fp, hkind, hdesc, ptrs, 2);
@@ -1053,13 +1055,10 @@ static void init_moe_mtp(TriPiEngine *eng, int nl) {
 static int load_moe_family(TriPiEngine *eng) {
     const TriPiGguf *g = eng->gguf;
     const char *arch = tripi_gguf_arch(g);
-    int raw_nl = (int)tripi_gguf_arch_i64(g, "block_count", 0);
-    int n_nextn = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
-    bool has_builtin_mtp = (n_nextn > 0 && raw_nl > n_nextn &&
-                            tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", raw_nl - n_nextn) != NULL);
-    int nl = (n_nextn > 0 && raw_nl > n_nextn &&
-              (has_builtin_mtp || tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_norm.weight", raw_nl - n_nextn) == NULL))
-           ? (raw_nl - n_nextn) : raw_nl;
+    int n_nextn = 0;
+    int nl = tripi_gguf_base_block_count(g, &n_nextn);
+    bool has_builtin_mtp = (n_nextn > 0 &&
+                            tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", nl) != NULL);
     int H  = (int)tripi_gguf_arch_i64(g, "embedding_length", 0);
     int NH = (int)tripi_gguf_arch_i64(g, "attention.head_count", 0);
 
@@ -1455,9 +1454,9 @@ static int load_moe_family(TriPiEngine *eng) {
 
 static int load_qwen4(TriPiEngine *eng) {
     const TriPiGguf *g = eng->gguf;
-    int n_total = (int)tripi_gguf_arch_i64(g, "block_count", 41);
-    int n_mtp   = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 1);
-    int nl      = n_total - n_mtp;
+    int n_mtp = 0;
+    int nl = tripi_gguf_base_block_count(g, &n_mtp);
+    if (nl <= 0) nl = 40;
     int has_mtp = (eng->cfg.load_mtp && n_mtp >= 1 &&
                    tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", nl) != NULL) ? 1 : 0;
 
@@ -2073,12 +2072,71 @@ static int engine_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool t
     return 0;
 }
 
+static int engine_validate_json_fingerprint(const TriPiEngine *eng, const char *npu_dir,
+                                            const char *json_name, bool verbose) {
+    if (!eng || !eng->gguf || !npu_dir || !npu_dir[0] || !json_name) return -1;
+    char jp[1280];
+    snprintf(jp, sizeof(jp), "%s/%s", npu_dir, json_name);
+    FILE *f = fopen(jp, "rb");
+    if (!f) {
+        if (errno == ENOENT) return 0; /* legacy cache without JSON metadata */
+        if (verbose) {
+            fprintf(stderr, "tripi_engine: unreadable NPU metadata %s (%s)\n", jp, strerror(errno));
+        }
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 1048576L) {
+        fclose(f);
+        if (verbose) fprintf(stderr, "tripi_engine: invalid NPU metadata size in %s (%ld B)\n", jp, sz);
+        return -1;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return -1; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return -1; }
+    buf[got] = '\0';
+    TriPiJson *j = tripi_json_parse(buf, got);
+    free(buf);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        if (verbose) fprintf(stderr, "tripi_engine: malformed JSON in %s\n", jp);
+        return -1;
+    }
+
+    int rc = 0;
+    const TriPiJson *fp_item = tripi_json_get(j, "model_fingerprint");
+    if (fp_item != NULL) {
+        if (fp_item->type != TRIPI_JSON_STRING || !fp_item->v.str.s || fp_item->v.str.len == 0) {
+            if (verbose) {
+                fprintf(stderr, "tripi_engine: malformed/empty model_fingerprint in %s/%s\n", npu_dir, json_name);
+            }
+            rc = -2;
+        } else if (!eng->model_fp[0] || strcmp(eng->model_fp, fp_item->v.str.s) != 0) {
+            if (verbose) {
+                fprintf(stderr,
+                        "tripi_engine: NPU cache %s/%s model_fingerprint mismatch (cache packed from a different GGUF checkpoint)\n",
+                        npu_dir, json_name);
+            }
+            rc = -2;
+        }
+    }
+    tripi_json_free(j);
+    return rc;
+}
+
 static bool discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
         char e1[256] = {0}, e2[256] = {0};
         if (tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4_split.tnpu", NULL, e1, sizeof(e1)) == 0 ||
             tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4.tnpu", NULL, e2, sizeof(e2)) == 0) {
+            if (engine_validate_json_fingerprint(eng, eng->cfg.npu_cache_dir, "gemma4.json", true) != 0) {
+                return false;
+            }
             snprintf(out_dir, 1024, "%s", eng->cfg.npu_cache_dir);
             return true;
         }
@@ -2116,8 +2174,9 @@ static bool discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]) {
         for (int i = 0; i < nr; i++) {
             char cand[1024];
             snprintf(cand, sizeof(cand), "%s/%s", roots[i], subs[s]);
-            if (tripi_npu_g4_validate_file(cand, "tripi_gemma4_split.tnpu", NULL, NULL, 0) == 0 ||
-                tripi_npu_g4_validate_file(cand, "tripi_gemma4.tnpu", NULL, NULL, 0) == 0) {
+            if ((tripi_npu_g4_validate_file(cand, "tripi_gemma4_split.tnpu", NULL, NULL, 0) == 0 ||
+                 tripi_npu_g4_validate_file(cand, "tripi_gemma4.tnpu", NULL, NULL, 0) == 0) &&
+                engine_validate_json_fingerprint(eng, cand, "gemma4.json", false) == 0) {
                 snprintf(out_dir, 1024, "%s", cand);
                 return true;
             }
@@ -2175,6 +2234,10 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
         char derr[256] = {0};
         if (tripi_npu_dense_validate_dir(eng->cfg.npu_cache_dir, NULL, derr, sizeof(derr)) == 0) {
+            if (engine_validate_json_fingerprint(eng, eng->cfg.npu_cache_dir, "meta.json", true) != 0) {
+                fprintf(stderr, "tripi_engine: warning: falling back to CPU due to Dense-27B cache checkpoint mismatch\n");
+                return false;
+            }
             snprintf(out_dir, 1024, "%s", eng->cfg.npu_cache_dir);
             return true;
         }
@@ -2221,7 +2284,8 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
     for (int i = 0; i < nr; i++) {
         char cand[1024];
         snprintf(cand, sizeof(cand), "%s/%s", roots[i], sub);
-        if (tripi_npu_dense_validate_dir(cand, NULL, NULL, 0) == 0) {
+        if (tripi_npu_dense_validate_dir(cand, NULL, NULL, 0) == 0 &&
+            engine_validate_json_fingerprint(eng, cand, "meta.json", false) == 0) {
             snprintf(out_dir, 1024, "%s", cand);
             return true;
         }

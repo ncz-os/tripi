@@ -19,7 +19,7 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 | **GPU / Vulkan** | Recommended | Mainline `panthor` + Mesa `26.2.7+` `panvk` (`/dev/dri/renderD128`), `libvulkan-dev`, `glslc` |
 | **NVMe io_uring** | Recommended | `liburing-dev` (enables `io_uring + O_DIRECT` out-of-core MoE streaming) |
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
-| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official Orange Pi 6 Plus CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt `.tnpu` release assets. |
+| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official Orange Pi 6 Plus CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
 | **MongrelDB `v0.70.0`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
@@ -120,46 +120,68 @@ Repack routed MoE experts into 4 KiB (or 2 MiB) aligned contiguous extents with 
 ### Zhouyi V3 NPU Weight Packs & `.tnpu` Bundles
 Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-npu`), and synthesize `TNPU0001` (MoE), `TNPU0002` (Dense-27B), or `TNPU0003` (Gemma 4) replay bundles in Pure C (`build/tripi-build-tnpu`):
 
-> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in Pure C (zero Python), and calls `btaipucc` / `btaipuas` inside the vendor `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the Orange Pi 6 Plus CIX vendor image; override via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` to run inference or pack weights: download a matching weight-free `tripi_moe.tnpu.gz` from the GitHub release below.
+> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in Pure C, and calls `btaipucc` / `btaipuas` inside the vendor aarch64 `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the Orange Pi 6 Plus CIX vendor image; `libAIPUOGB.so.1` is **not** required on aarch64; override directory via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` for MoE (`TNPU0001`) or Dense-27B (`TNPU0002`): download a matching weight-free `.tnpu.gz` from the GitHub release below. Gemma 4 E2B (`TNPU0003`) embeds its small 1D norm vectors inside the bundle, so build it locally with `libaiputoolchain.so` (or copy the generated bundle from a compatible CIX build environment); split Gemma 4 execution also requires `build/libtripi_cix.so`.
 
 ```bash
-# MoE q4m expert pack + TNPU0001 graph bundle (default --split-e is 128; e.g. Qwen3.5, Qwen4, MiniCPM5):
+# 1. MoE q4m expert pack + TNPU0001 graph bundle (default --split-e is 128 for Qwen3.5/Qwen4/MiniCPM5;
+#    for Qwen3-30B prebuilt assets use --split-e 64 or 80, or build locally for --split-e 128):
 ./build/tripi-pack-npu -m /path/to/model.gguf -o /path/to/model-npu --mode moe-q4m --split-e 128 --threads 8
 ./build/tripi-build-tnpu --mode moe --cache /path/to/model-npu
 
-# Dense-27B (dense-q4t or dense-tern) + TNPU0002 graph bundle:
-./build/tripi-pack-npu -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf -o /path/to/qwen38-npu --mode dense-q4t --ff-npu 9984 --attn-npu 6144
+# 2. Dense-27B (Qwen3.8-27B dense-q4t, or Bonsai 2.5 / Loyal 6GB dense-tern) + TNPU0002 graph bundle:
+#    Qwen3.8-27B (Q4_K_M / Q4_K_S / etc.):
+./build/tripi-pack-npu -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf -o /path/to/qwen38-npu \
+  --mode dense-q4t --ff-npu 9984 --attn-npu 6144 --threads 8
 ./build/tripi-build-tnpu --mode dense27b --cache /path/to/qwen38-npu
 
-# Gemma 4 E2B (gemma4-q4t, gemma4-rco, or gemma4-q8) + TNPU0003 split graph bundle:
+#    Ternary-Bonsai-2.5-27B / Loyal 6GB (PQ2_0 / TQ1_0):
+./build/tripi-pack-npu -m /path/to/loyal-6gb.gguf -o /path/to/loyal-npu \
+  --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --threads 8
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/loyal-npu
+
+# 3. Gemma 4 E2B (gemma4-q4t, gemma4-rco, or gemma4-q8) + TNPU0003 split graph bundle:
+#    (tripi-build-tnpu reads 1D norm/scale vectors directly from the source GGUF recorded in gemma4.json;
+#     pass -m /path/to/gemma4.gguf if you moved the GGUF after packing)
 ./build/tripi-pack-npu -m /path/to/gemma-4-E2B-it-Q8_0.gguf -o /path/to/gemma4-npu --mode gemma4-q4t --gsq-clip
 ./build/tripi-build-tnpu --mode gemma4 --cache /path/to/gemma4-npu --split
 ```
 
-**Quantization independence & MoE NPU notes:**
-- `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `TOPK`) and `--split-e` match.
+**Quantization independence & NPU packing notes:**
+- **MoE (`--mode moe-q4m` / `TNPU0001`):** `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `NE`, `TOPK`) and `--split-e` match. Supported TNPU0001 architectures: `qwen3moe`, `qwen35moe`, `qwen4exp`, `minicpm5_moe` (LFM2, SmallThinker, and gpt-oss run CPU / NVMe streaming).
+- **Dense-27B (`--mode dense-q4t` / `--mode dense-tern` / `TNPU0002`):** Works on any supported quant of Qwen3.5/Qwen3.8 27B (`nl=64, H=5120, FF=17408`). Always keep the default `--tscale f16` (the Zhouyi V3 VLIW GEMM kernels require `f16` scale tables). The `tripi_dense27b.tnpu` graph also contains **zero model weights** and depends only on the packing geometry (`fmt`, `ff_npu`, `attn_npu`, `wo_npu`, `down_hadamard`).
+- **Gemma 4 E2B (`--mode gemma4-{q4t,rco,q8}` / `TNPU0003`):** Works on any supported Gemma 4 E2B GGUF (`Q8_0`, `Q4_K_M`, `Q4_K_S`, etc.). `tripi-build-tnpu --mode gemma4` reads the small 1D norm/scale vectors directly from the source GGUF (no `.npz` files required). Because `tripi_gemma4_split.tnpu` embeds those model norm vectors, build it against your local GGUF (or transfer it from a compatible CIX build host); split mode also requires `build/libtripi_cix.so`.
+- **MiniCPM5-15B-A2.5B runtime split cap:** MiniCPM5 packs `112` or `128` experts into its NPU cache (`--split-e 112` or `128`), while its folded `TOPK=16 -> 8` runtime defaults to an effective NPU offload cap of `64` experts unless explicitly overridden with `--split-e <N>` on `tripi-cli` / `tripi-server`.
 - On MoE models, the NPU accelerates prefill only (M=1 decode runs on the 8x A720 cores directly from the GGUF, so larger quants read more bytes per token and leave less RAM headroom for pinned NPU weight buffers). For Qwen3.5-35B-A3B specifically, pure 8-core CPU slightly edges out NPU+CPU (`~114 tok/s` pp512 CPU vs `~105 tok/s` NPU+CPU); the largest NPU gains are on Gemma 4 E2B, Dense-27B (Qwen3.8-27B, Bonsai 2.5, Loyal 6GB), and MiniCPM5-15B-A2.5B.
-- If `--npu-cache` points to a directory missing `tripi_moe.tnpu` (or failing validation), `tripi-cli` / `tripi-server` logs a clear `stderr` warning and hint before falling back to CPU.
+- MoE and Dense-27B fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B requires a compatible `TNPU0003` bundle and fails to load without one.
 
-#### Prebuilt Weight-Free `tripi_moe.tnpu` Release Assets
-Prebuilt, weight-free `TNPU0001` bundles are attached to the [`v1.0.1` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.1) (verified against `SHA256SUMS_tnpu_moe.txt`). Match the `--split-e` you passed to `tripi-pack-npu --mode moe-q4m` (`128` is the packer default), decompress into your NPU cache directory as `tripi_moe.tnpu`, and run:
+#### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
+Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) bundles are attached to the [`v1.0.2` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.2) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense-27B) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
+# Example (MoE):
 gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz \
   > /path/to/model-npu/tripi_moe.tnpu
+
+# Example (Dense-27B Qwen3.8-27B):
+gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
+  > /path/to/qwen38-npu/tripi_dense27b.tnpu
 ```
 
-| Release Asset (`.tnpu.gz`) | Target Models (any GGUF quant) | `--split-e` | Geometry (`nl / H / FF / NE / TOPK`) | Slot Ladder |
-| :--- | :--- | :---: | :--- | :--- |
-| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split112.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B (low-RAM / Q4) | `112` | `40 / 2048 / 512 / 256 / 8` | `80..240` |
-| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B (**packer default**) | `128` | `40 / 2048 / 512 / 256 / 8` | `64..288` |
-| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split144.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B | `144` | `40 / 2048 / 512 / 256 / 8` | `80..304` |
-| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split160.tnpu.gz` | Qwen4-35B-A3B (`IQ2_S`), Qwen3.5-35B-A3B | `160` | `40 / 2048 / 512 / 256 / 8` | `64..320` |
-| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` | Qwen4-35B-A3B (`GSQ-RCO`) | `176` | `40 / 2048 / 512 / 256 / 8` | `64..352` |
-| `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` | MiniCPM5-15B-A2.5B (`TOPK=16` folds 2x into `K=8`) | `112` | `27 / 2048 / 512 / 160 / 8 (16)` | `64..288` |
-| `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split128.tnpu.gz` | MiniCPM5-15B-A2.5B (**packer default**) | `128` | `27 / 2048 / 512 / 160 / 8 (16)` | `80..304` |
-| `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` | Qwen3-30B-A3B | `64` | `48 / 2048 / 768 / 128 / 8` | `64..224` |
-| `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split80.tnpu.gz` | Qwen3-30B-A3B | `80` | `48 / 2048 / 768 / 128 / 8` | `80..240` |
+| Model Family (supported GGUF quants) | Packer Mode & Flags | Geometry (`nl / H / FF / NE / TOPK`) | Prebuilt Weight-Free Release Asset |
+| :--- | :--- | :--- | :--- |
+| **Qwen3.5-35B-A3B, Qwen4-35B-A3B** (low-RAM / Q4_K_S / Q4_K_M) | `moe-q4m --split-e 112` | `40 / 2048 / 512 / 256 / 8` (ladder `80..240`) | `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split112.tnpu.gz` |
+| **Qwen3.5-35B-A3B, Qwen4-35B-A3B** (**packer default**) | `moe-q4m --split-e 128` | `40 / 2048 / 512 / 256 / 8` (ladder `64..288`) | `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` |
+| **Qwen3.5-35B-A3B, Qwen4-35B-A3B** | `moe-q4m --split-e 144` | `40 / 2048 / 512 / 256 / 8` (ladder `80..304`) | `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split144.tnpu.gz` |
+| **Qwen4-35B-A3B (`IQ2_S`), Qwen3.5-35B-A3B** | `moe-q4m --split-e 160` | `40 / 2048 / 512 / 256 / 8` (ladder `64..320`) | `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split160.tnpu.gz` |
+| **Qwen4-35B-A3B (`GSQ-RCO`)** | `moe-q4m --split-e 176` | `40 / 2048 / 512 / 256 / 8` (ladder `64..352`) | `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` |
+| **MiniCPM5-15B-A2.5B** (`TOPK=16` folds 2x into `K=8`) | `moe-q4m --split-e 112` | `27 / 2048 / 512 / 160 / 8 (16)` (`1` leading dense; ladder `64..288`) | `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` |
+| **MiniCPM5-15B-A2.5B** (**packer default**) | `moe-q4m --split-e 128` | `27 / 2048 / 512 / 160 / 8 (16)` (`1` leading dense; ladder `80..304`) | `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split128.tnpu.gz` |
+| **Qwen3-30B-A3B** | `moe-q4m --split-e 64` | `48 / 2048 / 768 / 128 / 8` (ladder `64..224`) | `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` |
+| **Qwen3-30B-A3B** | `moe-q4m --split-e 80` | `48 / 2048 / 768 / 128 / 8` (ladder `80..240`) | `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split80.tnpu.gz` |
+| **Qwen3.8-27B** (`Q4_K_M`, `Q4_K_S`, etc.) | `dense-q4t --ff-npu 9984 --attn-npu 6144` | `64 / 5120 / 17408` (`wo_npu=0, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` |
+| **Qwen3.8-27B** (extended attn+wo split) | `dense-q4t --ff-npu 9984 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn8064_wo2304_hdmd0.tnpu.gz` |
+| **Ternary-Bonsai-2.5-27B, Loyal 6GB** (`PQ2_0` / `TQ1_0`) | `dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=1024`) | `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` |
+| **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (embeds model norm vectors) |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
 Pre-index a code repository or document tree into a `MongrelDB v0.70.0` store (with optional HNSW embeddings and Repo-PLD tokenization):

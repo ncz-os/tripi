@@ -271,9 +271,10 @@ static int dr_gguf_cat_q8(const TriPiGguf *gf, const char *const *names, int n_n
             for (int r = 0; r < n_r; r++) rids[r] = r;
             use_ids = rids;
         }
-        tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, use_ids, n_r, K,
-                                    wq + (size_t)cur_r * K, ws + (size_t)cur_r * nb);
+        int qrc = tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, use_ids, n_r, K,
+                                              wq + (size_t)cur_r * K, ws + (size_t)cur_r * nb);
         free(rids);
+        if (qrc != 0) { free(wq); free(ws); return -1; }
         cur_r += n_r;
     }
     *out_wq = wq; *out_ws = ws;

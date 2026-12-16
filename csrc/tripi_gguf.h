@@ -127,6 +127,9 @@ const TriPiGgufTensor *tripi_gguf_find_tensor(const TriPiGguf *g, const char *na
 const TriPiGgufTensor *tripi_gguf_find_tensor_fmt(const TriPiGguf *g, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 
+/* Shared base transformer block count excluding trailing MTP/NextN layers */
+int         tripi_gguf_base_block_count(const TriPiGguf *g, int *out_n_mtp);
+
 /* GGML type geometry and FP32 dequantization */
 int         tripi_ggml_type_info(int32_t ggml_type, const char **out_name, uint32_t *out_blk_e, uint32_t *out_blk_b);
 int         tripi_gguf_dequant_f32(const TriPiGgufTensor *t, float *out);

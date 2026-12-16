@@ -959,6 +959,28 @@ int tripi_gguf_dequant_f32(const TriPiGgufTensor *t, float *out) {
     }
 }
 
+int tripi_gguf_base_block_count(const TriPiGguf *g, int *out_n_mtp) {
+    if (out_n_mtp) *out_n_mtp = 0;
+    if (!g) return 0;
+    int raw_nl = (int)tripi_gguf_arch_i64(g, "block_count", 0);
+    int n_mtp  = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
+    if (n_mtp <= 0 && raw_nl > 1 &&
+        tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", raw_nl - 1) != NULL) {
+        n_mtp = 1;
+    }
+    int nl = raw_nl;
+    if (n_mtp > 0 && raw_nl > n_mtp) {
+        int cand = raw_nl - n_mtp;
+        if (tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", cand) != NULL ||
+            (tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_norm.weight", cand) == NULL &&
+             tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate_exps.weight", cand) == NULL)) {
+            nl = cand;
+        }
+    }
+    if (out_n_mtp) *out_n_mtp = n_mtp;
+    return nl;
+}
+
 float *tripi_gguf_alloc_f32(const TriPiGguf *g, const char *name, size_t *out_ne) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
     if (!t) return NULL;

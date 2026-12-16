@@ -332,9 +332,10 @@ int     tripi_v2_moe_set_solospec_mask(
 void    tripi_v2_moe_commit_spec_path(const int32_t *node_path, int pos0, int path_len);
 
 // Fast 8-core NEON dequant/quant utilities (powers zero-RAM drafter & 256E NPU packing!)
+int     tripi_v2_row_type_supported(int ggml_type, int K);
 void    tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32);
-void    tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
-void    tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
+int     tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
+int     tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
 
 // Exact PrismML Hadamard Activation Rotation (Ternary-Bonsai-2.5-27B PQ2_0 / Q2_0!)
 #define TRIPI_HDMD_WQ     (1u << 0)

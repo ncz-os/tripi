@@ -2564,8 +2564,10 @@ int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_nam
             char wp[1024];
             struct stat wst;
             snprintf(wp, sizeof(wp), "%s/%s", npu_cache_dir, (const char *)(pay + bdescs[i].init_off));
-            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size < bdescs[i].nbytes) {
-                set_err(err_buf, err_cap, "missing/short %s (need %llu B)", wp, (unsigned long long)bdescs[i].nbytes);
+            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != bdescs[i].nbytes) {
+                set_err(err_buf, err_cap, "missing/wrong-size %s (got %lld, need %llu B)",
+                        wp, (stat(wp, &wst) == 0 ? (long long)wst.st_size : -1LL),
+                        (unsigned long long)bdescs[i].nbytes);
                 munmap(mm, (size_t)st.st_size); return -26;
             }
         }

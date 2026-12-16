@@ -1385,6 +1385,38 @@ static inline void tripi_dequant_row(const uint8_t * restrict w_row, int ggml_ty
 #define TRIPI_FMT_Q3K_FAST 104
 #endif
 
+static inline int tripi_ggml_row_type_supported(int ggml_type, int K) {
+    if (K <= 0) return 0;
+    int be = 0;
+    switch (ggml_type) {
+        case TRIPI_GGML_F32:
+        case TRIPI_GGML_F16:
+        case TRIPI_GGML_BF16:    be = 1;   break;
+        case TRIPI_GGML_Q4_0:
+        case TRIPI_GGML_Q5_0:
+        case TRIPI_GGML_Q8_0:
+        case TRIPI_GGML_IQ4_NL:
+        case TRIPI_GGML_MXFP4:   be = 32;  break;
+        case TRIPI_GGML_Q2_0:    be = 64;  break;
+        case TRIPI_GGML_PQ2_0:   be = 128; break;
+        case TRIPI_GGML_Q2_K:
+        case TRIPI_GGML_Q3_K:
+        case TRIPI_GGML_Q4_K:
+        case TRIPI_GGML_Q5_K:
+        case TRIPI_GGML_Q6_K:
+        case TRIPI_GGML_IQ2_XXS:
+        case TRIPI_GGML_IQ2_XS:
+        case TRIPI_GGML_IQ3_XXS:
+        case TRIPI_GGML_IQ3_S:
+        case TRIPI_GGML_IQ2_S:
+        case TRIPI_GGML_IQ4_XS:
+        case TRIPI_GGML_IQ1_M:
+        case TRIPI_GGML_TQ1_0:   be = 256; break;
+        default: return 0;
+    }
+    return (K % be) == 0 ? 1 : 0;
+}
+
 static inline size_t tripi_ggml_row_bytes(int ggml_type, int K) {
     switch (ggml_type) {
         case TRIPI_GGML_F32:     return (size_t)K * 4;

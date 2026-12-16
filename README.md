@@ -96,7 +96,7 @@ Start the Pure-C OpenAI-compatible HTTP/SSE server with optional Cortex-A520 Mon
 
 ### Direct-C NPU and NVMe streaming
 
-For MoE models with a `.tnpu` binary replay pack (zero Python/TinyGrad):
+For MoE models with a `.tnpu` binary replay pack:
 
 ```bash
 ./build/tripi-cli -m /path/to/Qwen4-35B-A3B-00001-of-00002.gguf \

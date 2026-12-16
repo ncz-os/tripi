@@ -400,11 +400,31 @@ void tripi_jb_free(TriPiJsonBuf *jb) {
 }
 
 static void jb_ensure(TriPiJsonBuf *jb, size_t extra) {
+    if (!jb || !jb->buf) return;
+    if (extra > SIZE_MAX - jb->len - 1u) {
+        free(jb->buf);
+        jb->buf = NULL;
+        jb->len = jb->cap = 0;
+        return;
+    }
     if (jb->len + extra + 1 <= jb->cap) return;
     size_t ncap = jb->cap ? jb->cap : 256;
-    while (jb->len + extra + 1 > ncap) ncap *= 2;
+    while (jb->len + extra + 1 > ncap) {
+        if (ncap > SIZE_MAX / 2u) {
+            free(jb->buf);
+            jb->buf = NULL;
+            jb->len = jb->cap = 0;
+            return;
+        }
+        ncap *= 2;
+    }
     char *nb = (char *)realloc(jb->buf, ncap);
-    if (!nb) return;
+    if (!nb) {
+        free(jb->buf);
+        jb->buf = NULL;
+        jb->len = jb->cap = 0;
+        return;
+    }
     jb->buf = nb;
     jb->cap = ncap;
 }
@@ -440,7 +460,12 @@ void tripi_jb_printf(TriPiJsonBuf *jb, const char *fmt, ...) {
         tripi_jb_raw(jb, tmp, (size_t)n);
     } else {
         char *big = (char *)malloc((size_t)n + 1);
-        if (!big) return;
+        if (!big) {
+            free(jb->buf);
+            jb->buf = NULL;
+            jb->len = jb->cap = 0;
+            return;
+        }
         va_start(ap, fmt);
         vsnprintf(big, (size_t)n + 1, fmt, ap);
         va_end(ap);

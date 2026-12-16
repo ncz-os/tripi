@@ -10364,6 +10364,7 @@ typedef struct {
     float          *out_f32;
     int8_t         *out_q;
     uint16_t       *out_d;
+    _Atomic int     err;
 } V2RowConvCtx;
 
 static void v2_row_conv_task(int tid, int nt, void *p) {
@@ -10372,7 +10373,21 @@ static void v2_row_conv_task(int tid, int nt, void *p) {
     int r0 = (int)(((int64_t)c->n_rows * tid) / nt);
     int r1 = (int)(((int64_t)c->n_rows * (tid + 1)) / nt);
     if (r0 >= r1) return;
-    float *tmp = (c->mode == 0) ? NULL : (float *)malloc((size_t)K * sizeof(float));
+    float stk_tmp[4096];
+    float *heap_tmp = NULL;
+    float *tmp = NULL;
+    if (c->mode != 0) {
+        if (K <= 4096) {
+            tmp = stk_tmp;
+        } else {
+            heap_tmp = (float *)malloc((size_t)K * sizeof(float));
+            if (!heap_tmp) {
+                atomic_store(&c->err, -1);
+                return;
+            }
+            tmp = heap_tmp;
+        }
+    }
     for (int i = r0; i < r1; i++) {
         int sr = c->row_ids ? c->row_ids[i] : i;
         if (c->mode == 0) {
@@ -10389,25 +10404,34 @@ static void v2_row_conv_task(int tid, int nt, void *p) {
             v2_f32_row_to_q8_0(tmp, K, c->out_q + (size_t)i * K, c->out_d + (size_t)i * nb);
         }
     }
-    free(tmp);
+    free(heap_tmp);
+}
+
+int tripi_v2_row_type_supported(int ggml_type, int K) {
+    return tripi_ggml_row_type_supported(ggml_type, K);
 }
 
 void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL };
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
 }
 
-void tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d };
+int tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
+    if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0 ||
+        !tripi_ggml_row_type_supported(type, K)) return -1;
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
+    return atomic_load(&c.err);
 }
 
-void tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
-    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d };
+int tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
+    if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0) return -1;
+    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
+    return atomic_load(&c.err);
 }
 
 // ============================================================================

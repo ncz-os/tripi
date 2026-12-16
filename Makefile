@@ -102,8 +102,8 @@ $(BUILD)/tripi-pack-stream: csrc/tripi_pack_stream.c csrc/tripi_gguf.c csrc/trip
 $(BUILD)/tripi-pack-npu: csrc/tripi_pack_npu.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c csrc/tripi_gguf.h csrc/tripi_hash.h csrc/tripi_json.h csrc/tripi_v2.h csrc/tripi_version.h $(BUILD)/libtripi_v2.so | $(BUILD)
 	$(CC) $(CFLAGS) csrc/tripi_pack_npu.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c -L$(BUILD) -Wl,-rpath,'$$ORIGIN' -ltripi_v2 -lm -pthread -o $@
 
-$(BUILD)/tripi-build-tnpu: csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_v3_asm.h csrc/tripi_g4_kernels.c csrc/tripi_g4_kernels.h csrc/tripi_hash.c csrc/tripi_hash.h csrc/tripi_json.c csrc/tripi_json.h csrc/tripi_npu.h $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_g4_kernels.c csrc/tripi_hash.c csrc/tripi_json.c -L$(BUILD) -Wl,-rpath,'$$ORIGIN' -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-build-tnpu: csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_v3_asm.h csrc/tripi_g4_kernels.c csrc/tripi_g4_kernels.h csrc/tripi_gguf.c csrc/tripi_gguf.h csrc/tripi_hash.c csrc/tripi_hash.h csrc/tripi_json.c csrc/tripi_json.h csrc/tripi_npu.h csrc/tripi_version.h $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_g4_kernels.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c -L$(BUILD) -Wl,-rpath,'$$ORIGIN' -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-bench: csrc/tripi_bench.c csrc/tripi_pmu.h csrc/tripi_recall_plan.c csrc/tripi_recall_plan.h $(PUREC_SRCS) $(PUREC_HDRS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(PROV_DEFS) csrc/tripi_bench.c csrc/tripi_recall_plan.c $(PUREC_SRCS) -L$(BUILD) -Wl,-rpath,'$$ORIGIN' -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
@@ -113,10 +113,10 @@ $(BUILD)/tripi-test: csrc/tripi_test.c csrc/tripi_scheduler.c csrc/tripi_schedul
 
 .PHONY: test strict-test bench sanitize
 TEST_ARGS := $(if $(FILTER),--filter $(FILTER),)
-test: check-version $(BUILD)/tripi-test $(LIBS) $(SPVS)
+test: check-version $(BUILD)/tripi-test $(BUILD)/tripi-pack-npu $(BUILD)/tripi-build-tnpu $(LIBS) $(SPVS)
 	./$(BUILD)/tripi-test $(TEST_ARGS)
 
-strict-test: check-version $(BUILD)/tripi-test $(LIBS) $(SPVS)
+strict-test: check-version $(BUILD)/tripi-test $(BUILD)/tripi-pack-npu $(BUILD)/tripi-build-tnpu $(LIBS) $(SPVS)
 	./$(BUILD)/tripi-test --strict-board $(TEST_ARGS)
 
 bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
@@ -145,8 +145,14 @@ SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)
 $(BUILD_SAN)/tripi-test-san: csrc/tripi_test.c csrc/tripi_scheduler.c csrc/tripi_recall_plan.c $(PUREC_SRCS) $(PUREC_HDRS) $(SAN_LIBS) | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) csrc/tripi_test.c csrc/tripi_scheduler.c csrc/tripi_recall_plan.c $(PUREC_SRCS) -L$(BUILD_SAN) -Wl,-rpath,'$$ORIGIN' -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
+$(BUILD_SAN)/tripi-pack-npu-san: csrc/tripi_pack_npu.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c csrc/tripi_gguf.h csrc/tripi_hash.h csrc/tripi_json.h csrc/tripi_v2.h csrc/tripi_version.h $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) csrc/tripi_pack_npu.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c -L$(BUILD_SAN) -Wl,-rpath,'$$ORIGIN' -ltripi_v2 -lm -pthread -o $@
+
+$(BUILD_SAN)/tripi-build-tnpu-san: csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_v3_asm.h csrc/tripi_g4_kernels.c csrc/tripi_g4_kernels.h csrc/tripi_gguf.c csrc/tripi_gguf.h csrc/tripi_hash.c csrc/tripi_hash.h csrc/tripi_json.c csrc/tripi_json.h csrc/tripi_npu.h csrc/tripi_version.h $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) csrc/tripi_build_tnpu.c csrc/tripi_v3_asm.c csrc/tripi_g4_kernels.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c -L$(BUILD_SAN) -Wl,-rpath,'$$ORIGIN' -ltripi_npu -ldl -lm -pthread -o $@
+
 SAN_ENV := ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
-sanitize: check-version $(BUILD_SAN)/tripi-test-san
+sanitize: check-version $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-pack-npu-san $(BUILD_SAN)/tripi-build-tnpu-san
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter json_parser_writer_fuzz
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pld_l1_l2_sentinels
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pld_concurrent_snapshots
@@ -156,6 +162,7 @@ sanitize: check-version $(BUILD_SAN)/tripi-test-san
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter planner_policy_mem_0c
+	$(SAN_ENV) TRIPI_TEST_PACK_BIN=./$(BUILD_SAN)/tripi-pack-npu-san TRIPI_TEST_BUILD_BIN=./$(BUILD_SAN)/tripi-build-tnpu-san ./$(BUILD_SAN)/tripi-test-san --filter npu_packers_2b2
 
 $(BUILD)/arch_bench: csrc/arch_bench.c $(SPVS) | $(BUILD)
 	$(CC) $(CFLAGS) csrc/arch_bench.c -o $@ $(LDFLAGS)

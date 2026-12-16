@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -140,7 +141,7 @@ struct TriPiGemma4Runner {
     uint16_t        *rebase_tmp_k;  /* [576 * 256] fp16 for local SWA ring relocation */
     uint16_t        *rebase_tmp_v;
     float           *head_h_norm;   /* [12 * G4_H] f32 for exact CPU full-logits sampling */
-    int32_t          avail_geoms[8];
+    int32_t          avail_geoms[16];
     int32_t          n_avail_geoms;
 };
 
@@ -375,16 +376,23 @@ static uint8_t *mmap_readonly_file(const char *path, size_t *out_sz) {
     return (uint8_t *)mm;
 }
 
-/* Cold Pure-C dequant Q8_0 GGUF rows [r0..r1) -> separate int8 wq + fp16 ws arrays */
+/* Cold Pure-C dequant GGUF rows [r0..r0+n_rows) -> separate int8 wq + fp16 ws arrays */
 static int extract_gguf_q8_slice(const TriPiGgufTensor *t, int r0, int n_rows, int K,
                                  int8_t *out_wq, uint16_t *out_ws) {
-    if (!t || !t->ptr) return -1;
+    if (!t || !t->ptr || r0 < 0 || n_rows <= 0 || K <= 0) return -1;
+    if (t->ndims < 2 || t->dims[0] != (uint64_t)K ||
+        (uint64_t)r0 + (uint64_t)n_rows > t->dims[1]) return -1;
+    if (!tripi_v2_row_type_supported(t->ggml_type, K)) return -1;
+    uint32_t bs = 0, tb = 0;
+    if (tripi_ggml_type_info(t->ggml_type, NULL, &bs, &tb) != 0 || bs == 0 || (uint32_t)K % bs != 0) return -1;
+    uint64_t need_bytes = ((uint64_t)r0 + (uint64_t)n_rows) * ((uint64_t)K / (uint64_t)bs) * (uint64_t)tb;
+    if (t->nbytes < need_bytes) return -1;
     int32_t *rids = (int32_t *)malloc((size_t)n_rows * sizeof(int32_t));
     if (!rids) return -1;
     for (int i = 0; i < n_rows; i++) rids[i] = r0 + i;
-    tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, rids, n_rows, K, out_wq, out_ws);
+    int rc = tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, rids, n_rows, K, out_wq, out_ws);
     free(rids);
-    return 0;
+    return rc;
 }
 
 /* Cold Pure-C fallback: pack one linear weight slice [min_n0..N_tot) from GGUF into Q8_i8mm4 or Q4_g128 */
@@ -439,9 +447,13 @@ static int cold_pack_chain_slot(TriPiGemma4Runner *r, const TriPiGguf *gguf, int
         int hi = (N_tot < cur_off + tn) ? (N_tot - cur_off) : tn;
         if (hi > lo) {
             int dst_r = cur_off + lo - min_n0;
-            extract_gguf_q8_slice(ts[i], lo, hi - lo, K,
-                                  wq + (size_t)dst_r * (size_t)K,
-                                  ws + (size_t)dst_r * (size_t)(K / 32));
+            if (extract_gguf_q8_slice(ts[i], lo, hi - lo, K,
+                                      wq + (size_t)dst_r * (size_t)K,
+                                      ws + (size_t)dst_r * (size_t)(K / 32)) != 0) {
+                free(wq);
+                free(ws);
+                return -1;
+            }
         }
         cur_off += tn;
     }
@@ -802,7 +814,11 @@ static int g4_setup_split_weights_and_chains(TriPiGemma4Runner *r, const char *c
             int8_t   *cwq = (int8_t   *)aligned64_alloc((size_t)cold_N * (size_t)G4_H);
             uint16_t *cws = (uint16_t *)aligned64_alloc((size_t)cold_N * (size_t)(G4_H / 32) * 2u);
             if (!cwq || !cws) { free(cwq); free(cws); set_err(err, err_cap, "OOM cold head"); return -1; }
-            extract_gguf_q8_slice(emb, (int)cold_off, (int)cold_N, G4_H, cwq, cws);
+            if (extract_gguf_q8_slice(emb, (int)cold_off, (int)cold_N, G4_H, cwq, cws) != 0) {
+                free(cwq); free(cws);
+                set_err(err, err_cap, "failed to extract cold head rows from token_embd.weight");
+                return -1;
+            }
             int cfmt = (head_fmt == 1) ? 1 : 0;
             int rc = r->fn_head_init_fmt(sd, G4_H, 0, 0, NULL, NULL, cold_off, cold_N, cwq, cws, r->head_splits, cfmt);
             free(cwq); free(cws);
@@ -877,8 +893,13 @@ static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t po
     return 0;
 }
 
-static void g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, const float *embeds_opt,
-                            int m_geom, int n_real, bool need_ple) {
+static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, const float *embeds_opt,
+                           int m_geom, int n_real, bool need_ple) {
+    if (!embeds_opt || (need_ple && r->ple_tok_ptr && r->npu_info.va_ple_tok)) {
+        for (int m = 0; m < m_geom; m++) {
+            if (ids_padded[m] < 0 || ids_padded[m] >= r->info.vocab) return -1;
+        }
+    }
     const float emb_sc = sqrtf((float)G4_H);
     const float ple_sc = sqrtf((float)G4_PLE);
     float *va_x = (float *)r->npu_info.va_x_in;
@@ -888,24 +909,46 @@ static void g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, con
             memcpy(va_x + (size_t)i * G4_H, embeds_opt + (size_t)(n_real - 1) * G4_H, (size_t)G4_H * sizeof(float));
         }
         if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * G4_H * sizeof(float));
-    } else if (r->fn_stage_q8) {
+    } else if (r->emb_type == 8 && r->fn_stage_q8) {
         r->fn_stage_q8(va_x, r->emb_ptr, ids_padded, m_geom, G4_H, G4_H, emb_sc);
-    } else {
+    } else if (r->emb_type == 8) {
         stage_q8_rows_fallback(va_x, r->emb_ptr, ids_padded, m_geom, G4_H, G4_H, emb_sc);
+    } else {
+        tripi_v2_dequant_rows_f32(r->emb_ptr, r->emb_type, ids_padded, m_geom, G4_H, va_x);
+        const size_t n_el = (size_t)m_geom * (size_t)G4_H;
+        for (size_t i = 0; i < n_el; i++) va_x[i] *= emb_sc;
+        if (r->fn_clean) r->fn_clean(va_x, n_el * sizeof(float));
     }
 
     if (need_ple && r->ple_tok_ptr && r->npu_info.va_ple_tok) {
         float *va_pt = (float *)r->npu_info.va_ple_tok;
-        if (r->fn_stage_q8) {
-            r->fn_stage_q8(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, G4_NL * G4_PLE, ple_sc);
+        const int want_cols = G4_NL * G4_PLE;
+        if (r->ple_tok_type == 8 && r->fn_stage_q8) {
+            r->fn_stage_q8(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, want_cols, ple_sc);
+        } else if (r->ple_tok_type == 8) {
+            stage_q8_rows_fallback(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, want_cols, ple_sc);
+        } else if (r->ple_tok_cols == want_cols) {
+            tripi_v2_dequant_rows_f32(r->ple_tok_ptr, r->ple_tok_type, ids_padded, m_geom, want_cols, va_pt);
+            const size_t n_el = (size_t)m_geom * (size_t)want_cols;
+            for (size_t i = 0; i < n_el; i++) va_pt[i] *= ple_sc;
+            if (r->fn_clean) r->fn_clean(va_pt, n_el * sizeof(float));
         } else {
-            stage_q8_rows_fallback(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, G4_NL * G4_PLE, ple_sc);
+            float *tmp = (float *)malloc((size_t)r->ple_tok_cols * sizeof(float));
+            if (!tmp) return -1;
+            for (int m = 0; m < m_geom; m++) {
+                tripi_v2_dequant_rows_f32(r->ple_tok_ptr, r->ple_tok_type, &ids_padded[m], 1, r->ple_tok_cols, tmp);
+                float *dst = va_pt + (size_t)m * (size_t)want_cols;
+                for (int c = 0; c < want_cols; c++) dst[c] = tmp[c] * ple_sc;
+            }
+            free(tmp);
+            if (r->fn_clean) r->fn_clean(va_pt, (size_t)m_geom * (size_t)want_cols * sizeof(float));
         }
     }
+    return 0;
 }
 
 /* Compute exact full [vocab] FP32 logits on CPU from raw h_out row for stochastic sampling (temp > 0). */
-static void g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out_logits) {
+static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out_logits) {
     double ss = 0.0;
     for (int i = 0; i < G4_H; i++) ss += (double)h_raw[i] * (double)h_raw[i];
     float inv = 1.0f / sqrtf((float)(ss / (double)G4_H) + G4_EPS);
@@ -913,28 +956,49 @@ static void g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw,
     for (int i = 0; i < G4_H; i++) hn[i] = h_raw[i] * inv * r->out_norm[i];
 
     const int V = r->info.vocab;
-    if (r->fn_q8_0_fp32_logits) {
+    if (r->emb_type == 8 && r->fn_q8_0_fp32_logits) {
         r->fn_q8_0_fp32_logits(r->emb_ptr, hn, V, G4_H, out_logits);
-        return;
+        return 0;
     }
-    const size_t row_bytes = (size_t)(G4_H / 32) * 34u;
-    const int nb = G4_H / 32;
-    for (int v = 0; v < V; v++) {
-        const uint8_t *row = r->emb_ptr + (size_t)v * row_bytes;
-        float acc = 0.0f;
-        for (int b = 0; b < nb; b++) {
-            const uint8_t *blk = row + (size_t)b * 34u;
-            uint16_t sh = 0;
-            memcpy(&sh, blk, 2);
-            float sc = fp16_to_f32(sh);
-            const int8_t *qs = (const int8_t *)(blk + 2);
-            const float *xb = hn + (size_t)b * 32u;
-            float s0 = 0.0f;
-            for (int j = 0; j < 32; j++) s0 += (float)qs[j] * xb[j];
-            acc += s0 * sc;
+    if (r->emb_type == 8) {
+        const size_t row_bytes = (size_t)(G4_H / 32) * 34u;
+        const int nb = G4_H / 32;
+        for (int v = 0; v < V; v++) {
+            const uint8_t *row = r->emb_ptr + (size_t)v * row_bytes;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *blk = row + (size_t)b * 34u;
+                uint16_t sh = 0;
+                memcpy(&sh, blk, 2);
+                float sc = fp16_to_f32(sh);
+                const int8_t *qs = (const int8_t *)(blk + 2);
+                const float *xb = hn + (size_t)b * 32u;
+                float s0 = 0.0f;
+                for (int j = 0; j < 32; j++) s0 += (float)qs[j] * xb[j];
+                acc += s0 * sc;
+            }
+            out_logits[v] = acc;
         }
-        out_logits[v] = acc;
+        return 0;
     }
+    /* Generic GGUF quant fallback (Q4_K, Q5_K, Q6_K, F16, BF16, etc.) */
+    const int tile = 256;
+    float *wbuf = (float *)malloc((size_t)tile * (size_t)G4_H * sizeof(float));
+    int32_t rids[256];
+    if (!wbuf) return -1;
+    for (int v0 = 0; v0 < V; v0 += tile) {
+        int n = (v0 + tile <= V) ? tile : (V - v0);
+        for (int i = 0; i < n; i++) rids[i] = v0 + i;
+        tripi_v2_dequant_rows_f32(r->emb_ptr, r->emb_type, rids, n, G4_H, wbuf);
+        for (int i = 0; i < n; i++) {
+            const float *wr = wbuf + (size_t)i * (size_t)G4_H;
+            float acc = 0.0f;
+            for (int k = 0; k < G4_H; k++) acc += wr[k] * hn[k];
+            out_logits[v0 + i] = acc;
+        }
+    }
+    free(wbuf);
+    return 0;
 }
 
 /* 3-way NPU + Mali-G720 GPU + 7x Cortex-A720 argmax LM head (strictly guarded 1 <= m_geom <= 12!) */
@@ -948,7 +1012,7 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
     if (out_logits_opt) {
         for (int m = 0; m < n_real; m++) {
             float *lg = out_logits_opt + (size_t)m * (size_t)r->info.vocab;
-            g4_compute_full_logits_row(r, va_h + (size_t)m * G4_H, lg);
+            if (g4_compute_full_logits_row(r, va_h + (size_t)m * G4_H, lg) != 0) return -1;
             if (out_ids) {
                 int best = 0; float bv = lg[0];
                 for (int v = 1; v < r->info.vocab; v++) {
@@ -1099,7 +1163,7 @@ static double g4_est_kv_chunk_ms(int m, int pos) {
 int tripi_gemma4_plan_kv_chunks(const TriPiGemma4Runner *r, int n_tokens, int pos0, int max_pm,
                                 bool use_cont, int *out_chunks, int max_chunks) {
     if (!r || n_tokens <= 0 || !out_chunks || max_chunks <= 0) return -1;
-    int cand[8], nc = 0;
+    int cand[16], nc = 0;
     for (int i = 0; i < r->n_avail_geoms; i++) {
         int gm = r->avail_geoms[i];
         if (gm <= max_pm && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_KV_ONLY_15L, gm)) {
@@ -1181,6 +1245,10 @@ static int g4_pick_full_geom(const TriPiGemma4Runner *r, int rem, bool need_head
     if (cap >= 12 && rem >= 9 && rem != 16 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_FULL_35L, 12)) return 12;
     if (cap >= 8  && rem >= 5 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_FULL_35L, 8)) return 8;
     if (cap >= 4  && rem >= 2 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_FULL_35L, 4)) return 4;
+    for (int i = r->n_avail_geoms - 1; i >= 0; i--) {
+        int gm = r->avail_geoms[i];
+        if (gm <= cap && gm <= rem && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_FULL_35L, gm)) return gm;
+    }
     return 1;
 }
 
@@ -1223,7 +1291,7 @@ static int g4_run_chunk(TriPiGemma4Runner *r, const int32_t *ids, const float *e
     for (int i = 0; i < n_real; i++) pad_ids[i] = ids[i];
     for (int i = n_real; i < m_geom; i++) pad_ids[i] = ids[n_real - 1];
 
-    g4_stage_tokens(r, pad_ids, embeds_opt, m_geom, n_real, true);
+    if (g4_stage_tokens(r, pad_ids, embeds_opt, m_geom, n_real, true) != 0) return -1;
 
     int ple_kind = (kv_only && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_PLE_KV, m_geom))
                  ? TRIPI_G4_GRAPH_PLE_KV : TRIPI_G4_GRAPH_PLE;
@@ -1253,16 +1321,26 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
     double t0 = mono_sec();
 
     /* Prefer 4-complex split bundle when allowed and present; fall back to standalone tripi_gemma4.tnpu */
-    const char *bname = "tripi_gemma4.tnpu";
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    TriPiNpuGemma4 *npu = NULL;
     const char *sp_env = getenv("TRIPI_G4_SPLIT");
     if (allow_split && (!sp_env || atoi(sp_env) != 0)) {
         char sp[1024];
         struct stat st;
         snprintf(sp, sizeof(sp), "%s/tripi_gemma4_split.tnpu", npu_cache_dir);
-        if (stat(sp, &st) == 0 && S_ISREG(st.st_mode)) bname = "tripi_gemma4_split.tnpu";
+        if (stat(sp, &st) == 0 && S_ISREG(st.st_mode)) {
+            npu = tripi_npu_g4_open_file(npu_cache_dir, "tripi_gemma4_split.tnpu", err_buf, err_cap);
+        }
     }
-
-    TriPiNpuGemma4 *npu = tripi_npu_g4_open_file(npu_cache_dir, bname, err_buf, err_cap);
+    if (!npu) {
+        char base_err[256] = {0};
+        npu = tripi_npu_g4_open_file(npu_cache_dir, "tripi_gemma4.tnpu", base_err, sizeof(base_err));
+        if (npu) {
+            if (err_buf && err_cap > 0) err_buf[0] = '\0';
+        } else if (!err_buf || !err_buf[0]) {
+            set_err(err_buf, err_cap, "%s", base_err);
+        }
+    }
     if (!npu) return NULL;
 
     TriPiGemma4Runner *r = (TriPiGemma4Runner *)calloc(1, sizeof(TriPiGemma4Runner));
@@ -1293,8 +1371,8 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
         12ULL * 2ULL * (uint64_t)r->info.local_kv_ring  * G4_NKV * 256ULL * 2ULL +
          3ULL * 2ULL * (uint64_t)r->info.global_kv_ring * G4_NKV * 512ULL * 2ULL;
 
-    static const int cand_m[6] = { 1, 4, 8, 12, 24, 48 };
-    for (int i = 0; i < 6; i++) {
+    static const int cand_m[14] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 24, 48 };
+    for (int i = 0; i < 14; i++) {
         if (tripi_npu_g4_has_graph(npu, TRIPI_G4_GRAPH_FULL_35L, cand_m[i])) {
             r->avail_geoms[r->n_avail_geoms++] = cand_m[i];
         }
@@ -1304,10 +1382,27 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
     const TriPiGgufTensor *emb = tripi_gguf_find_tensor(gguf, "token_embd.weight");
     const TriPiGgufTensor *ple = tripi_gguf_find_tensor(gguf, "per_layer_token_embd.weight");
     const TriPiGgufTensor *on  = tripi_gguf_find_tensor(gguf, "output_norm.weight");
-    if (!emb || !ple || !on || emb->ggml_type != 8 || ple->ggml_type != 8) {
-        set_err(err_buf, err_cap, "Gemma-4 requires Q8_0 token_embd & per_layer_token_embd + output_norm in GGUF");
+    if (!emb || !ple || !on || !emb->ptr || !ple->ptr || r->info.vocab <= 0 ||
+        emb->ndims < 2 || ple->ndims < 2 ||
+        emb->dims[0] != (uint64_t)G4_H || emb->dims[1] != (uint64_t)r->info.vocab ||
+        ple->dims[1] != (uint64_t)r->info.vocab ||
+        ple->dims[0] < (uint64_t)(G4_NL * G4_PLE) || ple->dims[0] > (uint64_t)INT32_MAX ||
+        !tripi_v2_row_type_supported(emb->ggml_type, G4_H) ||
+        !tripi_v2_row_type_supported(ple->ggml_type, (int)ple->dims[0])) {
+        set_err(err_buf, err_cap, "Gemma-4 requires valid supported-quant token_embd, per_layer_token_embd, and output_norm matching bundle vocab=%d", r->info.vocab);
         tripi_gemma4_close(r);
         return NULL;
+    }
+    {
+        uint32_t e_bs = 0, e_tb = 0, p_bs = 0, p_tb = 0;
+        if (tripi_ggml_type_info(emb->ggml_type, NULL, &e_bs, &e_tb) != 0 || e_bs == 0 ||
+            tripi_ggml_type_info(ple->ggml_type, NULL, &p_bs, &p_tb) != 0 || p_bs == 0 ||
+            emb->nbytes < (uint64_t)r->info.vocab * ((uint64_t)G4_H / e_bs) * e_tb ||
+            ple->nbytes < (uint64_t)r->info.vocab * (ple->dims[0] / p_bs) * p_tb) {
+            set_err(err_buf, err_cap, "Gemma-4 embedding tensor storage size mismatch");
+            tripi_gemma4_close(r);
+            return NULL;
+        }
     }
     r->emb_ptr      = emb->ptr;
     r->emb_type     = emb->ggml_type;
@@ -1498,7 +1593,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
              * (c) Execute CONT_L14_34(M=1, pos = phys_pos - 1) with skip_kv_write=true on L14 */
             int32_t last_id = ids[n - 1];
             const float *last_emb = embeds_opt ? (embeds_opt + (size_t)(n - 1) * G4_H) : NULL;
-            g4_stage_tokens(r, &last_id, last_emb, 1, 1, true);
+            if (g4_stage_tokens(r, &last_id, last_emb, 1, 1, true) != 0) return -1;
             int rc = g4_exec_graph(r, TRIPI_G4_GRAPH_PLE, 1, 0, NULL);
             if (rc != 0) return rc;
 
@@ -1558,7 +1653,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
                 /* Compute full logits only for the final real row (a - 1) */
                 const float *va_h = (const float *)r->npu_info.va_h_out;
                 if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)gm * G4_H * sizeof(float));
-                g4_compute_full_logits_row(r, va_h + (size_t)(a - 1) * G4_H, out_logits_opt);
+                if (g4_compute_full_logits_row(r, va_h + (size_t)(a - 1) * G4_H, out_logits_opt) != 0) return -1;
                 if (out_tok) {
                     int best = 0; float bv = out_logits_opt[0];
                     for (int v = 1; v < r->info.vocab; v++) {
