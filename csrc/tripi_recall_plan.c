@@ -600,10 +600,17 @@ int tripi_recall_store_build_info(TriPiRecallStore *rs, char *out, size_t out_ca
     return 0;
 }
 
-static int32_t count_lines_in_range(const char *s, size_t from, size_t to) {
-    int32_t n = 0;
-    for (size_t i = from; i < to; i++) if (s[i] == '\n') n++;
-    return n;
+static void scan_lines_and_chars(const char *s, size_t from, size_t to,
+                                 int32_t *lines_io, size_t *chars_io) {
+    int32_t ln = *lines_io;
+    size_t ch = *chars_io;
+    for (size_t i = from; i < to; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') ln++;
+        if ((c & 0xC0u) != 0x80u) ch++;
+    }
+    *lines_io = ln;
+    *chars_io = ch;
 }
 
 int tripi_recall_store_ingest(
@@ -621,7 +628,8 @@ int tripi_recall_store_ingest(
     if (overlap_chars < 0 || overlap_chars >= chunk_chars) overlap_chars = chunk_chars / 6;
 
     int step = chunk_chars - overlap_chars;
-    size_t est_chunks = (text_len / (size_t)step) + 4u;
+    int eff_step = (step > 256) ? (step - 200) : ((step > 1) ? (step / 2) : 1);
+    size_t est_chunks = (text_len / (size_t)eff_step) + 8u;
 
     int64_t  *pos_s = (int64_t *)malloc(est_chunks * sizeof(int64_t));
     int64_t  *pos_e = (int64_t *)malloc(est_chunks * sizeof(int64_t));
@@ -649,12 +657,14 @@ int tripi_recall_store_ingest(
         return -1;
     }
 
+    /* Phase 1 (unlocked): O(N) chunking with rolling UTF-8/line counters, embeddings, and tokenization.
+     * Readers remain completely unblocked during heavy ingest preparation. */
     size_t n_rows = 0;
     size_t off = 0;
-    int64_t cur_pos = 0;
-
-    pthread_rwlock_wrlock(&rs->lock);
-    cur_pos = rs->next_pos;
+    size_t cur_off = 0;
+    int32_t cur_line = 1;
+    size_t cur_char = 0;
+    int64_t rel_pos = 0;
 
     while (off < text_len && n_rows < est_chunks) {
         off = tripi_utf8_snap_boundary(text, text_len, off);
@@ -672,17 +682,24 @@ int tripi_recall_store_ingest(
         end = tripi_utf8_snap_boundary(text, text_len, end);
         if (end <= off) end = text_len;
 
-        int32_t line_start = 1 + count_lines_in_range(text, 0, off);
-        int32_t line_end   = line_start + count_lines_in_range(text, off, end);
+        if (off > cur_off) {
+            scan_lines_and_chars(text, cur_off, off, &cur_line, &cur_char);
+            cur_off = off;
+        }
+        int32_t line_start = cur_line;
+        int32_t line_end   = cur_line;
+        size_t  char_start = cur_char;
+        size_t  char_end   = cur_char;
+        scan_lines_and_chars(text, off, end, &line_end, &char_end);
         if (end > off && text[end - 1] == '\n' && line_end > line_start) line_end--;
 
         ChunkMeta *cm = &cmeta[n_rows];
-        cm->chunk_id       = rs->next_cid + (int64_t)n_rows;
+        cm->chunk_id       = (int64_t)n_rows; /* rebased under write lock */
         snprintf(cm->doc_id, sizeof(cm->doc_id), "%s", (doc_id && doc_id[0]) ? doc_id : "session");
         cm->src_byte_start = (int64_t)off;
         cm->src_byte_end   = (int64_t)end;
-        cm->src_char_start = (int64_t)tripi_utf8_byte_to_char(text, text_len, off);
-        cm->src_char_end   = (int64_t)tripi_utf8_byte_to_char(text, text_len, end);
+        cm->src_char_start = (int64_t)char_start;
+        cm->src_char_end   = (int64_t)char_end;
         cm->src_line_start = line_start;
         cm->src_line_end   = line_end;
 
@@ -705,7 +722,6 @@ int tripi_recall_store_ingest(
         tb_len += piece_len;
         t_len[n_rows] = hdr_len + piece_len;
 
-        df_record_chunk(rs, (const char *)(t_buf + t_off[n_rows]), (size_t)t_len[n_rows]);
         if (rs->embed_dim > 0 && emb_buf) {
             recall_compute_embed(rs, (const char *)(t_buf + t_off[n_rows]), (size_t)t_len[n_rows],
                                  emb_buf + n_rows * (size_t)rs->embed_dim);
@@ -732,9 +748,9 @@ int tripi_recall_store_ingest(
                 free(ids);
             }
         }
-        pos_s[n_rows] = cur_pos;
-        pos_e[n_rows] = cur_pos + tok_cnt;
-        cur_pos += tok_cnt;
+        pos_s[n_rows] = rel_pos;
+        pos_e[n_rows] = rel_pos + tok_cnt;
+        rel_pos += tok_cnt;
         n_rows++;
 
         if (end >= text_len) break;
@@ -744,8 +760,18 @@ int tripi_recall_store_ingest(
         off = next_off;
     }
 
+    /* Phase 2 (locked): rebase IDs/positions, bulk-load into MongrelDB, update DF & chunk metadata. */
+    pthread_rwlock_wrlock(&rs->lock);
+    int64_t base_cid = rs->next_cid;
+    int64_t base_pos = rs->next_pos;
+    for (size_t i = 0; i < n_rows; i++) {
+        cmeta[i].chunk_id = base_cid + (int64_t)i;
+        pos_s[i] += base_pos;
+        pos_e[i] += base_pos;
+    }
+
     int32_t rc = rs->tr_bulk_load(
-        rs->tr_ctx, rs->tbl, rs->next_cid, n_rows,
+        rs->tr_ctx, rs->tbl, base_cid, n_rows,
         pos_s, pos_e,
         t_buf, tb_len, t_off, t_len,
         k_buf, kb_len, k_off, k_len,
@@ -753,10 +779,13 @@ int tripi_recall_store_ingest(
         (size_t)rs->embed_dim, 3 /* 3 Cortex-A520 cores (cpu2..4) */
     );
     if (rc == MDB_OK) {
+        for (size_t i = 0; i < n_rows; i++) {
+            df_record_chunk(rs, (const char *)(t_buf + t_off[i]), (size_t)t_len[i]);
+            meta_push(rs, &cmeta[i]);
+        }
         if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
-        for (size_t i = 0; i < n_rows; i++) meta_push(rs, &cmeta[i]);
-        rs->next_cid += (int64_t)n_rows;
-        rs->next_pos = cur_pos;
+        rs->next_cid = base_cid + (int64_t)n_rows;
+        rs->next_pos = base_pos + rel_pos;
     }
     pthread_rwlock_unlock(&rs->lock);
 

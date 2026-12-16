@@ -54,6 +54,7 @@ typedef int  (*g4_head_init_fmt_fn)(const char *, int, uint32_t, uint32_t, const
 typedef void (*g4_head_launch_fn)(const float *, const float *, float, int);
 typedef void (*g4_head_wait_fn)(int, float *, int32_t *, float *, int32_t *, double *, double *);
 typedef void (*g4_pack_q8_fn)(const int8_t *, const uint16_t *, int, int, uint8_t *);
+typedef void (*g4_q8_fp32_logits_fn)(const uint8_t *, const float *, int, int, float *);
 
 typedef struct {
     const uint8_t *ptr;
@@ -109,6 +110,7 @@ struct TriPiGemma4Runner {
     g4_head_wait_fn      fn_head_wait;
     g4_pack_q8_fn        fn_pack_i8mm4;
     g4_pack_q8_fn        fn_pack_q4_g128_gsq;
+    g4_q8_fp32_logits_fn fn_q8_0_fp32_logits;
 
     /* Zero-copy mmap'd tripi_packed chain & head bundles */
     uint8_t         *chain_mm;
@@ -494,6 +496,7 @@ static int g4_load_cix_symbols(TriPiGemma4Runner *r, const char *spv_dir, char *
     r->fn_head_wait       = (g4_head_wait_fn)dlsym(dl, "tripi_head_wait");
     r->fn_pack_i8mm4      = (g4_pack_q8_fn)dlsym(dl, "tripi_pack_i8mm4");
     r->fn_pack_q4_g128_gsq= (g4_pack_q8_fn)dlsym(dl, "tripi_pack_q4_g128_gsq_from_q8");
+    r->fn_q8_0_fp32_logits= (g4_q8_fp32_logits_fn)dlsym(dl, "tripi_q8_0_fp32_logits");
     if (!r->fn_init_pool || !r->fn_chain_arm || !r->fn_chain_wait || !r->fn_chain_cancel ||
         !r->fn_head_launch || !r->fn_head_wait || !r->fn_rebase_f16) {
         set_err(err, err_cap, "libtripi_cix.so missing required Gemma-4 symbols");
@@ -910,6 +913,10 @@ static void g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw,
     for (int i = 0; i < G4_H; i++) hn[i] = h_raw[i] * inv * r->out_norm[i];
 
     const int V = r->info.vocab;
+    if (r->fn_q8_0_fp32_logits) {
+        r->fn_q8_0_fp32_logits(r->emb_ptr, hn, V, G4_H, out_logits);
+        return;
+    }
     const size_t row_bytes = (size_t)(G4_H / 32) * 34u;
     const int nb = G4_H / 32;
     for (int v = 0; v < V; v++) {

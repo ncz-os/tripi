@@ -598,6 +598,7 @@ enum {
     JOB_BENCH_STEP = 5,
     JOB_PACK_Q4 = 6,
     JOB_DFLASH2 = 7,
+    JOB_LOGITS_Q8_FP32 = 8,
     JOB_STOP = -1
 };
 
@@ -809,6 +810,12 @@ static struct {
     const float    *pk_hdiag;
     uint8_t        *pk_dst;
     int             pk_N, pk_K, pk_use_gsq;
+
+    // Parallel Q8_0 x FP32 full-vocab logits job args (F1)
+    const uint8_t  *lq8_emb;
+    const float    *lq8_hn;
+    float          *lq8_out;
+    int             lq8_V, lq8_H;
 } S;
 
 // =========================================================================
@@ -3724,6 +3731,88 @@ static void worker_run_mtp_full_chain(WorkerState *w) {
 static void worker_run_dflash2(WorkerState *w);
 static void tripi_dflash2_free(void);
 
+static inline float q8_0_f16_scale(const uint8_t *blk) {
+    uint16_t sh;
+    memcpy(&sh, blk, 2);
+    __fp16 hf;
+    memcpy(&hf, &sh, 2);
+    return (float)hf;
+}
+
+static inline float32x4_t q8_0_block_dot_f32x4(const uint8_t *blk,
+                                               float32x4_t x0, float32x4_t x1, float32x4_t x2, float32x4_t x3,
+                                               float32x4_t x4, float32x4_t x5, float32x4_t x6, float32x4_t x7) {
+    const int8_t *qs = (const int8_t *)(blk + 2);
+    int8x16_t q0 = vld1q_s8(qs);
+    int8x16_t q1 = vld1q_s8(qs + 16);
+    int16x8_t h0 = vmovl_s8(vget_low_s8(q0));
+    int16x8_t h1 = vmovl_s8(vget_high_s8(q0));
+    int16x8_t h2 = vmovl_s8(vget_low_s8(q1));
+    int16x8_t h3 = vmovl_s8(vget_high_s8(q1));
+    float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))),  x0);
+    float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))), x1);
+    s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))),  x2);
+    s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))), x3);
+    s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(h2))),  x4);
+    s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(h2))), x5);
+    s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(h3))),  x6);
+    s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(h3))), x7);
+    return vaddq_f32(s0, s1);
+}
+
+static void q8_0_fp32_logits_range(const uint8_t *emb, const float *hn, int v0, int v1, int H, float *out) {
+    const int nb = H / 32;
+    const size_t row_bytes = (size_t)nb * 34u;
+    int v = v0;
+    for (; v + 4 <= v1; v += 4) {
+        const uint8_t *r0 = emb + (size_t)(v + 0) * row_bytes;
+        const uint8_t *r1 = emb + (size_t)(v + 1) * row_bytes;
+        const uint8_t *r2 = emb + (size_t)(v + 2) * row_bytes;
+        const uint8_t *r3 = emb + (size_t)(v + 3) * row_bytes;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < nb; b++) {
+            const size_t boff = (size_t)b * 34u;
+            if (b + 4 < nb) {
+                __builtin_prefetch(r0 + boff + 136u, 0, 0);
+                __builtin_prefetch(r1 + boff + 136u, 0, 0);
+                __builtin_prefetch(r2 + boff + 136u, 0, 0);
+                __builtin_prefetch(r3 + boff + 136u, 0, 0);
+            }
+            const float *xb = hn + (size_t)b * 32u;
+            float32x4_t x0 = vld1q_f32(xb +  0), x1 = vld1q_f32(xb +  4);
+            float32x4_t x2 = vld1q_f32(xb +  8), x3 = vld1q_f32(xb + 12);
+            float32x4_t x4 = vld1q_f32(xb + 16), x5 = vld1q_f32(xb + 20);
+            float32x4_t x6 = vld1q_f32(xb + 24), x7 = vld1q_f32(xb + 28);
+            const uint8_t *b0 = r0 + boff, *b1 = r1 + boff, *b2 = r2 + boff, *b3 = r3 + boff;
+            a0 = vfmaq_n_f32(a0, q8_0_block_dot_f32x4(b0, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b0));
+            a1 = vfmaq_n_f32(a1, q8_0_block_dot_f32x4(b1, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b1));
+            a2 = vfmaq_n_f32(a2, q8_0_block_dot_f32x4(b2, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b2));
+            a3 = vfmaq_n_f32(a3, q8_0_block_dot_f32x4(b3, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b3));
+        }
+        out[v + 0] = vaddvq_f32(a0);
+        out[v + 1] = vaddvq_f32(a1);
+        out[v + 2] = vaddvq_f32(a2);
+        out[v + 3] = vaddvq_f32(a3);
+    }
+    for (; v < v1; v++) {
+        const uint8_t *r0 = emb + (size_t)v * row_bytes;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < nb; b++) {
+            const float *xb = hn + (size_t)b * 32u;
+            float32x4_t x0 = vld1q_f32(xb +  0), x1 = vld1q_f32(xb +  4);
+            float32x4_t x2 = vld1q_f32(xb +  8), x3 = vld1q_f32(xb + 12);
+            float32x4_t x4 = vld1q_f32(xb + 16), x5 = vld1q_f32(xb + 20);
+            float32x4_t x6 = vld1q_f32(xb + 24), x7 = vld1q_f32(xb + 28);
+            const uint8_t *b0 = r0 + (size_t)b * 34u;
+            a0 = vfmaq_n_f32(a0, q8_0_block_dot_f32x4(b0, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b0));
+        }
+        out[v] = vaddvq_f32(a0);
+    }
+}
+
 // =========================================================================
 // Unified Persistent Worker Loop (0% idle CPU via futex!)
 // =========================================================================
@@ -3753,6 +3842,12 @@ static void *pool_worker_fn(void *arg) {
             if (q0 < q1) pack_q4_g128_from_q8_range(S.pk_wq, S.pk_ws, S.pk_scol, S.pk_hdiag, q0, q1, S.pk_K, S.pk_dst, S.pk_use_gsq);
         }
         else if (jt == JOB_DFLASH2) worker_run_dflash2(w);
+        else if (jt == JOB_LOGITS_Q8_FP32) {
+            int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
+            int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
+            if (w->tid == S.nt - 1) r1 = S.lq8_V;
+            if (r0 < r1) q8_0_fp32_logits_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H, S.lq8_out);
+        }
 
         int done = __atomic_add_fetch(&S.job_done, 1, __ATOMIC_RELEASE);
         if (done == S.nt) {
@@ -3859,6 +3954,21 @@ static void pack_q4_g128_from_q8_impl(const int8_t *wq_src, const uint16_t *ws_s
         return;
     }
     pack_q4_g128_from_q8_range(wq_src, ws_src, s_col, h_diag, 0, N / 4, K, dst, use_gsq);
+}
+
+void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int H, float *out_logits) {
+    if (!emb_q8_0 || !hn || !out_logits || V <= 0 || H <= 0 || (H & 31) != 0) return;
+    if (S.pool_ready && V >= 256) {
+        S.lq8_emb = emb_q8_0;
+        S.lq8_hn  = hn;
+        S.lq8_out = out_logits;
+        S.lq8_V   = V;
+        S.lq8_H   = H;
+        dispatch_pool(JOB_LOGITS_Q8_FP32);
+        wait_pool();
+        return;
+    }
+    q8_0_fp32_logits_range(emb_q8_0, hn, 0, V, H, out_logits);
 }
 
 // =========================================================================

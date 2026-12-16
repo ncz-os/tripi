@@ -92,8 +92,12 @@ struct TriPiTokenizer {
     uint8_t      *is_eos_id;      /* [vocab_size] */
     uint8_t      *skip_decode_id; /* [vocab_size] */
 
-    /* SPM Viterbi helpers */
+    /* SPM Viterbi helpers (F13: compact open-addressed byte trie) */
     uint32_t      max_spm_bytes;
+    uint64_t     *spm_trie_edges; /* ((uint64_t)parent << 32) | ((uint64_t)byte << 24) | child; 0 = empty */
+    uint32_t      spm_trie_mask;
+    int32_t      *spm_trie_tok;   /* [spm_trie_nodes]: first-occurrence valid tok_id or -1 */
+    uint32_t      spm_trie_nodes;
 
     int32_t       bos_id;
     int32_t       eos_id;
@@ -511,15 +515,102 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
     }
     free(is_ctrl);
 
-    /* SPM max byte length */
+    /* SPM max byte length + compact open-addressed byte trie (F13) */
     tok->max_spm_bytes = 1;
     if (tok->mode == TRIPI_TOK_MODE_SPM) {
+        size_t tot_spm_bytes = 0;
         for (int32_t i = 0; i < V; i++) {
             if (tok->tok_len[i] == 0 || tok->byte_id_to_val[i] >= 0) continue;
             if (tok->tok_types && tok->tok_types[i] == 3) continue;
             if (tok->tok_len[i] > tok->max_spm_bytes) tok->max_spm_bytes = tok->tok_len[i];
+            if (tok->tok_len[i] <= 128) tot_spm_bytes += tok->tok_len[i];
         }
         if (tok->max_spm_bytes > 128) tok->max_spm_bytes = 128;
+
+        /* Build open-addressed byte trie: node 1 = root, child in [2..16777215], edge==0 empty. */
+        uint32_t est_nodes = (uint32_t)(tot_spm_bytes < (size_t)V * 3u ? tot_spm_bytes + 64u : (size_t)V * 3u + 64u);
+        if (est_nodes < 1024u) est_nodes = 1024u;
+        uint32_t node_cap = est_nodes;
+        uint32_t edge_cap = next_pow2((uint64_t)est_nodes * 2u + 64u);
+        uint64_t *edges = (uint64_t *)calloc(edge_cap, sizeof(uint64_t));
+        int32_t  *ntok  = (int32_t *)malloc((size_t)node_cap * sizeof(int32_t));
+        if (edges && ntok) {
+            uint32_t emask = edge_cap - 1u;
+            uint32_t n_nodes = 2u; /* 0 unused, 1 = root */
+            uint32_t n_edges = 0u;
+            ntok[0] = -1;
+            ntok[1] = -1;
+            bool ok = true;
+
+            for (int32_t tid = 0; tid < V && ok; tid++) {
+                uint32_t tlen = tok->tok_len[tid];
+                if (tlen == 0 || tlen > tok->max_spm_bytes || tok->byte_id_to_val[tid] >= 0) continue;
+                if (tok->tok_types && tok->tok_types[tid] == 3) continue;
+                const uint8_t *s = (const uint8_t *)(tok->str_pool + tok->tok_off[tid]);
+                uint32_t cur = 1u;
+                for (uint32_t b = 0; b < tlen; b++) {
+                    uint64_t key = ((uint64_t)cur << 32) | ((uint64_t)s[b] << 24);
+                    uint32_t slot = (uint32_t)(((key >> 24) * 0x9E3779B97F4A7C15ULL) >> 32) & emask;
+                    uint32_t next = 0u;
+                    for (;;) {
+                        uint64_t ent = edges[slot];
+                        if (ent == 0ULL) break;
+                        if ((ent & 0xFFFFFFFFFF000000ULL) == key) {
+                            next = (uint32_t)(ent & 0xFFFFFFULL);
+                            break;
+                        }
+                        slot = (slot + 1u) & emask;
+                    }
+                    if (next == 0u) {
+                        if (n_nodes >= 0x00FFFFFEu) { ok = false; break; }
+                        if (n_nodes >= node_cap) {
+                            uint32_t ncap = node_cap * 2u;
+                            int32_t *nn = (int32_t *)realloc(ntok, (size_t)ncap * sizeof(int32_t));
+                            if (!nn) { ok = false; break; }
+                            ntok = nn;
+                            node_cap = ncap;
+                        }
+                        if ((uint64_t)(n_edges + 1u) * 10u >= (uint64_t)edge_cap * 6u) {
+                            uint32_t new_cap = edge_cap * 2u;
+                            uint64_t *ne = (uint64_t *)calloc(new_cap, sizeof(uint64_t));
+                            if (!ne) { ok = false; break; }
+                            uint32_t nm = new_cap - 1u;
+                            for (uint32_t k = 0; k < edge_cap; k++) {
+                                uint64_t ent = edges[k];
+                                if (ent == 0ULL) continue;
+                                uint32_t ns = (uint32_t)(((ent >> 24) * 0x9E3779B97F4A7C15ULL) >> 32) & nm;
+                                while (ne[ns] != 0ULL) ns = (ns + 1u) & nm;
+                                ne[ns] = ent;
+                            }
+                            free(edges);
+                            edges = ne;
+                            edge_cap = new_cap;
+                            emask = nm;
+                            slot = (uint32_t)(((key >> 24) * 0x9E3779B97F4A7C15ULL) >> 32) & emask;
+                            while (edges[slot] != 0ULL) slot = (slot + 1u) & emask;
+                        }
+                        next = n_nodes++;
+                        ntok[next] = -1;
+                        edges[slot] = key | (uint64_t)next;
+                        n_edges++;
+                    }
+                    cur = next;
+                }
+                if (ok && ntok[cur] < 0) ntok[cur] = tid;
+            }
+            if (ok) {
+                tok->spm_trie_edges = edges;
+                tok->spm_trie_mask  = emask;
+                tok->spm_trie_tok   = ntok;
+                tok->spm_trie_nodes = n_nodes;
+            } else {
+                free(edges);
+                free(ntok);
+            }
+        } else {
+            free(edges);
+            free(ntok);
+        }
     }
 
     return tok;
@@ -541,6 +632,8 @@ void tripi_tok_free(TriPiTokenizer *tok) {
     free(tok->is_special_id);
     free(tok->is_eos_id);
     free(tok->skip_decode_id);
+    free(tok->spm_trie_edges);
+    free(tok->spm_trie_tok);
     free(tok);
 }
 
@@ -611,6 +704,56 @@ typedef struct {
     int32_t  next;
 } BpeSym;
 
+typedef struct {
+    int32_t  rank;
+    int32_t  left;
+    uint32_t alen;
+    uint32_t blen;
+} BpeCand;
+
+static inline bool bpe_cand_less(const BpeCand *a, const BpeCand *b) {
+    return (a->rank < b->rank) || (a->rank == b->rank && a->left < b->left);
+}
+
+static void bpe_heap_push(BpeCand **heap, int *sz, int *cap, BpeCand c) {
+    if (*sz >= *cap) {
+        int ncap = (*cap == 0) ? 256 : (*cap * 2);
+        BpeCand *nh = (BpeCand *)realloc(*heap, (size_t)ncap * sizeof(BpeCand));
+        if (!nh) return;
+        *heap = nh;
+        *cap  = ncap;
+    }
+    int idx = (*sz)++;
+    BpeCand *h = *heap;
+    while (idx > 0) {
+        int par = (idx - 1) >> 1;
+        if (!bpe_cand_less(&c, &h[par])) break;
+        h[idx] = h[par];
+        idx = par;
+    }
+    h[idx] = c;
+}
+
+static BpeCand bpe_heap_pop(BpeCand *h, int *sz) {
+    BpeCand top = h[0];
+    int n = --(*sz);
+    if (n > 0) {
+        BpeCand last = h[n];
+        int idx = 0;
+        for (;;) {
+            int l = (idx << 1) + 1;
+            if (l >= n) break;
+            int r = l + 1;
+            int best = (r < n && bpe_cand_less(&h[r], &h[l])) ? r : l;
+            if (!bpe_cand_less(&h[best], &last)) break;
+            h[idx] = h[best];
+            idx = best;
+        }
+        h[idx] = last;
+    }
+    return top;
+}
+
 static void bpe_merge_symbols(
     const TriPiTokenizer *tok,
     const char *buf,
@@ -626,46 +769,129 @@ static void bpe_merge_symbols(
         return;
     }
 
-    int active = n_syms;
-    while (active > 1) {
-        int32_t best_rank = 0x7FFFFFFF;
-        int best_i = -1;
-        for (int i = 0; i >= 0; i = syms[i].next) {
-            int j = syms[i].next;
-            if (j < 0) break;
-            int32_t r = tok_lookup_merge(tok, buf + syms[i].off, syms[i].len, buf + syms[j].off, syms[j].len);
-            if (r >= 0 && r < best_rank) {
-                best_rank = r;
-                best_i = i;
+    if (n_syms <= 32) {
+        /* Small pre-tokenized words (GPT-2 BPE): keep zero-alloc stack path */
+        int active = n_syms;
+        while (active > 1) {
+            int32_t best_rank = 0x7FFFFFFF;
+            int best_i = -1;
+            for (int i = 0; i >= 0; i = syms[i].next) {
+                int j = syms[i].next;
+                if (j < 0) break;
+                int32_t r = tok_lookup_merge(tok, buf + syms[i].off, syms[i].len, buf + syms[j].off, syms[j].len);
+                if (r >= 0 && r < best_rank) {
+                    best_rank = r;
+                    best_i = i;
+                }
+            }
+            if (best_i < 0) break;
+
+            const char *wa = buf + syms[best_i].off;
+            uint32_t al = syms[best_i].len;
+            int bj = syms[best_i].next;
+            const char *wb = buf + syms[bj].off;
+            uint32_t bl = syms[bj].len;
+
+            int i = 0;
+            while (i >= 0) {
+                int j = syms[i].next;
+                if (j < 0) break;
+                if (syms[i].len == al && syms[j].len == bl &&
+                    memcmp(buf + syms[i].off, wa, al) == 0 &&
+                    memcmp(buf + syms[j].off, wb, bl) == 0) {
+                    syms[i].len += syms[j].len;
+                    int jn = syms[j].next;
+                    syms[i].next = jn;
+                    if (jn >= 0) syms[jn].prev = i;
+                    active--;
+                    i = jn;
+                } else {
+                    i = j;
+                }
             }
         }
-        if (best_i < 0) break;
+    } else {
+        /* F13: O(N log N) min-heap BPE merger ordered by (rank, left_idx) with deferred lower-rank
+         * flushing to preserve 100% exact left-to-right all-occurrences merge semantics on long SPM-BPE prompts. */
+        int hcap = n_syms * 2 + 16;
+        BpeCand *heap = (BpeCand *)malloc((size_t)hcap * sizeof(BpeCand));
+        int hsz = 0;
+        int dcap = 64, dsz = 0;
+        BpeCand *def = (BpeCand *)malloc((size_t)dcap * sizeof(BpeCand));
+        if (heap && def) {
+            for (int i = 0; i >= 0; i = syms[i].next) {
+                int j = syms[i].next;
+                if (j < 0) break;
+                int32_t r = tok_lookup_merge(tok, buf + syms[i].off, syms[i].len, buf + syms[j].off, syms[j].len);
+                if (r >= 0) {
+                    BpeCand c = { r, i, syms[i].len, syms[j].len };
+                    bpe_heap_push(&heap, &hsz, &hcap, c);
+                }
+            }
+            int32_t cur_rank = -1;
+            while (hsz > 0) {
+                BpeCand top = bpe_heap_pop(heap, &hsz);
+                if (cur_rank >= 0 && top.rank > cur_rank && dsz > 0) {
+                    bpe_heap_push(&heap, &hsz, &hcap, top);
+                    for (int k = 0; k < dsz; k++) bpe_heap_push(&heap, &hsz, &hcap, def[k]);
+                    dsz = 0;
+                    cur_rank = -1;
+                    continue;
+                }
+                int i = top.left;
+                if (syms[i].len != top.alen) continue;
+                int j = syms[i].next;
+                if (j < 0 || syms[j].len != top.blen) continue;
 
-        /* Merge ALL non-overlapping occurrences of the winning (a, b) pair (exact GPT-2/Python semantics) */
-        const char *wa = buf + syms[best_i].off;
-        uint32_t al = syms[best_i].len;
-        int bj = syms[best_i].next;
-        const char *wb = buf + syms[bj].off;
-        uint32_t bl = syms[bj].len;
-
-        int i = 0;
-        while (i >= 0) {
-            int j = syms[i].next;
-            if (j < 0) break;
-            if (syms[i].len == al && syms[j].len == bl &&
-                memcmp(buf + syms[i].off, wa, al) == 0 &&
-                memcmp(buf + syms[j].off, wb, bl) == 0) {
-                /* Because symbols are adjacent slices of buf, merging simply extends len! */
+                cur_rank = top.rank;
                 syms[i].len += syms[j].len;
+                syms[j].len = 0; /* dead sentinel */
                 int jn = syms[j].next;
                 syms[i].next = jn;
                 if (jn >= 0) syms[jn].prev = i;
-                active--;
-                i = jn;
-            } else {
-                i = j;
+
+                int ip = syms[i].prev;
+                if (ip >= 0 && syms[ip].len > 0) {
+                    int32_t nr = tok_lookup_merge(tok, buf + syms[ip].off, syms[ip].len, buf + syms[i].off, syms[i].len);
+                    if (nr >= 0) {
+                        BpeCand nc = { nr, ip, syms[ip].len, syms[i].len };
+                        if (nr < cur_rank) {
+                            if (dsz >= dcap) {
+                                int ndc = dcap * 2;
+                                BpeCand *nd = (BpeCand *)realloc(def, (size_t)ndc * sizeof(BpeCand));
+                                if (nd) { def = nd; dcap = ndc; }
+                            }
+                            if (dsz < dcap) def[dsz++] = nc;
+                        } else {
+                            bpe_heap_push(&heap, &hsz, &hcap, nc);
+                        }
+                    }
+                }
+                if (jn >= 0 && syms[jn].len > 0) {
+                    int32_t nr = tok_lookup_merge(tok, buf + syms[i].off, syms[i].len, buf + syms[jn].off, syms[jn].len);
+                    if (nr >= 0) {
+                        BpeCand nc = { nr, i, syms[i].len, syms[jn].len };
+                        if (nr < cur_rank) {
+                            if (dsz >= dcap) {
+                                int ndc = dcap * 2;
+                                BpeCand *nd = (BpeCand *)realloc(def, (size_t)ndc * sizeof(BpeCand));
+                                if (nd) { def = nd; dcap = ndc; }
+                            }
+                            if (dsz < dcap) def[dsz++] = nc;
+                        } else {
+                            bpe_heap_push(&heap, &hsz, &hcap, nc);
+                        }
+                    }
+                }
+                if (hsz == 0 && dsz > 0) {
+                    for (int k = 0; k < dsz; k++) bpe_heap_push(&heap, &hsz, &hcap, def[k]);
+                    dsz = 0;
+                    cur_rank = -1;
+                }
             }
         }
+        free(heap);
+        free(def);
     }
 
     for (int i = 0; i >= 0; i = syms[i].next) {
@@ -945,21 +1171,25 @@ static void encode_spm_viterbi_segment(const TriPiTokenizer *tok, const char *te
     char *norm = spiece_normalize(text, len, prepend_space && tok->add_space_prefix, &nlen);
     if (!norm) return;
 
-    /* Index UTF-8 character boundaries [0..n_cp] */
+    /* Index UTF-8 character boundaries [0..n_cp] and byte->cp map */
     size_t *cp_off = (size_t *)malloc((nlen + 1) * sizeof(size_t));
+    int32_t *byte_to_cp = tok->spm_trie_edges ? (int32_t *)malloc((nlen + 1) * sizeof(int32_t)) : NULL;
+    if (byte_to_cp) memset(byte_to_cp, -1, (nlen + 1) * sizeof(int32_t));
     size_t n_cp = 0;
     for (size_t p = 0; p < nlen; ) {
+        if (byte_to_cp) byte_to_cp[p] = (int32_t)n_cp;
         cp_off[n_cp++] = p;
         uint32_t cp = 0;
         p += utf8_decode_one(norm + p, nlen - p, &cp);
     }
     cp_off[n_cp] = nlen;
+    if (byte_to_cp) byte_to_cp[nlen] = (int32_t)n_cp;
 
     double  *best_sc   = (double *)malloc((n_cp + 1) * sizeof(double));
     int32_t *best_prev = (int32_t *)malloc((n_cp + 1) * sizeof(int32_t));
     int32_t *best_tok  = (int32_t *)malloc((n_cp + 1) * sizeof(int32_t));
     if (!cp_off || !best_sc || !best_prev || !best_tok) {
-        free(norm); free(cp_off); free(best_sc); free(best_prev); free(best_tok);
+        free(norm); free(cp_off); free(byte_to_cp); free(best_sc); free(best_prev); free(best_tok);
         return;
     }
     for (size_t i = 0; i <= n_cp; i++) {
@@ -969,36 +1199,92 @@ static void encode_spm_viterbi_segment(const TriPiTokenizer *tok, const char *te
     }
     best_sc[0] = 0.0;
 
-    for (size_t i = 0; i < n_cp; i++) {
-        double base = best_sc[i];
-        if (!isfinite(base)) continue;
-        bool matched_len1 = false;
-        size_t b0 = cp_off[i];
-        for (size_t j = i + 1; j <= n_cp; j++) {
-            size_t blen = cp_off[j] - b0;
-            if (blen > tok->max_spm_bytes) break;
-            int32_t tid = tok_lookup(tok, norm + b0, (uint32_t)blen);
-            if (tid >= 0 && tok->byte_id_to_val[tid] < 0 && !(tok->tok_types && tok->tok_types[tid] == 3)) {
-                if (j == i + 1) matched_len1 = true;
-                double sc = tok->scores ? (double)tok->scores[tid] : ((double)(j - i) - 0.5);
-                double cand = base + sc;
-                if (cand > best_sc[j]) {
-                    best_sc[j]   = cand;
-                    best_prev[j] = (int32_t)i;
-                    best_tok[j]  = tid;
+    if (tok->spm_trie_edges && byte_to_cp) {
+        const uint64_t *edges = tok->spm_trie_edges;
+        const uint32_t  emask = tok->spm_trie_mask;
+        const int32_t  *ntok  = tok->spm_trie_tok;
+        const uint32_t  max_b = tok->max_spm_bytes;
+        for (size_t i = 0; i < n_cp; i++) {
+            double base = best_sc[i];
+            if (!isfinite(base)) continue;
+            bool matched_len1 = false;
+            size_t b0 = cp_off[i];
+            size_t lim = b0 + (size_t)max_b;
+            if (lim > nlen) lim = nlen;
+            uint32_t node = 1u;
+            for (size_t p = b0; p < lim; p++) {
+                uint64_t key = ((uint64_t)node << 32) | ((uint64_t)(uint8_t)norm[p] << 24);
+                uint32_t slot = (uint32_t)(((key >> 24) * 0x9E3779B97F4A7C15ULL) >> 32) & emask;
+                uint32_t next = 0u;
+                for (;;) {
+                    uint64_t ent = edges[slot];
+                    if (ent == 0ULL) break;
+                    if ((ent & 0xFFFFFFFFFF000000ULL) == key) {
+                        next = (uint32_t)(ent & 0xFFFFFFULL);
+                        break;
+                    }
+                    slot = (slot + 1u) & emask;
+                }
+                if (next == 0u) break;
+                node = next;
+                int32_t tid = ntok[node];
+                if (tid >= 0) {
+                    int32_t j = byte_to_cp[p + 1u];
+                    if (j > (int32_t)i) {
+                        if ((size_t)j == i + 1u) matched_len1 = true;
+                        double sc = tok->scores ? (double)tok->scores[tid] : ((double)((size_t)j - i) - 0.5);
+                        double cand = base + sc;
+                        if (cand > best_sc[j]) {
+                            best_sc[j]   = cand;
+                            best_prev[j] = (int32_t)i;
+                            best_tok[j]  = tid;
+                        }
+                    }
+                }
+            }
+            if (!matched_len1) {
+                size_t cbytes = cp_off[i + 1] - b0;
+                double cand = base - 100.0 * (double)cbytes;
+                if (cand > best_sc[i + 1]) {
+                    best_sc[i + 1]   = cand;
+                    best_prev[i + 1] = (int32_t)i;
+                    best_tok[i + 1]  = -1;
                 }
             }
         }
-        if (!matched_len1) {
-            size_t cbytes = cp_off[i + 1] - b0;
-            double cand = base - 100.0 * (double)cbytes;
-            if (cand > best_sc[i + 1]) {
-                best_sc[i + 1]   = cand;
-                best_prev[i + 1] = (int32_t)i;
-                best_tok[i + 1]  = -1;
+    } else {
+        for (size_t i = 0; i < n_cp; i++) {
+            double base = best_sc[i];
+            if (!isfinite(base)) continue;
+            bool matched_len1 = false;
+            size_t b0 = cp_off[i];
+            for (size_t j = i + 1; j <= n_cp; j++) {
+                size_t blen = cp_off[j] - b0;
+                if (blen > tok->max_spm_bytes) break;
+                int32_t tid = tok_lookup(tok, norm + b0, (uint32_t)blen);
+                if (tid >= 0 && tok->byte_id_to_val[tid] < 0 && !(tok->tok_types && tok->tok_types[tid] == 3)) {
+                    if (j == i + 1) matched_len1 = true;
+                    double sc = tok->scores ? (double)tok->scores[tid] : ((double)(j - i) - 0.5);
+                    double cand = base + sc;
+                    if (cand > best_sc[j]) {
+                        best_sc[j]   = cand;
+                        best_prev[j] = (int32_t)i;
+                        best_tok[j]  = tid;
+                    }
+                }
+            }
+            if (!matched_len1) {
+                size_t cbytes = cp_off[i + 1] - b0;
+                double cand = base - 100.0 * (double)cbytes;
+                if (cand > best_sc[i + 1]) {
+                    best_sc[i + 1]   = cand;
+                    best_prev[i + 1] = (int32_t)i;
+                    best_tok[i + 1]  = -1;
+                }
             }
         }
     }
+    free(byte_to_cp);
 
     /* Backtrack spans */
     int32_t *span_s = (int32_t *)malloc((n_cp + 1) * sizeof(int32_t));

@@ -3824,6 +3824,156 @@ static int test_strict_board_matrix_7(void) {
 }
 
 typedef struct {
+    TriPiRecallStore *rs;
+    volatile int     *stop_flag;
+    int               ok_queries;
+} F3ReaderArgs;
+
+static void *f3_concurrent_reader_fn(void *arg) {
+    F3ReaderArgs *a = (F3ReaderArgs *)arg;
+    while (!__atomic_load_n(a->stop_flag, __ATOMIC_ACQUIRE)) {
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        if (tripi_recall_store_query(a->rs, "Where is seed_token_0007?", 25, 2, true, &hits, &nh) == 0) {
+            if (nh > 0) a->ok_queries++;
+            tripi_recall_hits_free(hits, nh);
+        }
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static int test_q3k_fast_slice_alignment(void) {
+    /* F2: Verify Q3K_FAST head slice handles both 4-aligned and unaligned [r0, r1) subranges bit-identically to Q3_K */
+    const int V = 64, K = 256;
+    const size_t q3k_rb = 110u; /* 1 Q3_K block = 110 bytes for K=256 */
+    uint8_t *w_q3k = (uint8_t *)calloc((size_t)V, q3k_rb);
+    uint8_t *w_q3kf = (uint8_t *)calloc((size_t)(V / 4), 464u);
+    float *h = (float *)calloc((size_t)K, sizeof(float));
+    float *ref_logits = (float *)calloc((size_t)V, sizeof(float));
+    float *fast_logits = (float *)calloc((size_t)V, sizeof(float));
+    float *out_norm = (float *)calloc((size_t)K, sizeof(float));
+    EXPECT(w_q3k && w_q3kf && h && ref_logits && fast_logits && out_norm, "q3kf test alloc");
+
+    /* Deterministic synthetic Q3_K blocks with valid fp16 scales (0x3400..0x3C00) */
+    uint32_t rng = 0x12345678u;
+    for (int r = 0; r < V; r++) {
+        uint8_t *blk = w_q3k + (size_t)r * q3k_rb;
+        for (int i = 0; i < 108; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            blk[i] = (uint8_t)(rng >> 24);
+        }
+        uint16_t d = (uint16_t)(0x3400u + ((uint16_t)(r & 7) << 7));
+        memcpy(blk + 108, &d, 2);
+    }
+    for (int k = 0; k < K; k++) {
+        h[k] = sinf((float)(k + 1) * 0.17f) * 0.5f;
+        out_norm[k] = 1.0f;
+    }
+    tripi_v2_pack_q3k_to_q3kfast(w_q3k, V, K, w_q3kf);
+
+    TriPiDenseLayer dummy_layer;
+    memset(&dummy_layer, 0, sizeof(dummy_layer));
+    TriPiDenseSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.nl = 1; sp.H = K; sp.NH = 4; sp.NKV = 4; sp.HD = 64; sp.FF = 256; sp.vocab = V; sp.tmax = 16;
+    sp.eps = 1e-6f; sp.rope_theta = 10000.0f;
+    sp.out_norm = out_norm;
+    sp.output_w = w_q3k; sp.output_type = 11; /* GGML_TYPE_Q3_K */
+    sp.layers = &dummy_layer;
+    int cpu_ids[2] = { 0, 5 };
+    tripi_v2_init_pool(2, cpu_ids);
+    EXPECT(tripi_v2_dense_init(&sp) == 0, "dense init raw Q3_K");
+    tripi_v2_dense_logits(h, ref_logits);
+    tripi_v2_dense_free();
+
+    sp.output_w = w_q3kf; sp.output_type = TRIPI_FMT_Q3K_FAST;
+    EXPECT(tripi_v2_dense_init(&sp) == 0, "dense init packed Q3K_FAST");
+    tripi_v2_dense_logits(h, fast_logits);
+    for (int r = 0; r < V; r++) {
+        EXPECT(fabsf(ref_logits[r] - fast_logits[r]) < 1e-3f, "Q3K_FAST full logit parity");
+    }
+
+    const int slices[][2] = { {0, 64}, {1, 63}, {3, 17}, {5, 9}, {61, 64}, {2, 3}, {4, 15}, {19, 41} };
+    for (size_t s = 0; s < sizeof(slices) / sizeof(slices[0]); s++) {
+        int r0 = slices[s][0], r1 = slices[s][1];
+        int ref_i = r0;
+        float ref_v = ref_logits[r0];
+        for (int r = r0 + 1; r < r1; r++) {
+            if (ref_logits[r] > ref_v) { ref_v = ref_logits[r]; ref_i = r; }
+        }
+        float got_v = -1e30f;
+        int32_t got_i = -1;
+        tripi_v2_dense_head_slice(h, r0, r1, &got_v, &got_i);
+        EXPECT(got_i == ref_i, "Q3K_FAST unaligned slice argmax ID mismatch");
+        EXPECT(fabsf(got_v - ref_v) < 1e-3f, "Q3K_FAST unaligned slice max value mismatch");
+    }
+    tripi_v2_dense_free();
+    free(w_q3k); free(w_q3kf); free(h); free(ref_logits); free(fast_logits); free(out_norm);
+    return 0;
+}
+
+static int test_recall_linear_concurrent_f3(void) {
+    /* F3: Verify exact rolling UTF-8 char/line metadata across overlapping chunks + concurrent reader availability */
+    char dir[] = "/tmp/tripi_test_f3_XXXXXX";
+    EXPECT(mkdtemp(dir) != NULL, "f3 mkdtemp");
+    TriPiRecallStore *rs = tripi_recall_store_open(dir, "build", NULL, true);
+    if (!rs) { rmdir(dir); g_skip++; return 0; }
+
+    /* Seed initial doc so concurrent reader can query continuously */
+    const char *seed = "alpha seed_token_0007 line one\nsecond utf8_\xc3\xa9_\xce\xa9_\xe4\xb8\xad line\n";
+    EXPECT(tripi_recall_store_ingest(rs, "seed.txt", seed, strlen(seed), NULL, NULL, 200, 40) > 0, "seed ingest");
+
+    /* Build multi-byte UTF-8 test doc (~120 KiB) with overlapping chunks */
+    size_t cap = 160000;
+    char *doc = (char *)malloc(cap);
+    EXPECT(doc != NULL, "f3 doc alloc");
+    size_t len = 0;
+    for (int ln = 1; ln <= 1500 && len + 128 < cap; ln++) {
+        len += (size_t)snprintf(doc + len, cap - len,
+            "row_%04d: utf8_\xc3\xa9_\xce\xa9_\xe4\xb8\xad_\xf0\x9f\x9a\x80 marker_id_%05d payload\n",
+            ln, 50000 + ln);
+    }
+
+    volatile int stop = 0;
+    F3ReaderArgs rargs = { rs, &stop, 0 };
+    pthread_t rth;
+    pthread_create(&rth, NULL, f3_concurrent_reader_fn, &rargs);
+    int nch = tripi_recall_store_ingest(rs, "utf8_doc.txt", doc, len, NULL, NULL, 600, 120);
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    pthread_join(rth, NULL);
+    EXPECT(nch > 150, "f3 chunk count");
+    EXPECT(rargs.ok_queries > 0, "f3 concurrent reader completed queries during ingest");
+
+    /* Verify exact byte->char and 1-based line coordinates against reference prefix scans */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    EXPECT(tripi_recall_store_query(rs, "Find marker_id_51200", 20, 2, true, &hits, &nh) == 0 && nh > 0, "f3 query");
+    int64_t bs = hits[0].src_byte_start;
+    int64_t be = hits[0].src_byte_end;
+    EXPECT(bs >= 0 && be > bs && (size_t)be <= len, "f3 valid byte range");
+    size_t ref_cs = tripi_utf8_byte_to_char(doc, len, (size_t)bs);
+    size_t ref_ce = tripi_utf8_byte_to_char(doc, len, (size_t)be);
+    int32_t ref_ls = 1;
+    for (size_t i = 0; i < (size_t)bs; i++) if (doc[i] == '\n') ref_ls++;
+    int32_t ref_le = ref_ls;
+    for (size_t i = (size_t)bs; i < (size_t)be; i++) if (doc[i] == '\n') ref_le++;
+    if (be > bs && doc[be - 1] == '\n' && ref_le > ref_ls) ref_le--;
+    EXPECT(hits[0].src_char_start == (int64_t)ref_cs, "f3 exact UTF-8 char_start");
+    EXPECT(hits[0].src_char_end   == (int64_t)ref_ce, "f3 exact UTF-8 char_end");
+    EXPECT(hits[0].src_line_start == ref_ls, "f3 exact line_start");
+    EXPECT(hits[0].src_line_end   == ref_le, "f3 exact line_end");
+
+    tripi_recall_hits_free(hits, nh);
+    free(doc);
+    tripi_recall_store_close(rs);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    (void)system(cmd);
+    return 0;
+}
+
+typedef struct {
     const char *name;
     int (*fn)(void);
 } TestCase;
@@ -3840,8 +3990,10 @@ int main(int argc, char **argv) {
         { "pld_concurrent_snapshots",     test_pld_concurrent_snapshots },
         { "v4_runtime_quant_tree",        test_v4_runtime },
         { "stream_crc32c_bounded",        test_stream_crc },
+        { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },
+        { "recall_linear_concurrent_f3",  test_recall_linear_concurrent_f3 },
         { "dense_moe_determinism",        test_inference_determinism },
         { "engine_safety_0a",             test_engine_safety_0a },
         { "tnpu0001_validation_0a2",      test_tnpu0001_validation_0a2 },

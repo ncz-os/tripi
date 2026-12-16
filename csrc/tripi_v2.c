@@ -2877,17 +2877,36 @@ typedef struct {
     float         *logits_opt;
 } V2HeadCtx;
 
+static inline int v2_fmt_is_packed4(int fmt) {
+    return (fmt == TRIPI_FMT_Q4_G32 || fmt == TRIPI_FMT_Q8_I8MM4 || fmt == TRIPI_FMT_Q3K_FAST);
+}
+
+static inline size_t v2_packed4_quad_bytes(int fmt, int K) {
+    if (fmt == TRIPI_FMT_Q4_G32)   return (size_t)(K / 64) * 160u;
+    if (fmt == TRIPI_FMT_Q8_I8MM4) return (size_t)(K / 64) * 272u;
+    if (fmt == TRIPI_FMT_Q3K_FAST) return (size_t)(K / 256) * 464u;
+    return 0;
+}
+
 static void v2_head_argmax_task(int tid, int nt, void *p) {
     V2HeadCtx *c = (V2HeadCtx *)p;
-    const int span = c->r1 - c->r0;
+    const int is_p4 = v2_fmt_is_packed4(c->fmt);
+    int g0 = c->r0, g1 = c->r1;
+    if (is_p4) {
+        g0 = c->r0 & ~3;
+        g1 = (c->r1 + 3) & ~3;
+        int n_cap = c->N & ~3;
+        if (g1 > n_cap) g1 = n_cap;
+    }
+    const int span = (g1 > g0) ? (g1 - g0) : 0;
     int lo_rel, hi_rel;
     v2_split_range(tid, span, 4, &lo_rel, &hi_rel);
-    const int lo = c->r0 + lo_rel, hi = c->r0 + hi_rel;
+    const int lo = g0 + lo_rel, hi = g0 + hi_rel;
     (void)nt;
     float bv = -1e30f, bv2 = -1e30f;
-    int32_t bi = lo;
+    int32_t bi = c->r0;
     if (lo < hi) {
-        if (c->logits_opt) {
+        if (c->logits_opt && !is_p4) {
             v2_matvec_rows(c->w, c->fmt, c->N, c->K, c->logits_opt, lo, hi);
             for (int r = lo; r < hi; r += 256) {
                 int r2 = (r + 256 < hi) ? (r + 256) : hi;
@@ -2915,33 +2934,39 @@ static void v2_head_argmax_task(int tid, int nt, void *p) {
             }
         } else {
             float chunk[256] __attribute__((aligned(64)));
+            const size_t q_bytes = is_p4 ? v2_packed4_quad_bytes(c->fmt, c->K) : 0;
+            const size_t rb      = is_p4 ? 0 : tripi_ggml_row_bytes(c->fmt, c->K);
             for (int r = lo; r < hi; r += 256) {
                 int r2 = (r + 256 < hi) ? (r + 256) : hi;
                 int len = r2 - r;
-                // compute into chunk[0..len)
-                if (c->fmt == TRIPI_FMT_Q4_G32 || c->fmt == TRIPI_FMT_Q8_I8MM4) {
-                    // Use offset pointer so output lands at chunk[0]
-                    const size_t q_bytes = (c->fmt == TRIPI_FMT_Q4_G32) ? (size_t)(c->K / 64) * 160 : (size_t)(c->K / 64) * 272;
+                if (is_p4) {
                     v2_matvec_rows(c->w + (size_t)(r / 4) * q_bytes, c->fmt, len, c->K, chunk, 0, len);
                 } else {
-                    const size_t rb = tripi_ggml_row_bytes(c->fmt, c->K);
                     v2_matvec_rows(c->w + (size_t)r * rb, c->fmt, len, c->K, chunk, 0, len);
                 }
-                if (len >= 16) {
-                    float32x4_t m0 = vld1q_f32(chunk),      m1 = vld1q_f32(chunk + 4),
-                                m2 = vld1q_f32(chunk + 8),  m3 = vld1q_f32(chunk + 12);
+                int j0 = (r < c->r0) ? (c->r0 - r) : 0;
+                int j1 = (r2 > c->r1) ? (c->r1 - r) : len;
+                if (j0 >= j1) continue;
+                if (c->logits_opt) {
+                    memcpy(c->logits_opt + r + j0, chunk + j0, (size_t)(j1 - j0) * sizeof(float));
+                }
+                int vlen = j1 - j0;
+                const float *vp = chunk + j0;
+                if (vlen >= 16) {
+                    float32x4_t m0 = vld1q_f32(vp),      m1 = vld1q_f32(vp + 4),
+                                m2 = vld1q_f32(vp + 8),  m3 = vld1q_f32(vp + 12);
                     int i = 16;
-                    for (; i + 16 <= len; i += 16) {
-                        m0 = vmaxq_f32(m0, vld1q_f32(chunk + i));
-                        m1 = vmaxq_f32(m1, vld1q_f32(chunk + i + 4));
-                        m2 = vmaxq_f32(m2, vld1q_f32(chunk + i + 8));
-                        m3 = vmaxq_f32(m3, vld1q_f32(chunk + i + 12));
+                    for (; i + 16 <= vlen; i += 16) {
+                        m0 = vmaxq_f32(m0, vld1q_f32(vp + i));
+                        m1 = vmaxq_f32(m1, vld1q_f32(vp + i + 4));
+                        m2 = vmaxq_f32(m2, vld1q_f32(vp + i + 8));
+                        m3 = vmaxq_f32(m3, vld1q_f32(vp + i + 12));
                     }
                     float cmax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-                    for (; i < len; i++) if (chunk[i] > cmax) cmax = chunk[i];
+                    for (; i < vlen; i++) if (vp[i] > cmax) cmax = vp[i];
                     if (cmax <= bv2) continue;
                 }
-                for (int j = 0; j < len; j++) {
+                for (int j = j0; j < j1; j++) {
                     float v = chunk[j];
                     if (v > bv) { bv2 = bv; bv = v; bi = r + j; }
                     else if (v > bv2) { bv2 = v; }
@@ -2985,35 +3010,46 @@ static int32_t v2_run_head_slice(const uint8_t *w, int fmt, int vocab, int K, co
 
 typedef struct {
     const uint8_t *w;
-    int            fmt, r_start, r_count, K, M_tok;
+    int            fmt, vocab, r_start, r_count, K, M_tok;
     float          best_v[V2_MAX_THREADS][16];
     int32_t        best_i[V2_MAX_THREADS][16];
 } V2HeadBatchCtx;
 
 static void v2_head_batch_argmax_task(int tid, int nt, void *p) {
     V2HeadBatchCtx *c = (V2HeadBatchCtx *)p;
-    int lo, hi;
-    v2_split_range(tid, c->r_count, 4, &lo, &hi);
-    if (tid == nt - 1) hi = c->r_count;
+    const int is_packed = v2_fmt_is_packed4(c->fmt);
+    const int r_end = c->r_start + c->r_count;
+    int g0 = c->r_start, g1 = r_end;
+    if (is_packed) {
+        g0 = c->r_start & ~3;
+        g1 = (r_end + 3) & ~3;
+        int n_cap = c->vocab & ~3;
+        if (g1 > n_cap) g1 = n_cap;
+    }
+    const int span = (g1 > g0) ? (g1 - g0) : 0;
+    int lo_rel, hi_rel;
+    v2_split_range(tid, span, 4, &lo_rel, &hi_rel);
+    if (tid == nt - 1) hi_rel = span;
+    const int lo = g0 + lo_rel, hi = g0 + hi_rel;
     const int M_tok = c->M_tok;
     float bv[16];
     int32_t bi[16];
-    for (int m = 0; m < M_tok; m++) { bv[m] = -1e30f; bi[m] = c->r_start + lo; }
+    for (int m = 0; m < M_tok; m++) { bv[m] = -1e30f; bi[m] = c->r_start; }
     if (lo < hi) {
         float chunk[16 * 64];
-        const int is_packed = (c->fmt == TRIPI_FMT_Q4_G32 || c->fmt == TRIPI_FMT_Q8_I8MM4);
-        const size_t q_bytes = (c->fmt == TRIPI_FMT_Q4_G32) ? (size_t)(c->K / 64) * 160 : (size_t)(c->K / 64) * 272;
+        const size_t q_bytes = is_packed ? v2_packed4_quad_bytes(c->fmt, c->K) : 0;
         const size_t rb = is_packed ? 0 : tripi_ggml_row_bytes(c->fmt, c->K);
         for (int r = lo; r < hi; r += 64) {
             int r2 = (r + 64 < hi) ? (r + 64) : hi;
             int nr = r2 - r;
-            int gr = c->r_start + r;
-            const uint8_t *wp = is_packed ? (c->w + (size_t)(gr / 4) * q_bytes) : (c->w + (size_t)gr * rb);
+            const uint8_t *wp = is_packed ? (c->w + (size_t)(r / 4) * q_bytes) : (c->w + (size_t)r * rb);
             v2_matmul_rows(wp, c->fmt, nr, c->K, M_tok, chunk, nr, 0, nr);
+            int i0 = (r < c->r_start) ? (c->r_start - r) : 0;
+            int i1 = (r2 > r_end) ? (r_end - r) : nr;
             for (int m = 0; m < M_tok; m++) {
                 const float *cm = chunk + (size_t)m * nr;
-                for (int i = 0; i < nr; i++) {
-                    if (cm[i] > bv[m]) { bv[m] = cm[i]; bi[m] = gr + i; }
+                for (int i = i0; i < i1; i++) {
+                    if (cm[i] > bv[m]) { bv[m] = cm[i]; bi[m] = r + i; }
                 }
             }
         }
@@ -3049,7 +3085,7 @@ static void v2_run_head_batch_argmax_slice(const uint8_t *w, int fmt, int vocab,
         } else {
             v2_quant_act_for_fmt(h_all + (size_t)done * K, mc, K, fmt);
             V2HeadBatchCtx c;
-            c.w = w; c.fmt = fmt; c.r_start = r0; c.r_count = r1 - r0; c.K = K; c.M_tok = mc;
+            c.w = w; c.fmt = fmt; c.vocab = vocab; c.r_start = r0; c.r_count = r1 - r0; c.K = K; c.M_tok = mc;
             v2_parallel(v2_head_batch_argmax_task, &c);
             for (int m = 0; m < mc; m++) {
                 float bv = -1e30f;
@@ -3078,8 +3114,8 @@ static void v2_head_batch_logits_f16_task(int tid, int nt, void *p) {
     if (tid == nt - 1) hi = c->vocab;
     if (lo >= hi) return;
     const int M_tok = c->M_tok, V = c->vocab;
-    const int is_packed = (c->fmt == TRIPI_FMT_Q4_G32 || c->fmt == TRIPI_FMT_Q8_I8MM4);
-    const size_t q_bytes = (c->fmt == TRIPI_FMT_Q4_G32) ? (size_t)(c->K / 64) * 160 : (size_t)(c->K / 64) * 272;
+    const int is_packed = v2_fmt_is_packed4(c->fmt);
+    const size_t q_bytes = is_packed ? v2_packed4_quad_bytes(c->fmt, c->K) : 0;
     const size_t rb = is_packed ? 0 : tripi_ggml_row_bytes(c->fmt, c->K);
     float chunk[16 * 64];
     for (int r = lo; r < hi; r += 64) {

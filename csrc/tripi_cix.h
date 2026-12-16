@@ -321,6 +321,9 @@ int  tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M);
 int  tripi_gpu_shared_bank_wait_add(int M, float *out_accum);
 void tripi_gpu_shared_bank_free(void);
 
+// Parallel 7x A720 NEON FP32-activation Q8_0 full-vocab logits (F1: exact FP32 activation math)
+void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int H, float *out_logits);
+
 #ifdef __cplusplus
 }
 #endif
