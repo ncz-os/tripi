@@ -111,7 +111,10 @@ int tripi_v3_toolchain_init(char *err_buf, size_t err_cap) {
     char p_main[512];
     snprintf(p_main, sizeof(p_main), "%s/libaiputoolchain.so", dir);
     if (!path_exists_f(p_main)) {
-        v3_err(err_buf, err_cap, "libaiputoolchain.so not found in %s", dir);
+        v3_err(err_buf, err_cap,
+               "libaiputoolchain.so not found in %s (provided by CIX vendor package cix-npu-onnxruntime; "
+               "set ZHOUYI_TOOLCHAIN_DIR or use prebuilt .tnpu bundles from the TriPi release)",
+               dir);
         pthread_mutex_unlock(&g_tc_mu);
         return -1;
     }
@@ -1464,9 +1467,9 @@ static void emit_strips(V3Emit *e, TriPiV3GemmFmt fmt, const char *half_reg,
     tripi_v3_sb_printf(&e->sb, ".Ldrskip%d:\n", l_dr);
 }
 
-int tripi_v3_build_gemm_gs(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows,
-                           uint32_t c_stride, bool live_cdrain,
-                           TriPiV3Image *out_img, char *err_buf, size_t err_cap) {
+int tripi_v3_build_gemm_gs_ex(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows,
+                              uint32_t c_stride, bool live_cdrain, bool bsel,
+                              TriPiV3Image *out_img, char *err_buf, size_t err_cap) {
     (void)live_cdrain;
     if (!out_img || ks <= 0 || ns <= 0 || nrb <= 0) return -1;
     bool single = (rows > 0);
@@ -1533,13 +1536,22 @@ int tripi_v3_build_gemm_gs(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows
     memset(&em, 0, sizeof(em));
     tripi_v3_sb_init(&em.sb, 32768);
 
-    /* Args: r0=A, r1=B, r2=C, r3=DESC, r4=NSLICES, r5=NRB, r6=A_SLICE_BYTES, r7=CBASE, r8=NGROUPS */
+    /* Args: r0=A, r1=B, r2=C, r3=DESC, r4=NSLICES, r5=NRB, r6=A_SLICE_BYTES, r7=CBASE, r8=NGROUPS[, r9=SEL_PTR] */
     tripi_v3_sb_puts(&em.sb,
         "\t{ cbnz r4, .Lgo; }\n"
         "\t{ b .Ldone; }\n"
         ".Lgo:\n"
         "\t{ add r29, r7, 0; }\n"
         "\t{ add r19, r8, 0; }\n");
+    if (bsel) {
+        tripi_v3_sb_puts(&em.sb,
+            "\t{ ld r10, [r9+0]; }\n"
+            "\t{ add r7, r10, 1; }\n"
+            "\t{ cbnz r7, .Lsel; }\n"
+            "\t{ b .Ldone; }\n"
+            ".Lsel:\n"
+            "\t{ add r1, r1, r10; }\n");
+    }
     v3_lsram_base(&em, "r12");
     v3_add_imm(&em, "r25", "r12", breg);
     v3_add_imm(&em, "r9",  "r12", a0);
@@ -1717,9 +1729,16 @@ int tripi_v3_build_gemm_gs(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows
     v3_wait_flag(&em, 3); /* Drain final row block before exiting */
     if (em.sb.oom) { tripi_v3_sb_free(&em.sb); v3_err(err_buf, err_cap, "oom emitting gemm"); return -1; }
 
-    int rc = tripi_v3_assemble_vliw(em.sb.data, 9, true, out_img, err_buf, err_cap);
+    int rc = tripi_v3_assemble_vliw(em.sb.data, bsel ? 10 : 9, true, out_img, err_buf, err_cap);
     tripi_v3_sb_free(&em.sb);
     return rc;
+}
+
+int tripi_v3_build_gemm_gs(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows,
+                           uint32_t c_stride, bool live_cdrain,
+                           TriPiV3Image *out_img, char *err_buf, size_t err_cap) {
+    return tripi_v3_build_gemm_gs_ex(fmt, ks, ns, nrb, rows, c_stride, live_cdrain, false,
+                                     out_img, err_buf, err_cap);
 }
 
 /* ============================================================================
@@ -2248,6 +2267,131 @@ int tripi_v3_bundle_chain_add_gemm_gs(
         }
     }
 
+    free(t_g0);
+    free(t_ng);
+    return 0;
+}
+
+int tripi_v3_bundle_chain_add_gemm_gs_bsel(
+    TriPiV3Bundle *b,
+    int32_t img_id,
+    int32_t desc_bid,
+    TriPiV3GemmFmt fmt,
+    int ks, int ns, int nrb, int nslices, int ngroups, int rows,
+    int heads, uint32_t a_stride, uint32_t c_stride,
+    TriPiV3Arg arg_a,
+    TriPiV3Arg arg_b,
+    TriPiV3Arg arg_c,
+    TriPiV3Arg arg_sel
+) {
+    if (!b || !b->in_chain || img_id < 0 || desc_bid < 0 || ngroups <= 0 || heads <= 0) return -1;
+    int best_r = 1;
+    int best_cost = 1 << 30;
+    for (int r = 1; r <= ngroups; r++) {
+        int max_run = (ngroups + r - 1) / r;
+        int ntask = heads * r;
+        int nl = (ntask + 11) / 12;
+        int cost = nl * (max_run + 2);
+        if (cost < best_cost) { best_cost = cost; best_r = r; }
+    }
+    int n_tasks = heads * best_r;
+    int n_launches = (n_tasks + 11) / 12;
+    int rt = (rows > 0) ? ((rows + 3) / 4) : 3;
+    uint32_t a_slice = (rows > 0) ? ((uint32_t)ks * 32u * (uint32_t)rt) : ((uint32_t)nrb * (uint32_t)ks * 96u);
+    uint32_t gb = tripi_v3_gemm_b_group_bytes(fmt, ks, ns, nslices);
+    uint32_t gstride = (uint32_t)nrb * (uint32_t)ns * 768u;
+
+    int *t_h  = (int *)malloc((size_t)n_tasks * sizeof(int));
+    int *t_g0 = (int *)malloc((size_t)n_tasks * sizeof(int));
+    int *t_ng = (int *)malloc((size_t)n_tasks * sizeof(int));
+    if (!t_h || !t_g0 || !t_ng) { free(t_h); free(t_g0); free(t_ng); return -1; }
+    int idx = 0;
+    for (int h = 0; h < heads; h++) {
+        int gcur = 0;
+        for (int i = 0; i < best_r; i++) {
+            int n = ngroups / best_r + (i < (ngroups % best_r) ? 1 : 0);
+            t_h[idx]  = h;
+            t_g0[idx] = gcur;
+            t_ng[idx] = n;
+            idx++;
+            gcur += n;
+        }
+    }
+
+    for (int li = 0; li < n_launches; li++) {
+        uint32_t pp_base = 0;
+        if (pp_alloc(b, 13u * V3_PP_SLOT_BYTES, &pp_base) != 0) { free(t_h); free(t_g0); free(t_ng); return -1; }
+        for (int t = 0; t < 13; t++) {
+            int ti = li * 12 + t;
+            uint8_t *pp = b->pp_slab + pp_base + (size_t)t * V3_PP_SLOT_BYTES;
+            if (t < 12 && ti < n_tasks) {
+                wr_u32(pp + 16, (uint32_t)nslices);
+                wr_u32(pp + 20, (uint32_t)nrb);
+                wr_u32(pp + 24, a_slice);
+                wr_u32(pp + 28, b->use_gm_text ? 0u : (0xF8000000u + 65536u * (uint32_t)(t % 4)));
+                wr_u32(pp + 32, (uint32_t)t_ng[ti]);
+            }
+        }
+
+        for (int t = 0; t < 12; t++) {
+            int ti = li * 12 + t;
+            if (ti >= n_tasks) break;
+            uint32_t pp = pp_base + (uint32_t)t * V3_PP_SLOT_BYTES;
+            uint32_t ak = (arg_a.kind == 2) ? TRIPI_NPU_RELOC_SLOT_ASID0_U32 : TRIPI_NPU_RELOC_BUF_ASID0_U32;
+            uint32_t bk = (arg_b.kind == 2) ? TRIPI_NPU_RELOC_SLOT_ASID0_U32 : TRIPI_NPU_RELOC_BUF_ASID0_U32;
+            uint32_t ck = (arg_c.kind == 2) ? TRIPI_NPU_RELOC_SLOT_ASID0_U32 : TRIPI_NPU_RELOC_BUF_ASID0_U32;
+            uint32_t sk = (arg_sel.kind == 2) ? TRIPI_NPU_RELOC_SLOT_ASID0_U32 : TRIPI_NPU_RELOC_BUF_ASID0_U32;
+            int h = t_h[ti];
+            if (tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 0,  ak, arg_a.id,
+                                          arg_a.addend + (int64_t)h * (int64_t)a_stride) != 0 ||
+                tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 4,  bk, arg_b.id,
+                                          arg_b.addend + (int64_t)t_g0[ti] * (int64_t)gb) != 0 ||
+                tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 8,  ck, arg_c.id,
+                                          arg_c.addend + (int64_t)h * (int64_t)c_stride + (int64_t)t_g0[ti] * (int64_t)gstride) != 0 ||
+                tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 12, TRIPI_NPU_RELOC_BUF_ASID0_U32,
+                                          (uint32_t)desc_bid, 0) != 0 ||
+                tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 36, sk, arg_sel.id,
+                                          arg_sel.addend + (int64_t)h * 4LL) != 0) {
+                free(t_h); free(t_g0); free(t_ng); return -1;
+            }
+            if (b->use_gm_text && b->gm_bid >= 0) {
+                if (tripi_v3_bundle_add_reloc(b, (uint32_t)b->pp_bid, pp + 28,
+                                              TRIPI_NPU_RELOC_BUF_ASID0_U32, (uint32_t)b->gm_bid,
+                                              (int64_t)V3_GEMM_C_OFF + (int64_t)t * (int64_t)V3_GEMM_C_REG) != 0) {
+                    free(t_h); free(t_g0); free(t_ng); return -1;
+                }
+            }
+        }
+
+        if (b->n_groups > 0 && b->groups[b->n_groups - 1].dep != V3_DEP_PRE_ALL) {
+            if (chain_push_barrier(b, false) != 0) {
+                free(t_h); free(t_g0); free(t_ng); return -1;
+            }
+        }
+        for (int c = 0; c < 3; c++) {
+            V3TaskRec tr[4];
+            for (int k = 0; k < 4; k++) {
+                uint32_t base = (uint32_t)(c * 4 + k) * V3_SCRATCH_STRIDE;
+                tr[k].sp_bid = b->scratch_bid;
+                tr[k].sp_off = base + V3_STACK_BYTES;
+                tr[k].pp_bid = b->pp_bid;
+                tr[k].pp_off = pp_base + (uint32_t)(c * 4 + k) * V3_PP_SLOT_BYTES;
+                tr[k].dp_off = base + V3_STACK_BYTES;
+            }
+            if (chain_push_group(b, img_id, V3_DEP_NONE, tr, 4) != 0) {
+                free(t_h); free(t_g0); free(t_ng); return -1;
+            }
+        }
+        uint32_t b12 = 12u * V3_SCRATCH_STRIDE;
+        V3TaskRec trb = { b->scratch_bid, b12 + V3_STACK_BYTES,
+                          b->pp_bid, pp_base + 12u * V3_PP_SLOT_BYTES,
+                          b12 + V3_STACK_BYTES };
+        if (chain_push_group(b, img_id, V3_DEP_PRE_ALL, &trb, 1) != 0) {
+            free(t_h); free(t_g0); free(t_ng); return -1;
+        }
+    }
+
+    free(t_h);
     free(t_g0);
     free(t_ng);
     return 0;

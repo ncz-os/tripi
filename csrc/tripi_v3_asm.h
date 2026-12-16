@@ -100,6 +100,9 @@ int tripi_v3_gemm_gs_descs(TriPiV3GemmFmt fmt, int ks, int ns, int rows, bool li
 int tripi_v3_build_gemm_gs(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows,
                            uint32_t c_stride, bool live_cdrain,
                            TriPiV3Image *out_img, char *err_buf, size_t err_cap);
+int tripi_v3_build_gemm_gs_ex(TriPiV3GemmFmt fmt, int ks, int ns, int nrb, int rows,
+                              uint32_t c_stride, bool live_cdrain, bool bsel,
+                              TriPiV3Image *out_img, char *err_buf, size_t err_cap);
 
 /* Bytes per B K-slice (codes + scale table) for a given format & ns/ks. */
 uint32_t tripi_v3_gemm_b_slice_bytes(TriPiV3GemmFmt fmt, int ks, int ns);
@@ -170,6 +173,20 @@ int tripi_v3_bundle_chain_add_gemm_gs(
     TriPiV3Arg arg_a,
     TriPiV3Arg arg_b,
     TriPiV3Arg arg_c
+);
+
+/* Append a multi-head bsel k_gemm_gs dispatch (for TNPU0001 MoE routed experts) to the active chain. */
+int tripi_v3_bundle_chain_add_gemm_gs_bsel(
+    TriPiV3Bundle *b,
+    int32_t img_id,
+    int32_t desc_bid,
+    TriPiV3GemmFmt fmt,
+    int ks, int ns, int nrb, int nslices, int ngroups, int rows,
+    int heads, uint32_t a_stride, uint32_t c_stride,
+    TriPiV3Arg arg_a,
+    TriPiV3Arg arg_b,
+    TriPiV3Arg arg_c,
+    TriPiV3Arg arg_sel
 );
 
 /* Finalize the active chain into a TCB buffer and append a TriPiNpuJobDesc. Returns job index or -1. */

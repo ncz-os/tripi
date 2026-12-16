@@ -2,7 +2,7 @@
  * tripi_build_tnpu.c - Pure-C Offline Zhouyi V3 .tnpu Graph Bundle Builder (Zero Python!).
  *
  * Compiles OpenCL C + VLIW Zhouyi V3 kernels in-process via libaiputoolchain.so
- * and writes validated TNPU0002 (Dense-27B: Ternary-Bonsai-2.5-27B / Qwen3.8-27B)
+ * and writes validated TNPU0001 (MoE), TNPU0002 (Dense-27B), and TNPU0003 (Gemma-4)
  * binary graph bundles ready for zero-warmup Direct-C /dev/aipu replay.
  */
 #define _GNU_SOURCE
@@ -2333,6 +2333,628 @@ fail_g4:
     return -1;
 }
 
+/* ============================================================================
+ * TNPU0001: MoE Routed-Expert Graph Bundle Builder (Qwen3/3.5/4, MiniCPM5)
+ * ============================================================================ */
+static int emit_moe_gather_a_cl(int H, int S, int rb,
+                                TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
+                                char *err, size_t err_cap) {
+    int nsl = H / 128;
+    int er  = 12 * rb;
+    int ao  = 12 * 512; /* 6144 B; ao + 3072 = 9216 <= 32704 */
+    TriPiV3DescSpec ds[2] = {
+        { 512u,  0, 0, 0 },
+        { 3072u, 0, 0, 0 },
+    };
+    if (tripi_v3_desc_slots(ds, 2, out_desc, out_desc_len) != 0) return -1;
+
+    TriPiV3Sb sb;
+    tripi_v3_sb_init(&sb, 4096);
+    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    tripi_v3_sb_printf(&sb,
+        "__kernel void moe_gather_a(__global half* restrict a, __global float* restrict h_in,\n"
+        "                           __global int* restrict tok, __global int* restrict desc, const int core_id) {\n"
+        "  for (int u = core_id; u < %d; u += 12) {\n"
+        "    int s = u / %d, sl = (u / %d) %% %d, b = u %% %d;\n"
+        "    int any_dma = 0;\n"
+        "    for (int r = 0; r < 12; r++) {\n"
+        "      int t = tok[s * %d + b * 12 + r];\n"
+        "      if (t >= 0) {\n"
+        "        DMA_FILL(0, DESC(desc, 0), r * 512, (int)(h_in + t * %d + sl * 128));\n"
+        "        any_dma = 1;\n"
+        "      } else {\n"
+        "        __global float* R = LSF(r * 512);\n"
+        "        for (int k = 0; k < 128; k += 8) *(__global float8*)(R + k) = BC(0.0f);\n"
+        "      }\n"
+        "    }\n"
+        "    if (any_dma) DMA_WAIT(0);\n"
+        "    __global half* A = LSH(%d);\n"
+        "    for (int kk = 0; kk < 32; kk++) {\n"
+        "      for (int i = 0; i < 3; i++) {\n"
+        "        float4 q0 = *(__global float4*)(LSF((4 * i + 0) * 512) + 4 * kk);\n"
+        "        float4 q1 = *(__global float4*)(LSF((4 * i + 1) * 512) + 4 * kk);\n"
+        "        float4 q2 = *(__global float4*)(LSF((4 * i + 2) * 512) + 4 * kk);\n"
+        "        float4 q3 = *(__global float4*)(LSF((4 * i + 3) * 512) + 4 * kk);\n"
+        "        *(__global half16*)(A + (kk * 3 + i) * 16) = CVT16(F8(q0, q1), F8(q2, q3));\n"
+        "      }\n"
+        "    }\n"
+        "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)(a + ((s * %d + sl) * %d + b) * 1536));\n"
+        "    DMA_WAIT(1);\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n"
+        "}\n",
+        S * nsl * rb, nsl * rb, rb, nsl, rb, er, H, ao, ao, nsl, rb);
+
+    int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
+    tripi_v3_sb_free(&sb);
+    return rc;
+}
+
+static int emit_moe_swiglu_d_cl(int S, int rb, int FF,
+                                TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
+                                char *err, size_t err_cap) {
+    int ngh = (FF + 47) / 48;
+    int nsl = FF / 128;
+    int go  = 4 * 2304;
+    int ao  = 2 * go; /* 18432 + 3072 = 21504 <= 32704 */
+    TriPiV3DescSpec ds[3] = {
+        { 3u * 2304u, 2304u, (uint32_t)(rb * 2304), 2304u },
+        { 4u * 2304u, 2304u, (uint32_t)(rb * 2304), 2304u },
+        { 3072u,      0,     0,                     0     },
+    };
+    if (tripi_v3_desc_slots(ds, 3, out_desc, out_desc_len) != 0) return -1;
+
+    TriPiV3Sb sb;
+    tripi_v3_sb_init(&sb, 6144);
+    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    tripi_v3_sb_puts(&sb, V3_CL_EXP_SW);
+    tripi_v3_sb_puts(&sb,
+        "#define CTILE(C, g0, col, i) ((C) + ((col) / 48 - (g0)) * 576 + (((col) % 48) / 16) * 192 + ((i) * 4 + ((col) % 16) / 4) * 16)\n");
+    tripi_v3_sb_printf(&sb,
+        "__kernel void moe_swiglu_d(__global half* restrict a, __global float* restrict ct,\n"
+        "                           __global int* restrict desc, const int core_id) {\n"
+        "  for (int u = core_id; u < %d; u += 12) {\n"
+        "    int h = u / %d, sl = (u / %d) %% %d, b = u %% %d;\n"
+        "    int g0 = (sl * 128) / 48, g1 = (sl * 128 + 127) / 48;\n"
+        "    int d = (g1 - g0 == 3) ? 1 : 0;\n"
+        "    DMA_FILL(0, DESC(desc, d), 0,  (int)(ct + ((h * %d + g0) * %d + b) * 576));\n"
+        "    DMA_FILL(1, DESC(desc, d), %d, (int)(ct + ((%d + h * %d + g0) * %d + b) * 576));\n"
+        "    DMA_WAIT(0); DMA_WAIT(1);\n"
+        "    __global float* G = LSF(0); __global float* U = LSF(%d); __global half* A = LSH(%d);\n"
+        "    for (int kk = 0; kk < 32; kk++) {\n"
+        "      for (int i = 0; i < 3; i++) {\n"
+        "        int col = sl * 128 + 4 * kk;\n"
+        "        __global float* pg = CTILE(G, g0, col, i);\n"
+        "        __global float* pu = CTILE(U, g0, col, i);\n"
+        "        *(__global half16*)(A + (kk * 3 + i) * 16) =\n"
+        "          CVT16(sw(*(__global float8*)pg, *(__global float8*)pu),\n"
+        "                sw(*(__global float8*)(pg + 8), *(__global float8*)(pu + 8)));\n"
+        "      }\n"
+        "    }\n"
+        "    DMA_DRAIN(2, DESC(desc, 2), %d, (int)(a + ((h * %d + sl) * %d + b) * 1536));\n"
+        "    DMA_WAIT(2);\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n"
+        "}\n",
+        S * nsl * rb, nsl * rb, rb, nsl, rb,
+        ngh, rb, go, S * ngh, ngh, rb,
+        go, ao, ao, nsl, rb);
+
+    int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
+    tripi_v3_sb_free(&sb);
+    return rc;
+}
+
+static int emit_moe_slot_rows_cl(int S, int rb, int ng_dn, int H,
+                                 TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
+                                 char *err, size_t err_cap) {
+    int er   = 12 * rb;
+    int cb   = rb * 2304;
+    int yo   = cb;
+    int tail = (H % 48) ? (H % 48) : 48;
+    if (yo + er * 192 > 32704) {
+        snprintf(err, err_cap, "slot_rows LSRAM overflow (%d > 32704)", yo + er * 192);
+        return -1;
+    }
+    TriPiV3DescSpec ds[3] = {
+        { (uint32_t)cb,               0,                      0,                  0    },
+        { (uint32_t)(er * 192),       192u,                   (uint32_t)(H * 4),  192u },
+        { (uint32_t)(er * tail * 4),  (uint32_t)(tail * 4),   (uint32_t)(H * 4),  192u },
+    };
+    if (tripi_v3_desc_slots(ds, 3, out_desc, out_desc_len) != 0) return -1;
+
+    TriPiV3Sb sb;
+    tripi_v3_sb_init(&sb, 4096);
+    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    tripi_v3_sb_printf(&sb,
+        "__kernel void moe_slot_rows(__global float* restrict y, __global float* restrict ct,\n"
+        "                            __global float* restrict wrow, __global int* restrict desc, const int core_id) {\n"
+        "  for (int u = core_id; u < %d; u += 12) {\n"
+        "    int s = u / %d, g = u %% %d;\n"
+        "    DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (s * %d + g) * %d));\n"
+        "    DMA_WAIT(0);\n"
+        "    __global float* C = LSF(0); __global float* Y = LSF(%d);\n"
+        "    for (int r = 0; r < %d; r++) {\n"
+        "      float w = wrow[s * %d + r];\n"
+        "      float4 wv = (float4){w, w, w, w};\n"
+        "      int b = r / 12, rr = r %% 12;\n"
+        "      for (int q = 0; q < 12; q++) {\n"
+        "        int col = 4 * q;\n"
+        "        *(__global float4*)(Y + r * 48 + col) =\n"
+        "          wv * *(__global float4*)(C + b * 576 + (col / 16) * 192 + ((rr / 4) * 4 + (col %% 16) / 4) * 16 + (rr %% 4) * 4);\n"
+        "      }\n"
+        "    }\n"
+        "    if (g == %d) DMA_DRAIN(1, DESC(desc, 2), %d, (int)(y + s * %d + g * 48));\n"
+        "    else         DMA_DRAIN(1, DESC(desc, 1), %d, (int)(y + s * %d + g * 48));\n"
+        "    DMA_WAIT(1);\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n"
+        "}\n",
+        S * ng_dn, ng_dn, ng_dn, ng_dn, rb * 576, yo, er, er,
+        ng_dn - 1, yo, er * H, yo, er * H);
+
+    int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
+    tripi_v3_sb_free(&sb);
+    return rc;
+}
+
+static int emit_moe_rows_sum_delta_cl(int chunk_m, int npu_topk, int H,
+                                      TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
+                                      char *err, size_t err_cap) {
+    int ch = 512;
+    while (ch > 64 && ((H % ch) != 0 || npu_topk * ch * 4 > 32704)) ch /= 2;
+    if ((H % ch) != 0 || npu_topk * ch * 4 > 32704 || (ch % 8) != 0) {
+        snprintf(err, err_cap, "cannot fit rows_sum_delta LSRAM (H=%d topk=%d ch=%d)", H, npu_topk, ch);
+        return -1;
+    }
+    int P = H / ch;
+    TriPiV3DescSpec ds[1] = { { (uint32_t)(ch * 4), 0, 0, 0 } };
+    if (tripi_v3_desc_slots(ds, 1, out_desc, out_desc_len) != 0) return -1;
+
+    TriPiV3Sb sb;
+    tripi_v3_sb_init(&sb, 4096);
+    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    tripi_v3_sb_printf(&sb,
+        "__kernel void moe_rows_sum_delta(__global float* restrict delta_out, __global float* restrict y,\n"
+        "                                 __global int* restrict ent, __global int* restrict desc, const int core_id) {\n"
+        "  for (int u = core_id; u < %d; u += 12) {\n"
+        "    int t = u / %d, p = u %% %d;\n"
+        "    for (int k = 0; k < %d; k++) {\n"
+        "      if (k >= 2) DMA_WAIT(k & 1);\n"
+        "      DMA_FILL(k & 1, DESC(desc, 0), k * %d, (int)(y + ent[t * %d + k] * %d + p * %d));\n"
+        "    }\n"
+        "    DMA_WAIT(0);\n"
+        "%s"
+        "    __global float* O = LSF(0);\n"
+        "    for (int i = 0; i < %d; i += 8) {\n"
+        "      float8 s = *(__global float8*)(O + i);\n"
+        "      for (int k = 1; k < %d; k++) s += *(__global float8*)(LSF(k * %d) + i);\n"
+        "      *(__global float8*)(O + i) = s;\n"
+        "    }\n"
+        "    DMA_DRAIN(3, DESC(desc, 0), 0, (int)(delta_out + t * %d + p * %d));\n"
+        "    DMA_WAIT(3);\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n"
+        "}\n",
+        chunk_m * P, P, P, npu_topk, ch * 4, npu_topk, H, ch,
+        (npu_topk >= 2) ? "    DMA_WAIT(1);\n" : "",
+        ch, npu_topk, ch * 4, H, ch);
+
+    int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
+    tripi_v3_sb_free(&sb);
+    return rc;
+}
+
+typedef struct {
+    int nl, H, FF, NE, TOPK, split_e, chunk_m;
+    int ladder[TRIPI_NPU_MAX_LADDER];
+    int n_ladder;
+} MoeBuildCfg;
+
+static int build_moe_tnpu(const char *cache_dir, const char *out_override,
+                          const MoeBuildCfg *cli_cfg, bool use_gm) {
+    MoeBuildCfg cfg = *cli_cfg;
+    TriPiJson *root = NULL;
+
+    /* Load geometry from tripi_npu_manifest.json or meta.json when --cache is provided */
+    if (cache_dir && cache_dir[0]) {
+        const char *cands[2] = { "tripi_npu_manifest.json", "meta.json" };
+        for (int ci = 0; ci < 2 && !root; ci++) {
+            char mp[1024];
+            snprintf(mp, sizeof(mp), "%s/%s", cache_dir, cands[ci]);
+            size_t mlen = 0;
+            uint8_t *mbuf = read_entire_file(mp, &mlen);
+            if (mbuf) {
+                root = tripi_json_parse((const char *)mbuf, mlen);
+                free(mbuf);
+            }
+        }
+        if (root && root->type == TRIPI_JSON_OBJECT) {
+            if (cfg.nl      <= 0) cfg.nl      = (int)tripi_json_get_i64(root, "nl", 0);
+            if (cfg.H       <= 0) cfg.H       = (int)tripi_json_get_i64(root, "H", 0);
+            if (cfg.FF      <= 0) cfg.FF      = (int)tripi_json_get_i64(root, "FF", 0);
+            if (cfg.NE      <= 0) cfg.NE      = (int)tripi_json_get_i64(root, "NE", 0);
+            if (cfg.TOPK    <= 0) cfg.TOPK    = (int)tripi_json_get_i64(root, "TOPK", 0);
+            if (cfg.split_e <= 0) cfg.split_e = (int)tripi_json_get_i64(root, "split_e", 0);
+        } else if (cfg.nl <= 0 || cfg.H <= 0 || cfg.FF <= 0 || cfg.NE <= 0 || cfg.TOPK <= 0 || cfg.split_e <= 0) {
+            fprintf(stderr, "tripi-build-tnpu: missing tripi_npu_manifest.json / meta.json in %s "
+                            "(run tripi-pack-npu --mode moe-q4m first, or pass --nl --H --FF --NE --TOPK --split-e)\n",
+                    cache_dir);
+            tripi_json_free(root);
+            return -1;
+        }
+    }
+    tripi_json_free(root);
+
+    if (cfg.chunk_m <= 0) cfg.chunk_m = 512;
+    const int nl = cfg.nl, H = cfg.H, FF = cfg.FF, NE = cfg.NE, split_e = cfg.split_e, chunk_m = cfg.chunk_m;
+    const int npu_topk = (cfg.TOPK > 8 && (cfg.TOPK % 8) == 0) ? 8 : cfg.TOPK;
+    const int rb = 2, er = 12 * rb;
+    if (nl <= 0 || nl > 256 || H <= 0 || H > 8192 || (H % 128) != 0 ||
+        FF <= 0 || FF > 8192 || (FF % 128) != 0 || NE <= 0 || NE > 512 ||
+        npu_topk <= 0 || npu_topk > NE || npu_topk > 64 ||
+        split_e <= 0 || split_e > NE || chunk_m <= 0 || chunk_m > 512) {
+        fprintf(stderr, "tripi-build-tnpu: invalid MoE geometry (nl=%d H=%d FF=%d NE=%d TOPK=%d split_e=%d chunk_m=%d)\n",
+                nl, H, FF, NE, cfg.TOPK, split_e, chunk_m);
+        return -1;
+    }
+
+    const int ng_gu   = (FF + 47) / 48;
+    const int npad_gu = ng_gu * 48;
+    const int ng_dn   = (H + 47) / 48;
+    const int npad_dn = ng_dn * 48;
+    const int nsl_gu  = H / 128;
+    const int nsl_dn  = FF / 128;
+    const int32_t S_gu = (int32_t)((uint64_t)ng_gu * (uint64_t)nsl_gu * 3840ULL);
+    const int32_t S_dn = (int32_t)((uint64_t)ng_dn * (uint64_t)nsl_dn * 3840ULL);
+
+    const uint64_t sz_gate  = (uint64_t)split_e * (uint64_t)S_gu;
+    const uint64_t sz_up    = (uint64_t)split_e * (uint64_t)S_gu;
+    const uint64_t sz_down  = (uint64_t)split_e * (uint64_t)S_dn;
+    const uint64_t off_gate = 0ULL;
+    const uint64_t off_up   = align_up_u64(off_gate + sz_gate, 2ULL << 20);
+    const uint64_t off_down = align_up_u64(off_up   + sz_up,   2ULL << 20);
+    const uint64_t pack_bytes = align_up_u64(off_down + sz_down, 2ULL << 20);
+
+    const int spill_slots = (((chunk_m * npu_topk + er - 1) / er + 15) / 16) * 16 + 16;
+    int smax = ((split_e + 15) / 16) * 16 + spill_slots;
+
+    int ladder[TRIPI_NPU_MAX_LADDER];
+    int n_ladder = 0;
+    if (cfg.n_ladder > 0) {
+        for (int i = 0; i < cfg.n_ladder && i < TRIPI_NPU_MAX_LADDER; i++) ladder[n_ladder++] = cfg.ladder[i];
+        int max_req = ladder[n_ladder - 1];
+        if (max_req >= smax) smax = ((max_req + 16 + 15) / 16) * 16;
+    } else {
+        /* Default bucket ladder anchored at split_e + k*32 covering short prompts (64/80) up to skewed 512-tok chunks */
+        int est_spill = (int)(((int64_t)chunk_m * npu_topk * split_e) / NE / er);
+        int top = split_e + (((est_spill + 48 + 31) / 32) * 32);
+        if (top < split_e + 96) top = split_e + 96;
+        int smax_lim = ((smax - 16) / 16) * 16;
+        if (top > smax_lim) top = smax_lim;
+        int rev[TRIPI_NPU_MAX_LADDER], nr = 0;
+        for (int s = top; s >= 64 && nr < 10; s -= 32) rev[nr++] = s;
+        if (nr == 0) rev[nr++] = (top >= 16) ? top : 16;
+        for (int i = nr - 1; i >= 0; i--) ladder[n_ladder++] = rev[i];
+    }
+    const int zero_row = smax * er - 1;
+    const int max_s    = ladder[n_ladder - 1];
+    for (int i = 0; i < n_ladder; i++) {
+        if (ladder[i] <= 0 || ladder[i] > smax - 1 || (i > 0 && ladder[i] <= ladder[i - 1])) {
+            fprintf(stderr, "tripi-build-tnpu: invalid --ladder at index %d (val=%d, smax-1=%d)\n",
+                    i, ladder[i], smax - 1);
+            return -1;
+        }
+    }
+
+    fprintf(stderr, "[tripi-build-tnpu:moe] nl=%d H=%d FF=%d NE=%d TOPK=%d(npu=%d) split_e=%d chunk_m=%d smax=%d ladder=[",
+            nl, H, FF, NE, cfg.TOPK, npu_topk, split_e, chunk_m, smax);
+    for (int i = 0; i < n_ladder; i++) fprintf(stderr, "%s%d", i ? "," : "", ladder[i]);
+    fprintf(stderr, "] pack=%.1fMiB\n", (double)pack_bytes / (1024.0 * 1024.0));
+
+    char err[512];
+    err[0] = '\0';
+    TriPiV3Bundle *b = tripi_v3_bundle_create(use_gm, err, sizeof(err));
+    if (!b) {
+        fprintf(stderr, "tripi-build-tnpu: bundle_create failed: %s\n", err);
+        return -1;
+    }
+
+    /* Named zero-copy DMA bridge buffers */
+    int32_t bid_h_in      = tripi_v3_bundle_add_buf(b, (uint64_t)chunk_m * (uint64_t)H * sizeof(float),        TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_delta_out = tripi_v3_bundle_add_buf(b, (uint64_t)chunk_m * (uint64_t)H * sizeof(float),        TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_tok       = tripi_v3_bundle_add_buf(b, (uint64_t)smax * (uint64_t)er * sizeof(int32_t),        TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_sel_gu    = tripi_v3_bundle_add_buf(b, (uint64_t)smax * sizeof(int32_t),                       TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_sel_dn    = tripi_v3_bundle_add_buf(b, (uint64_t)smax * sizeof(int32_t),                       TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_ent       = tripi_v3_bundle_add_buf(b, (uint64_t)chunk_m * (uint64_t)npu_topk * sizeof(int32_t), TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_wrow      = tripi_v3_bundle_add_buf(b, (uint64_t)smax * (uint64_t)er * sizeof(float),          TRIPI_V3_MM_REUSE, 0, NULL, 0);
+
+    /* Lifetime-aliased intermediate scratch buffers (a_in/a_sw share a_buf; ct_gu/ct_dn share ct_buf) */
+    uint64_t a_in_bytes  = (uint64_t)max_s * (uint64_t)nsl_gu * (uint64_t)rb * 3072ULL;
+    uint64_t a_sw_bytes  = (uint64_t)max_s * (uint64_t)nsl_dn * (uint64_t)rb * 3072ULL;
+    uint64_t a_buf_bytes = (a_in_bytes > a_sw_bytes) ? a_in_bytes : a_sw_bytes;
+    uint64_t ct_gu_bytes = 2ULL * (uint64_t)max_s * (uint64_t)ng_gu * (uint64_t)rb * 2304ULL;
+    uint64_t ct_dn_bytes = (uint64_t)max_s * (uint64_t)ng_dn * (uint64_t)rb * 2304ULL;
+    uint64_t ct_bytes    = (ct_gu_bytes > ct_dn_bytes) ? ct_gu_bytes : ct_dn_bytes;
+    uint64_t y_bytes     = (uint64_t)smax * (uint64_t)er * (uint64_t)H * sizeof(float);
+
+    int32_t bid_a_buf  = tripi_v3_bundle_add_buf(b, a_buf_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_ct_buf = tripi_v3_bundle_add_buf(b, ct_bytes,    TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_y      = tripi_v3_bundle_add_buf(b, y_bytes,     TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    if (bid_h_in < 0 || bid_delta_out < 0 || bid_tok < 0 || bid_sel_gu < 0 || bid_sel_dn < 0 ||
+        bid_ent < 0 || bid_wrow < 0 || bid_a_buf < 0 || bid_ct_buf < 0 || bid_y < 0) {
+        fprintf(stderr, "tripi-build-tnpu: failed allocating MoE scratch buffers\n");
+        tripi_v3_bundle_destroy(b);
+        return -1;
+    }
+
+    /* Assemble shared q4m bsel GEMM kernel + descriptors, and compile shared rows_sum_delta */
+    TriPiV3Image img_gemm = {0}, img_rsum = {0};
+    uint8_t *d_gemm = NULL, *d_rsum = NULL;
+    size_t   dl_gemm = 0, dl_rsum = 0;
+    if (tripi_v3_build_gemm_gs_ex(TRIPI_V3_GEMM_Q4M, 32, 3, rb, 0, (uint32_t)(rb * 3 * 768), false, true,
+                                  &img_gemm, err, sizeof(err)) != 0 ||
+        tripi_v3_gemm_gs_descs(TRIPI_V3_GEMM_Q4M, 32, 3, 0, false, &d_gemm, &dl_gemm) != 0 ||
+        emit_moe_rows_sum_delta_cl(chunk_m, npu_topk, H, &img_rsum, &d_rsum, &dl_rsum, err, sizeof(err)) != 0) {
+        fprintf(stderr, "tripi-build-tnpu: MoE shared kernel compile failed: %s\n", err);
+        tripi_v3_image_free(&img_gemm); tripi_v3_image_free(&img_rsum);
+        free(d_gemm); free(d_rsum);
+        tripi_v3_bundle_destroy(b);
+        return -1;
+    }
+    int32_t iid_gemm   = tripi_v3_bundle_add_image(b, &img_gemm, false);
+    int32_t bid_d_gemm = tripi_v3_bundle_add_buf(b, dl_gemm, TRIPI_V3_MM_REUSE, 0, d_gemm, dl_gemm);
+    int32_t iid_rsum   = tripi_v3_bundle_add_image(b, &img_rsum, false);
+    int32_t bid_d_rsum = tripi_v3_bundle_add_buf(b, dl_rsum, TRIPI_V3_MM_REUSE, 0, d_rsum, dl_rsum);
+    tripi_v3_image_free(&img_gemm); tripi_v3_image_free(&img_rsum);
+    free(d_gemm); free(d_rsum);
+    if (iid_gemm < 0 || bid_d_gemm < 0 || iid_rsum < 0 || bid_d_rsum < 0) {
+        tripi_v3_bundle_destroy(b);
+        return -1;
+    }
+
+    TriPiNpuGraphDesc graphs[TRIPI_NPU_MAX_LADDER * 2];
+    uint32_t n_graphs = 0;
+
+    for (int bi = 0; bi < n_ladder; bi++) {
+        int S = ladder[bi];
+        TriPiV3Image img_ga = {0}, img_sw = {0}, img_sr = {0};
+        uint8_t *d_ga = NULL, *d_sw = NULL, *d_sr = NULL;
+        size_t   dl_ga = 0, dl_sw = 0, dl_sr = 0;
+        if (emit_moe_gather_a_cl(H, S, rb, &img_ga, &d_ga, &dl_ga, err, sizeof(err)) != 0 ||
+            emit_moe_swiglu_d_cl(S, rb, FF, &img_sw, &d_sw, &dl_sw, err, sizeof(err)) != 0 ||
+            emit_moe_slot_rows_cl(S, rb, ng_dn, H, &img_sr, &d_sr, &dl_sr, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-build-tnpu: MoE bucket S=%d compile failed: %s\n", S, err);
+            tripi_v3_image_free(&img_ga); tripi_v3_image_free(&img_sw); tripi_v3_image_free(&img_sr);
+            free(d_ga); free(d_sw); free(d_sr);
+            tripi_v3_bundle_destroy(b);
+            return -1;
+        }
+        int32_t iid_ga   = tripi_v3_bundle_add_image(b, &img_ga, false);
+        int32_t bid_d_ga = tripi_v3_bundle_add_buf(b, dl_ga, TRIPI_V3_MM_REUSE, 0, d_ga, dl_ga);
+        int32_t iid_sw   = tripi_v3_bundle_add_image(b, &img_sw, false);
+        int32_t bid_d_sw = tripi_v3_bundle_add_buf(b, dl_sw, TRIPI_V3_MM_REUSE, 0, d_sw, dl_sw);
+        int32_t iid_sr   = tripi_v3_bundle_add_image(b, &img_sr, false);
+        int32_t bid_d_sr = tripi_v3_bundle_add_buf(b, dl_sr, TRIPI_V3_MM_REUSE, 0, d_sr, dl_sr);
+        tripi_v3_image_free(&img_ga); tripi_v3_image_free(&img_sw); tripi_v3_image_free(&img_sr);
+        free(d_ga); free(d_sw); free(d_sr);
+        if (iid_ga < 0 || bid_d_ga < 0 || iid_sw < 0 || bid_d_sw < 0 || iid_sr < 0 || bid_d_sr < 0) {
+            tripi_v3_bundle_destroy(b);
+            return -1;
+        }
+
+        const uint32_t a_stride_gu = (uint32_t)nsl_gu * (uint32_t)rb * 3072u;
+        const uint32_t a_stride_dn = (uint32_t)nsl_dn * (uint32_t)rb * 3072u;
+        const uint32_t c_stride_gu = (uint32_t)ng_gu  * (uint32_t)rb * 2304u;
+        const uint32_t c_stride_dn = (uint32_t)ng_dn  * (uint32_t)rb * 2304u;
+        const int64_t  up_ct_off   = (int64_t)S * (int64_t)c_stride_gu;
+
+        for (int par = 0; par < 2; par++) {
+            tripi_v3_bundle_chain_begin(b);
+            TriPiV3Arg a_ga[5] = {
+                tripi_v3_arg_buf((uint32_t)bid_a_buf, 0),
+                tripi_v3_arg_buf((uint32_t)bid_h_in,  0),
+                tripi_v3_arg_buf((uint32_t)bid_tok,   0),
+                tripi_v3_arg_buf((uint32_t)bid_d_ga,  0),
+                tripi_v3_arg_u32(0),
+            };
+            TriPiV3Arg a_sw[4] = {
+                tripi_v3_arg_buf((uint32_t)bid_a_buf,  0),
+                tripi_v3_arg_buf((uint32_t)bid_ct_buf, 0),
+                tripi_v3_arg_buf((uint32_t)bid_d_sw,   0),
+                tripi_v3_arg_u32(0),
+            };
+            TriPiV3Arg a_sr[5] = {
+                tripi_v3_arg_buf((uint32_t)bid_y,      0),
+                tripi_v3_arg_buf((uint32_t)bid_ct_buf, 0),
+                tripi_v3_arg_buf((uint32_t)bid_wrow,   0),
+                tripi_v3_arg_buf((uint32_t)bid_d_sr,   0),
+                tripi_v3_arg_u32(0),
+            };
+            TriPiV3Arg a_rs[5] = {
+                tripi_v3_arg_buf((uint32_t)bid_delta_out, 0),
+                tripi_v3_arg_buf((uint32_t)bid_y,         0),
+                tripi_v3_arg_buf((uint32_t)bid_ent,       0),
+                tripi_v3_arg_buf((uint32_t)bid_d_rsum,    0),
+                tripi_v3_arg_u32(0),
+            };
+
+            if (tripi_v3_bundle_chain_add_cl(b, iid_ga, 12, a_ga, 5, 4, NULL, NULL) < 0 ||
+                tripi_v3_bundle_chain_add_gemm_gs_bsel(
+                    b, iid_gemm, bid_d_gemm, TRIPI_V3_GEMM_Q4M, 32, 3, rb, nsl_gu, ng_gu, 0,
+                    S, a_stride_gu, c_stride_gu,
+                    tripi_v3_arg_buf((uint32_t)bid_a_buf, 0),
+                    tripi_v3_arg_slot((uint32_t)par, (int64_t)off_gate),
+                    tripi_v3_arg_buf((uint32_t)bid_ct_buf, 0),
+                    tripi_v3_arg_buf((uint32_t)bid_sel_gu, 0)) != 0 ||
+                tripi_v3_bundle_chain_add_gemm_gs_bsel(
+                    b, iid_gemm, bid_d_gemm, TRIPI_V3_GEMM_Q4M, 32, 3, rb, nsl_gu, ng_gu, 0,
+                    S, a_stride_gu, c_stride_gu,
+                    tripi_v3_arg_buf((uint32_t)bid_a_buf, 0),
+                    tripi_v3_arg_slot((uint32_t)par, (int64_t)off_up),
+                    tripi_v3_arg_buf((uint32_t)bid_ct_buf, up_ct_off),
+                    tripi_v3_arg_buf((uint32_t)bid_sel_gu, 0)) != 0 ||
+                tripi_v3_bundle_chain_add_cl(b, iid_sw, 12, a_sw, 4, 3, NULL, NULL) < 0 ||
+                tripi_v3_bundle_chain_add_gemm_gs_bsel(
+                    b, iid_gemm, bid_d_gemm, TRIPI_V3_GEMM_Q4M, 32, 3, rb, nsl_dn, ng_dn, 0,
+                    S, a_stride_dn, c_stride_dn,
+                    tripi_v3_arg_buf((uint32_t)bid_a_buf, 0),
+                    tripi_v3_arg_slot((uint32_t)par, (int64_t)off_down),
+                    tripi_v3_arg_buf((uint32_t)bid_ct_buf, 0),
+                    tripi_v3_arg_buf((uint32_t)bid_sel_dn, 0)) != 0 ||
+                tripi_v3_bundle_chain_add_cl(b, iid_sr,   12, a_sr, 5, 4, NULL, NULL) < 0 ||
+                tripi_v3_bundle_chain_add_cl(b, iid_rsum, 12, a_rs, 5, 4, NULL, NULL) < 0) {
+                fprintf(stderr, "tripi-build-tnpu: failed building chain for S=%d par=%d\n", S, par);
+                tripi_v3_bundle_destroy(b);
+                return -1;
+            }
+            int32_t j_idx = tripi_v3_bundle_chain_end(b);
+            if (j_idx < 0) {
+                fprintf(stderr, "tripi-build-tnpu: chain_end failed for S=%d par=%d\n", S, par);
+                tripi_v3_bundle_destroy(b);
+                return -1;
+            }
+            graphs[n_graphs++] = (TriPiNpuGraphDesc){ par, S, (uint32_t)j_idx, 1u };
+        }
+    }
+
+    if (tripi_v3_bundle_finalize_gm(b) != 0) {
+        fprintf(stderr, "tripi-build-tnpu: finalize_gm failed\n");
+        tripi_v3_bundle_destroy(b);
+        return -1;
+    }
+
+    uint64_t pay_len = 0;
+    const uint8_t *pay = tripi_v3_bundle_payload(b, &pay_len);
+    uint32_t n_bufs   = tripi_v3_bundle_n_bufs(b);
+    uint32_t n_relocs = tripi_v3_bundle_n_relocs(b);
+    uint32_t n_jobs   = tripi_v3_bundle_n_jobs(b);
+
+    TriPiNpuBundleHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, TRIPI_NPU_MAGIC, 8);
+    hdr.version         = 1u;
+    hdr.header_bytes    = (uint32_t)sizeof(hdr);
+    hdr.nl              = nl;
+    hdr.H               = H;
+    hdr.FF              = FF;
+    hdr.NE              = NE;
+    hdr.TOPK            = npu_topk;
+    hdr.split_e         = split_e;
+    hdr.q8              = 5;
+    hdr.npad_gu         = npad_gu;
+    hdr.npad_dn         = npad_dn;
+    hdr.S_gu            = S_gu;
+    hdr.S_dn            = S_dn;
+    hdr.chunk_m         = chunk_m;
+    hdr.rb              = rb;
+    hdr.er              = er;
+    hdr.smax            = smax;
+    hdr.zero_row        = zero_row;
+    hdr.pack_bytes      = pack_bytes;
+    hdr.off_gate        = off_gate;
+    hdr.sz_gate         = sz_gate;
+    hdr.off_up          = off_up;
+    hdr.sz_up           = sz_up;
+    hdr.off_down        = off_down;
+    hdr.sz_down         = sz_down;
+    hdr.n_bufs          = n_bufs;
+    hdr.n_relocs        = n_relocs;
+    hdr.n_graphs        = n_graphs;
+    hdr.n_jobs          = n_jobs;
+    hdr.n_ladder        = (uint32_t)n_ladder;
+    for (int i = 0; i < n_ladder; i++) hdr.s_ladder[i] = ladder[i];
+    hdr.bid_gm          = tripi_v3_bundle_gm_bid(b);
+    hdr.bid_h_in        = bid_h_in;
+    hdr.bid_delta_out   = bid_delta_out;
+    hdr.bid_tok         = bid_tok;
+    hdr.bid_sel_gu      = bid_sel_gu;
+    hdr.bid_sel_dn      = bid_sel_dn;
+    hdr.bid_ent         = bid_ent;
+    hdr.bid_wrow        = bid_wrow;
+    hdr.gm_text_pages   = tripi_v3_bundle_gm_text_pages(b);
+    hdr.preload_tcb_bid = tripi_v3_bundle_preload_tcb_bid(b);
+    hdr.preload_tcb_off = tripi_v3_bundle_preload_tcb_off(b);
+    hdr.preload_ntasks  = tripi_v3_bundle_preload_ntasks(b);
+
+    uint64_t off = align_up_u64(sizeof(hdr), 16ULL);
+    hdr.off_bufs    = off; off = align_up_u64(off + (uint64_t)n_bufs   * sizeof(TriPiNpuBufDesc),   16ULL);
+    hdr.off_relocs  = off; off = align_up_u64(off + (uint64_t)n_relocs * sizeof(TriPiNpuReloc),     16ULL);
+    hdr.off_graphs  = off; off = align_up_u64(off + (uint64_t)n_graphs * sizeof(TriPiNpuGraphDesc), 16ULL);
+    hdr.off_jobs    = off; off = align_up_u64(off + (uint64_t)n_jobs   * sizeof(TriPiNpuJobDesc),   16ULL);
+    hdr.off_payload = off;
+
+    char out_p[1024], tmp_p[1060];
+    if (out_override && out_override[0]) snprintf(out_p, sizeof(out_p), "%s", out_override);
+    else                                 snprintf(out_p, sizeof(out_p), "%s/tripi_moe.tnpu", cache_dir);
+    snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%ld", out_p, (long)getpid());
+
+    int fd = open(tmp_p, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) { perror("open"); tripi_v3_bundle_destroy(b); return -1; }
+
+    uint8_t pad16[16] = {0};
+    uint64_t cur = 0;
+    #define WR_SEC(ptr, sz, target_off) do { \
+        if ((target_off) > cur) { if (write_all_fd(fd, pad16, (size_t)((target_off) - cur)) != 0) goto io_err_moe; cur = (target_off); } \
+        if ((sz) > 0) { if (write_all_fd(fd, (ptr), (size_t)(sz)) != 0) goto io_err_moe; cur += (sz); } \
+    } while (0)
+
+    if (write_all_fd(fd, &hdr, sizeof(hdr)) != 0) goto io_err_moe;
+    cur = sizeof(hdr);
+    WR_SEC(tripi_v3_bundle_bufs(b),   (uint64_t)n_bufs   * sizeof(TriPiNpuBufDesc),   hdr.off_bufs);
+    WR_SEC(tripi_v3_bundle_relocs(b), (uint64_t)n_relocs * sizeof(TriPiNpuReloc),     hdr.off_relocs);
+    WR_SEC(graphs,                    (uint64_t)n_graphs * sizeof(TriPiNpuGraphDesc), hdr.off_graphs);
+    WR_SEC(tripi_v3_bundle_jobs(b),   (uint64_t)n_jobs   * sizeof(TriPiNpuJobDesc),   hdr.off_jobs);
+    WR_SEC(pay,                       pay_len,                                        hdr.off_payload);
+    #undef WR_SEC
+
+    fsync(fd);
+    close(fd);
+    if (rename(tmp_p, out_p) != 0) { perror("rename"); unlink(tmp_p); tripi_v3_bundle_destroy(b); return -1; }
+    tripi_v3_bundle_destroy(b);
+
+    /* Self-validate written TNPU0001 bundle (and L*_*.bin weights when written into a packed cache dir) */
+    TriPiNpuBundleHeader vh;
+    if (!out_override && cache_dir && cache_dir[0]) {
+        if (tripi_npu_validate_dir(cache_dir, &vh, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-build-tnpu: TNPU0001 self-validation failed: %s\n", err);
+            return -1;
+        }
+    } else {
+        size_t flen = 0;
+        FILE *vf = fopen(out_p, "rb");
+        if (!vf) { perror("fopen"); return -1; }
+        fseek(vf, 0, SEEK_END);
+        long fsz = ftell(vf);
+        rewind(vf);
+        uint8_t *fbuf = (fsz > 0) ? (uint8_t *)malloc((size_t)fsz) : NULL;
+        if (!fbuf || fread(fbuf, 1, (size_t)fsz, vf) != (size_t)fsz) {
+            free(fbuf); fclose(vf);
+            fprintf(stderr, "tripi-build-tnpu: failed reading back %s\n", out_p);
+            return -1;
+        }
+        fclose(vf);
+        flen = (size_t)fsz;
+        int vrc = tripi_npu_validate_buffer(fbuf, flen, &vh, err, sizeof(err));
+        free(fbuf);
+        if (vrc != 0) {
+            fprintf(stderr, "tripi-build-tnpu: TNPU0001 buffer validation failed: %s\n", err);
+            return -1;
+        }
+    }
+
+    fprintf(stderr, "[tripi-build-tnpu] OK: wrote & validated %s (%.2f MiB, bufs=%u, relocs=%u, graphs=%u, jobs=%u, gm_pages=%u)\n",
+            out_p, (double)cur / (1024.0 * 1024.0), vh.n_bufs, vh.n_relocs, vh.n_graphs, vh.n_jobs, vh.gm_text_pages);
+    return 0;
+
+io_err_moe:
+    perror("write");
+    close(fd);
+    unlink(tmp_p);
+    tripi_v3_bundle_destroy(b);
+    return -1;
+}
+
 static int parse_int_csv(const char *s, int *out, int max_n) {
     int n = 0;
     const char *p = s;
@@ -2349,8 +2971,12 @@ static int parse_int_csv(const char *s, int *out, int max_n) {
 int main(int argc, char **argv) {
     const char *mode = NULL;
     const char *cache_dir = NULL;
+    const char *out_path = NULL;
     const char *geoms_str = NULL;
+    const char *ladder_str = NULL;
     const char *aux_str = "1,11,21,31,33";
+    MoeBuildCfg moe_cfg;
+    memset(&moe_cfg, 0, sizeof(moe_cfg));
     bool use_gm = true;
     bool split_mode = false;
     bool self_test = false;
@@ -2359,8 +2985,17 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--self-test") == 0) self_test = true;
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
         else if (strcmp(argv[i], "--cache") == 0 && i + 1 < argc) cache_dir = argv[++i];
+        else if ((strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--geoms") == 0 && i + 1 < argc) geoms_str = argv[++i];
+        else if (strcmp(argv[i], "--ladder") == 0 && i + 1 < argc) ladder_str = argv[++i];
         else if (strcmp(argv[i], "--aux") == 0 && i + 1 < argc) aux_str = argv[++i];
+        else if (strcmp(argv[i], "--nl") == 0 && i + 1 < argc) moe_cfg.nl = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--H") == 0 && i + 1 < argc) moe_cfg.H = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--FF") == 0 && i + 1 < argc) moe_cfg.FF = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--NE") == 0 && i + 1 < argc) moe_cfg.NE = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--TOPK") == 0 && i + 1 < argc) moe_cfg.TOPK = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--split-e") == 0 && i + 1 < argc) moe_cfg.split_e = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--chunk-m") == 0 && i + 1 < argc) moe_cfg.chunk_m = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-gm") == 0) use_gm = false;
         else if (strcmp(argv[i], "--split") == 0) split_mode = true;
     }
@@ -2375,9 +3010,22 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!mode || !cache_dir) {
-        fprintf(stderr, "Usage: %s --self-test | --mode dense27b|gemma4 --cache <dir> [--geoms ...] [--aux 1,11,21,31,33] [--split] [--no-gm]\n", argv[0]);
+    if (!mode || (!cache_dir && !(strcmp(mode, "moe") == 0 && out_path))) {
+        fprintf(stderr,
+                "Usage: %s --self-test\n"
+                "       %s --mode moe --cache <dir> [--ladder s1,s2,...] [--chunk-m 512] [--no-gm]\n"
+                "       %s --mode moe -o <out.tnpu> --nl N --H N --FF N --NE N --TOPK N --split-e N [--ladder ...]\n"
+                "       %s --mode dense27b|gemma4 --cache <dir> [--geoms ...] [--aux 1,11,21,31,33] [--split] [--no-gm]\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 1;
+    }
+
+    if (strcmp(mode, "moe") == 0) {
+        if (ladder_str) {
+            moe_cfg.n_ladder = parse_int_csv(ladder_str, moe_cfg.ladder, TRIPI_NPU_MAX_LADDER);
+            if (moe_cfg.n_ladder <= 0) { fprintf(stderr, "invalid --ladder\n"); return 1; }
+        }
+        return build_moe_tnpu(cache_dir, out_path, &moe_cfg, use_gm) == 0 ? 0 : 1;
     }
 
     if (strcmp(mode, "dense27b") == 0) {

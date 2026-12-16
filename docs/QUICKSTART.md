@@ -18,7 +18,8 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 | **Toolchain** | Required | `gcc` (Armv9.2 `i8mm`+`dotprod`), `make` |
 | **GPU / Vulkan** | Recommended | Mainline `panthor` + Mesa `26.2.7+` `panvk` (`/dev/dri/renderD128`), `libvulkan-dev`, `glslc` |
 | **NVMe io_uring** | Recommended | `liburing-dev` (enables `io_uring + O_DIRECT` out-of-core MoE streaming) |
-| **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`) |
+| **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
+| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official Orange Pi 6 Plus CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt `.tnpu` release assets. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
 | **MongrelDB `v0.70.0`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
@@ -48,7 +49,7 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and Pure-C binaries (0 warnings)
 make test                  # Run the full Pure-C test suite (build/tripi-test)
-make strict-test           # Run all 24 board-verified tests with zero skips allowed
+make strict-test           # Run all 27 board-verified tests with zero skips allowed
 make sanitize              # Build and run ASan + UBSan checks on core C parsers/planners
 make bench                 # Run the Pure-C 14-model benchmark suite (build/tripi-bench)
 ```
@@ -117,11 +118,14 @@ Repack routed MoE experts into 4 KiB (or 2 MiB) aligned contiguous extents with 
 ```
 
 ### Zhouyi V3 NPU Weight Packs & `.tnpu` Bundles
-Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-npu`), and synthesize `TNPU0002` / `TNPU0003` replay bundles directly in Pure C (`build/tripi-build-tnpu`):
+Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-npu`), and synthesize `TNPU0001` (MoE), `TNPU0002` (Dense-27B), or `TNPU0003` (Gemma 4) replay bundles in Pure C (`build/tripi-build-tnpu`):
+
+> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in Pure C (zero Python), and calls `btaipucc` / `btaipuas` inside the vendor `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the Orange Pi 6 Plus CIX vendor image; override via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` to run inference or pack weights: download a matching weight-free `tripi_moe.tnpu.gz` from the GitHub release below.
 
 ```bash
-# MoE q4m expert pack (e.g. Qwen3.5, Qwen4, MiniCPM5):
-./build/tripi-pack-npu -m /path/to/model.gguf -o /path/to/model-npu --mode moe-q4m --split-e 144 --threads 8
+# MoE q4m expert pack + TNPU0001 graph bundle (default --split-e is 128; e.g. Qwen3.5, Qwen4, MiniCPM5):
+./build/tripi-pack-npu -m /path/to/model.gguf -o /path/to/model-npu --mode moe-q4m --split-e 128 --threads 8
+./build/tripi-build-tnpu --mode moe --cache /path/to/model-npu
 
 # Dense-27B (dense-q4t or dense-tern) + TNPU0002 graph bundle:
 ./build/tripi-pack-npu -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf -o /path/to/qwen38-npu --mode dense-q4t --ff-npu 9984 --attn-npu 6144
@@ -131,6 +135,31 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 ./build/tripi-pack-npu -m /path/to/gemma-4-E2B-it-Q8_0.gguf -o /path/to/gemma4-npu --mode gemma4-q4t --gsq-clip
 ./build/tripi-build-tnpu --mode gemma4 --cache /path/to/gemma4-npu --split
 ```
+
+**Quantization independence & MoE NPU notes:**
+- `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `TOPK`) and `--split-e` match.
+- On MoE models, the NPU accelerates prefill only (M=1 decode runs on the 8x A720 cores directly from the GGUF, so larger quants read more bytes per token and leave less RAM headroom for pinned NPU weight buffers). For Qwen3.5-35B-A3B specifically, pure 8-core CPU slightly edges out NPU+CPU (`~114 tok/s` pp512 CPU vs `~105 tok/s` NPU+CPU); the largest NPU gains are on Gemma 4 E2B, Dense-27B (Qwen3.8-27B, Bonsai 2.5, Loyal 6GB), and MiniCPM5-15B-A2.5B.
+- If `--npu-cache` points to a directory missing `tripi_moe.tnpu` (or failing validation), `tripi-cli` / `tripi-server` logs a clear `stderr` warning and hint before falling back to CPU.
+
+#### Prebuilt Weight-Free `tripi_moe.tnpu` Release Assets
+Prebuilt, weight-free `TNPU0001` bundles are attached to the [`v1.0.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.0) (verified against `SHA256SUMS_tnpu_moe.txt`). Match the `--split-e` you passed to `tripi-pack-npu --mode moe-q4m` (`128` is the packer default), decompress into your NPU cache directory as `tripi_moe.tnpu`, and run:
+
+```bash
+gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz \
+  > /path/to/model-npu/tripi_moe.tnpu
+```
+
+| Release Asset (`.tnpu.gz`) | Target Models (any GGUF quant) | `--split-e` | Geometry (`nl / H / FF / NE / TOPK`) | Slot Ladder |
+| :--- | :--- | :---: | :--- | :--- |
+| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split112.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B (low-RAM / Q4) | `112` | `40 / 2048 / 512 / 256 / 8` | `80..240` |
+| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B (**packer default**) | `128` | `40 / 2048 / 512 / 256 / 8` | `64..288` |
+| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split144.tnpu.gz` | Qwen3.5-35B-A3B, Qwen4-35B-A3B | `144` | `40 / 2048 / 512 / 256 / 8` | `80..304` |
+| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split160.tnpu.gz` | Qwen4-35B-A3B (`IQ2_S`), Qwen3.5-35B-A3B | `160` | `40 / 2048 / 512 / 256 / 8` | `64..320` |
+| `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` | Qwen4-35B-A3B (`GSQ-RCO`) | `176` | `40 / 2048 / 512 / 256 / 8` | `64..352` |
+| `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` | MiniCPM5-15B-A2.5B (`TOPK=16` folds 2x into `K=8`) | `112` | `27 / 2048 / 512 / 160 / 8 (16)` | `64..288` |
+| `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split128.tnpu.gz` | MiniCPM5-15B-A2.5B (**packer default**) | `128` | `27 / 2048 / 512 / 160 / 8 (16)` | `80..304` |
+| `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` | Qwen3-30B-A3B | `64` | `48 / 2048 / 768 / 128 / 8` | `64..224` |
+| `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split80.tnpu.gz` | Qwen3-30B-A3B | `80` | `48 / 2048 / 768 / 128 / 8` | `80..240` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
 Pre-index a code repository or document tree into a `MongrelDB v0.70.0` store (with optional HNSW embeddings and Repo-PLD tokenization):
@@ -190,3 +219,4 @@ Stop any running server gracefully with **`Ctrl+C`** (`SIGINT`) or `kill -TERM <
 | :--- | :--- | :--- |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.0`) for Cortex-A520 recall |
+| `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |

@@ -1068,6 +1068,37 @@ static int test_tnpu0001_validation_0a2(void) {
                "minicpm5-15b-npu112 validation failed: %s", err);
         EXPECT(h2.nl == 27 && h2.split_e == 112, "minicpm5 bundle nl=27 split_e=112");
     }
+
+    /* 4. Verify Pure-C tripi-build-tnpu --mode moe end-to-end when vendor toolchain is present */
+    const char *tc_dir = getenv("ZHOUYI_TOOLCHAIN_DIR");
+    if (!tc_dir || !tc_dir[0]) tc_dir = "/usr/share/cix/lib/onnxruntime";
+    char tc_so[512];
+    snprintf(tc_so, sizeof(tc_so), "%s/libaiputoolchain.so", tc_dir);
+    if (access("build/tripi-build-tnpu", X_OK) == 0 && access(tc_so, R_OK) == 0) {
+        char out_tnpu[128];
+        snprintf(out_tnpu, sizeof(out_tnpu), "/tmp/tripi_test_moe_%ld.tnpu", (long)getpid());
+        char bcmd[512];
+        snprintf(bcmd, sizeof(bcmd),
+                 "build/tripi-build-tnpu --mode moe -o %s --nl 27 --H 2048 --FF 512 --NE 160 --TOPK 16 --split-e 112 --ladder 64,112 >/dev/null 2>&1",
+                 out_tnpu);
+        EXPECT(system(bcmd) == 0, "tripi-build-tnpu --mode moe failed");
+        FILE *tf = fopen(out_tnpu, "rb");
+        EXPECT(tf != NULL, "open built tripi_moe.tnpu");
+        fseek(tf, 0, SEEK_END);
+        long tsz = ftell(tf);
+        rewind(tf);
+        uint8_t *tbuf = (tsz > 0) ? (uint8_t *)malloc((size_t)tsz) : NULL;
+        EXPECT(tbuf != NULL && fread(tbuf, 1, (size_t)tsz, tf) == (size_t)tsz, "read built tripi_moe.tnpu");
+        fclose(tf);
+        unlink(out_tnpu);
+        TriPiNpuBundleHeader bh;
+        EXPECT(tripi_npu_validate_buffer(tbuf, (size_t)tsz, &bh, err, sizeof(err)) == 0,
+               "built tripi_moe.tnpu validation failed: %s", err);
+        EXPECT(bh.nl == 27 && bh.H == 2048 && bh.FF == 512 && bh.NE == 160 &&
+               bh.TOPK == 8 && bh.split_e == 112 && bh.n_ladder == 2 && bh.n_graphs == 4,
+               "built tripi_moe.tnpu geometry/folding mismatch");
+        free(tbuf);
+    }
     return 0;
 }
 

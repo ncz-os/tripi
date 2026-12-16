@@ -2076,11 +2076,14 @@ static int engine_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool t
 static bool discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
-        if (tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4_split.tnpu", NULL, NULL, 0) == 0 ||
-            tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4.tnpu", NULL, NULL, 0) == 0) {
+        char e1[256] = {0}, e2[256] = {0};
+        if (tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4_split.tnpu", NULL, e1, sizeof(e1)) == 0 ||
+            tripi_npu_g4_validate_file(eng->cfg.npu_cache_dir, "tripi_gemma4.tnpu", NULL, e2, sizeof(e2)) == 0) {
             snprintf(out_dir, 1024, "%s", eng->cfg.npu_cache_dir);
             return true;
         }
+        fprintf(stderr, "tripi_engine: --npu-cache '%s' failed Gemma-4 TNPU0003 validation (%s; %s)\n",
+                eng->cfg.npu_cache_dir, e1[0] ? e1 : "missing split bundle", e2[0] ? e2 : "missing base bundle");
         return false;
     }
     static const char *subs[3] = {
@@ -2170,9 +2173,18 @@ static int load_gemma4(TriPiEngine *eng) {
 static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
-        if (tripi_npu_dense_validate_dir(eng->cfg.npu_cache_dir, NULL, NULL, 0) == 0) {
+        char derr[256] = {0};
+        if (tripi_npu_dense_validate_dir(eng->cfg.npu_cache_dir, NULL, derr, sizeof(derr)) == 0) {
             snprintf(out_dir, 1024, "%s", eng->cfg.npu_cache_dir);
             return true;
+        }
+        fprintf(stderr,
+                "tripi_engine: warning: --npu-cache '%s' failed Dense-27B TNPU0002 validation (%s); falling back to CPU\n",
+                eng->cfg.npu_cache_dir, derr[0] ? derr : "invalid bundle");
+        if (strstr(derr, "not found")) {
+            fprintf(stderr,
+                    "tripi_engine: hint: build %s/tripi_dense27b.tnpu with 'tripi-build-tnpu --mode dense27b --cache %s'\n",
+                    eng->cfg.npu_cache_dir, eng->cfg.npu_cache_dir);
         }
         return false;
     }
@@ -2524,8 +2536,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     if (is_dense27b_npu_cand && eng->dense27b_dir[0]) {
         TriPiDenseBundleHeader dhdr;
+        char derr[256] = {0};
         double t_nv0 = now_sec();
-        int vrc = tripi_npu_dense_validate_dir(eng->dense27b_dir, &dhdr, NULL, 0);
+        int vrc = tripi_npu_dense_validate_dir(eng->dense27b_dir, &dhdr, derr, sizeof(derr));
         eng->info.load_timers.npu_validate_ms += (now_sec() - t_nv0) * 1e3;
         if (vrc == 0 &&
             dhdr.nl == eng->info.nl && dhdr.H == eng->info.H && dhdr.FF == eng->info.FF) {
@@ -2539,6 +2552,17 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             if (!eng->plan.npu_lazy) {
                 (void)engine_try_lazy_dense27b_init(eng);
             }
+        } else if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
+            if (vrc != 0) {
+                fprintf(stderr,
+                        "tripi_engine: warning: --npu-cache '%s' failed Dense-27B validation (%s); falling back to CPU\n",
+                        eng->dense27b_dir, derr[0] ? derr : "invalid bundle");
+            } else {
+                fprintf(stderr,
+                        "tripi_engine: warning: --npu-cache '%s' Dense-27B geometry mismatch "
+                        "(bundle nl=%d H=%d FF=%d vs model nl=%d H=%d FF=%d); falling back to CPU\n",
+                        eng->dense27b_dir, dhdr.nl, dhdr.H, dhdr.FF, eng->info.nl, eng->info.H, eng->info.FF);
+            }
         }
     }
 
@@ -2548,9 +2572,10 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                      (eng->info.family == TRIPI_FAMILY_QWEN4 || eng->info.family == TRIPI_FAMILY_MOE));
     if (want_npu) {
         TriPiNpuBundleHeader nhdr;
-        char verr[256];
+        char verr[256] = {0};
         double t_nv0 = now_sec();
-        int vrc = (engine_validate_npu_manifest(eng, eng->cfg.npu_cache_dir) == 0)
+        int mrc = engine_validate_npu_manifest(eng, eng->cfg.npu_cache_dir);
+        int vrc = (mrc == 0)
                 ? tripi_npu_validate_dir(eng->cfg.npu_cache_dir, &nhdr, verr, sizeof(verr)) : -1;
         eng->info.load_timers.npu_validate_ms += (now_sec() - t_nv0) * 1e3;
         if (vrc == 0) {
@@ -2564,7 +2589,28 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             if (eng->cfg.eager_npu != 0) {
                 (void)engine_try_lazy_npu_init(eng);
             }
+        } else if (mrc != 0) {
+            fprintf(stderr,
+                    "tripi_engine: warning: --npu-cache '%s' failed manifest check; falling back to CPU\n",
+                    eng->cfg.npu_cache_dir);
+        } else {
+            fprintf(stderr,
+                    "tripi_engine: warning: --npu-cache '%s' failed MoE TNPU0001 validation (%s); falling back to CPU\n",
+                    eng->cfg.npu_cache_dir, verr[0] ? verr : "invalid bundle");
+            if (strstr(verr, "bundle not found")) {
+                fprintf(stderr,
+                        "tripi_engine: hint: build %s/tripi_moe.tnpu with 'tripi-build-tnpu --mode moe --cache %s' "
+                        "(or download a matching weight-free tripi_moe.tnpu from the TriPi GitHub release)\n",
+                        eng->cfg.npu_cache_dir, eng->cfg.npu_cache_dir);
+            }
         }
+    } else if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
+               eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
+               eng->info.family != TRIPI_FAMILY_GEMMA4 &&
+               !(eng->info.family == TRIPI_FAMILY_MOE && eng->info.NE == 0 && strcmp(eng->info.arch, "qwen35") == 0)) {
+        fprintf(stderr,
+                "tripi_engine: warning: --npu-cache '%s' ignored for arch='%s' (stream=%d); falling back to CPU\n",
+                eng->cfg.npu_cache_dir, eng->info.arch, eng->info.has_stream ? 1 : 0);
     }
 
     if (eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
