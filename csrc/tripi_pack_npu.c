@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "tripi_gguf.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_v2.h"
@@ -2106,7 +2107,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: cannot create output directory '%s': %s\n", out_dir, strerror(errno));
         return 1;
     }
-    static const int CIX_CPUS[8] = { 9, 10, 11, 5, 6, 7, 8, 0 };
+    int CIX_CPUS[8] = { 9, 10, 11, 5, 6, 7, 8, 0 };
+    if (tripi_cpu_topo()->valid) {
+        memcpy(CIX_CPUS, tripi_cpu_topo()->workers, 7 * sizeof(int));
+        CIX_CPUS[7] = tripi_cpu_topo()->host;
+    }
     tripi_v2_init_pool(n_threads > 8 ? 8 : n_threads, CIX_CPUS);
 
     TriPiGguf *g = tripi_gguf_open(gguf_path);

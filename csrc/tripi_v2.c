@@ -5,6 +5,7 @@
 //   - Standard MoE Transformers (Qwen3-30B-A3B Q4_K_M, SmallThinker-21B-A3B Q3_K_S)
 #define _GNU_SOURCE
 #include "tripi_v2.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_quant.inc"
 
 #include <pthread.h>
@@ -228,7 +229,11 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     memset(&P, 0, sizeof(P));
     P.nt = n_threads;
     P.n_spawned = n_threads;
-    const int default_cpus[8] = {0, 9, 10, 11, 5, 6, 7, 8};
+    int default_cpus[8] = {0, 9, 10, 11, 5, 6, 7, 8};
+    if (tripi_cpu_topo()->valid) {
+        default_cpus[0] = tripi_cpu_topo()->host;
+        for (int i = 0; i < 7; i++) default_cpus[i + 1] = tripi_cpu_topo()->workers[i];
+    }
     for (int i = 0; i < n_threads; i++) {
         P.cpu_ids[i] = cpu_ids ? cpu_ids[i] : default_cpus[i];
         P.cpu_ws[i] = v2_cpu_weight(P.cpu_ids[i]);

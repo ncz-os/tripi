@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_cpu_topo.h"
 #include "tripi_engine_c.h"
 #include "tripi_dense27b.h"
 #include "tripi_gemma4.h"
@@ -1323,9 +1324,9 @@ static int test_planner_policy_mem_0c(void) {
     if (p_moe.is_cix_p1) {
         EXPECT(p_tiny.n_threads == 6, "CIX P1 tiny dense uses 6x A720");
         EXPECT(p_moe.n_threads == 8, "CIX P1 MoE uses 8x A720");
-        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == 9, "CIX P1 coop uses 7x A720 {9..11,5..8}");
+        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == tripi_cpu_topo()->workers[0], "CIX P1 coop uses 7x A720 (device tree: {9..11,5..8})");
         EXPECT(p_moe.vk_submit_cpu != p_moe.npu_host_cpu, "Vulkan and NPU host CPUs must not collide");
-        EXPECT(p_coop.npu_host_cpu == 0 && p_coop.vk_submit_cpu == 1, "3-way coop cpu0=NPU cpu1=VK");
+        EXPECT(p_coop.npu_host_cpu == tripi_cpu_topo()->host && p_coop.vk_submit_cpu == tripi_cpu_topo()->vk, "3-way coop NPU host and Vulkan submit follow the detected layout (device tree: cpu0, cpu1)");
     }
 
     /* 2b. Phase 8 F9: zero-overhead active thread shrink/grow switching (parked tid >= active_nt) */
