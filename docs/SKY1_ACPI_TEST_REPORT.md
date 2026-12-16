@@ -39,7 +39,12 @@ Results from testing TriPi and `sky1-zhouyi-v3-driver` on an Orion O6N (CIX Sky1
 - `tripi-pack-npu --mode moe-q4m` on that model: 10.3 GB in 578 s with 8 threads.
 - `tripi-cli --npu-cache <pack>` produced the same output as `--no-npu` with identical speed and memory. In `/proc/<pid>/fd` the process never held `/dev/aipu`, with or without `--eager-npu`, `--npu-force`, `TRIPI_NPU_POLL`, `TRIPI_NPU_WAIT_STATUS`, `TRIPI_NPU_BUSY_POLL`, and with the flag set from the QUICKSTART example. A first run without those flags was extremely slow (0.23 tok/s) and we could not reproduce it.
 
-**Question:** what makes the NPU path engage? Is a Q4_K_S model with a `moe-q4m` pack supported, or does it need the IQ2/IQ3 quants in the QUICKSTART? A log line stating why the NPU was skipped would make this much easier to debug.
+**Likely cause (from reading the source, not yet re-run to confirm):** `want_npu` in `tripi_engine_c.c` calls `tripi_npu_validate_dir()`, which requires `<npu-cache>/tripi_moe.tnpu` (the TNPU0001 graph bundle) next to the `L*_{gate,up,down}.bin` weights. `tripi-pack-npu --mode moe-q4m` only writes the weight files, and `tripi-build-tnpu` only has `dense27b` and `gemma4` modes, so nothing in the repo produces `tripi_moe.tnpu`. When it is missing, `validate_dir` fills `verr` with `bundle not found: ...`, but the engine never prints `verr`, so the NPU is skipped without any message.
+
+**Questions and suggestions:**
+1. How is `tripi_moe.tnpu` meant to be produced for the MoE path? The docs say the Python and TinyGrad flow was removed. Is there a builder we can run, or a prebuilt bundle?
+2. Print `verr` (or a one-line "NPU disabled: <reason>") when `tripi_npu_validate_dir()` fails. We can send that as a small patch.
+3. Add `tripi_moe.tnpu` to the QUICKSTART steps for MoE packs.
 
 ## Embedding workloads (proposal)
 
