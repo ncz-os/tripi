@@ -142,7 +142,7 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 - If `--npu-cache` points to a directory missing `tripi_moe.tnpu` (or failing validation), `tripi-cli` / `tripi-server` logs a clear `stderr` warning and hint before falling back to CPU.
 
 #### Prebuilt Weight-Free `tripi_moe.tnpu` Release Assets
-Prebuilt, weight-free `TNPU0001` bundles are attached to the [`v1.0.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.0) (verified against `SHA256SUMS_tnpu_moe.txt`). Match the `--split-e` you passed to `tripi-pack-npu --mode moe-q4m` (`128` is the packer default), decompress into your NPU cache directory as `tripi_moe.tnpu`, and run:
+Prebuilt, weight-free `TNPU0001` bundles are attached to the [`v1.0.1` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.1) (verified against `SHA256SUMS_tnpu_moe.txt`). Match the `--split-e` you passed to `tripi-pack-npu --mode moe-q4m` (`128` is the packer default), decompress into your NPU cache directory as `tripi_moe.tnpu`, and run:
 
 ```bash
 gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz \
