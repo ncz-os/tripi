@@ -3181,8 +3181,165 @@ static int test_mm_vision_vpu_5(void) {
         tripi_mm_close(qmm);
     }
 
+    /* 5. Phase 7 F11/F26/F27: F16 & Q8_0 vision CPU vs GPU parity (with unquantized F16 ground truth) */
+    {
+        char f16_mm[1024], q80_mm[1024];
+        snprintf(f16_mm, sizeof(f16_mm), "%s/qwen3.8-27b/mmproj-F16.gguf", mroot);
+        snprintf(q80_mm, sizeof(q80_mm), "%s/ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf", mroot);
+        const char *mm_paths[2] = { f16_mm, q80_mm };
+        const char *mm_names[2] = { "Qwen3.8-F16", "Bonsai-Q8_0" };
+        /* Q8_0 CPU uses per-32 INT8 activation quantization while GPU mode=1 runs BF16->FP32
+         * (closer to unquantized F16 ground truth); check both CPU-vs-GPU and F16 reference. */
+        const double min_cos[2] = { 0.999, 0.995 };
+        const double max_rl2[2] = { 0.020, 0.100 };
+        float *f16_ref = NULL;
+        size_t f16_ref_nf = 0;
+        for (int mi = 0; mi < 2; mi++) {
+            if (stat(mm_paths[mi], &st_mm) != 0) continue;
+            TriPiMmContext *cmm = tripi_mm_open(mm_paths[mi], "build", "build", 0, NULL, 8, 0.0f, 1, 256, err, sizeof(err));
+            TriPiMmContext *gmm = tripi_mm_open(mm_paths[mi], "build", "build", 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
+            EXPECT(cmm != NULL && gmm != NULL, "Phase 7 %s open failed: %s", mm_names[mi], err);
+            TriPiMmInfo gmi;
+            tripi_mm_info(gmm, &gmi);
+            EXPECT(gmi.gpu_active, "Phase 7 %s expected active GPU attach", mm_names[mi]);
+            TriPiMmEncodeResult cres, gres;
+            EXPECT(tripi_mm_encode_image_bytes(cmm, red_ppm, red_len, 256, 256, &cres, err, sizeof(err)) == 0,
+                   "Phase 7 %s CPU encode: %s", mm_names[mi], err);
+            EXPECT(tripi_mm_encode_image_bytes(gmm, red_ppm, red_len, 256, 256, &gres, err, sizeof(err)) == 0,
+                   "Phase 7 %s GPU encode: %s", mm_names[mi], err);
+            EXPECT(cres.n_tokens == gres.n_tokens && cres.proj_dim == gres.proj_dim,
+                   "Phase 7 %s shape mismatch", mm_names[mi]);
+            size_t nf = (size_t)cres.n_tokens * (size_t)cres.proj_dim;
+            if (mi == 0) {
+                f16_ref = (float *)malloc(nf * sizeof(float));
+                if (f16_ref) { memcpy(f16_ref, cres.embeds, nf * sizeof(float)); f16_ref_nf = nf; }
+            }
+            double dot = 0.0, na = 0.0, nb = 0.0, sq = 0.0;
+            for (size_t i = 0; i < nf; i++) {
+                double a = cres.embeds[i], b = gres.embeds[i], d = b - a;
+                dot += a * b; na += a * a; nb += b * b; sq += d * d;
+            }
+            double cs = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+            double rl2 = (na > 0.0) ? sqrt(sq / na) : 0.0;
+            EXPECT(cs >= min_cos[mi] && rl2 <= max_rl2[mi],
+                   "Phase 7 %s CPU vs GPU parity failed (cos=%.6f rel_l2=%.6f)", mm_names[mi], cs, rl2);
+            if (mi == 1 && f16_ref && f16_ref_nf == nf) {
+                double rdot = 0.0, rna = 0.0, rnb = 0.0, rsq = 0.0, csq = 0.0;
+                for (size_t i = 0; i < nf; i++) {
+                    double a = f16_ref[i], b = gres.embeds[i], c = cres.embeds[i];
+                    double dg = b - a, dc = c - a;
+                    rdot += a * b; rna += a * a; rnb += b * b; rsq += dg * dg; csq += dc * dc;
+                }
+                double rcs = (rna > 0.0 && rnb > 0.0) ? (rdot / (sqrt(rna) * sqrt(rnb))) : 0.0;
+                double rrl2 = (rna > 0.0) ? sqrt(rsq / rna) : 0.0;
+                double crl2 = (rna > 0.0) ? sqrt(csq / rna) : 0.0;
+                EXPECT(rcs >= 0.997 && rrl2 <= 0.080 && rrl2 <= crl2 + 0.01,
+                       "Phase 7 %s GPU vs F16 ground-truth parity failed (cos=%.6f gpu_rl2=%.6f cpu_rl2=%.6f)",
+                       mm_names[mi], rcs, rrl2, crl2);
+                fprintf(stderr, "    [Phase 7 %s] gpu=%d cpu=%.1fms gpu=%.1fms cpu_gpu(cos=%.6f rl2=%.5f) vs_f16(gpu_cos=%.6f gpu_rl2=%.5f cpu_rl2=%.5f)\n",
+                        mm_names[mi], gmi.gpu_active ? 1 : 0, cres.encode_ms, gres.encode_ms, cs, rl2, rcs, rrl2, crl2);
+            } else {
+                fprintf(stderr, "    [Phase 7 %s] gpu=%d cpu=%.1fms gpu=%.1fms cos=%.6f rel_l2=%.5f\n",
+                        mm_names[mi], gmi.gpu_active ? 1 : 0, cres.encode_ms, gres.encode_ms, cs, rl2);
+            }
+            tripi_mm_encode_result_free(&cres);
+            tripi_mm_encode_result_free(&gres);
+            tripi_mm_close(cmm);
+            tripi_mm_close(gmm);
+        }
+        free(f16_ref);
+    }
+
     free(red_ppm);
     free(blue_ppm);
+    return 0;
+}
+
+static int test_phase7_sha256_hw(void) {
+    /* Standard NIST FIPS 180-4 SHA-256 test vectors */
+    char hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex("", 0, hex);
+    EXPECT(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0,
+           "SHA-256 empty mismatch: %s", hex);
+    tripi_sha256_bytes_hex("abc", 3, hex);
+    EXPECT(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+           "SHA-256 abc mismatch: %s", hex);
+    const char *v2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    tripi_sha256_bytes_hex(v2, strlen(v2), hex);
+    EXPECT(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0,
+           "SHA-256 448-bit mismatch: %s", hex);
+
+    /* Non-uniform 1024-byte multi-block vector + boundary lengths (55,56,63,64,65,119,120,128) */
+    uint8_t nu[1024];
+    for (size_t i = 0; i < sizeof(nu); i++) nu[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    tripi_sha256_bytes_hex(nu, sizeof(nu), hex);
+    EXPECT(strcmp(hex, "15c7be47d93f2f2786bda2b188de3c42c35432ce7ce48b15a8b3d56beacdf896") == 0,
+           "SHA-256 1024B non-uniform mismatch: %s", hex);
+    struct { size_t n; const char *pfx; } bvecs[] = {
+        {  55, "bf914f015cb740a4" }, {  56, "00d0a20468c67ad0" },
+        {  63, "3c1b4a8e85b28e59" }, {  64, "b3789bd66f7c5909" },
+        {  65, "a003c517e5f4e35f" }, { 119, "9b094733fd1cfbe3" },
+        { 120, "8ede23dd142b7217" }, { 128, "88d13d4dadf6d93e" },
+    };
+    for (size_t bi = 0; bi < sizeof(bvecs) / sizeof(bvecs[0]); bi++) {
+        tripi_sha256_bytes_hex(nu, bvecs[bi].n, hex);
+        EXPECT(strncmp(hex, bvecs[bi].pfx, 16) == 0,
+               "SHA-256 boundary len=%zu mismatch: %s", bvecs[bi].n, hex);
+    }
+
+    /* UBSan regression: partial update followed by (NULL, 0) update */
+    {
+        TriPiSha256 sh0;
+        uint8_t d0[TRIPI_SHA256_BYTES];
+        tripi_sha256_init(&sh0);
+        tripi_sha256_update(&sh0, "ab", 2);
+        tripi_sha256_update(&sh0, NULL, 0);
+        tripi_sha256_update(&sh0, "c", 1);
+        tripi_sha256_update(&sh0, NULL, 0);
+        tripi_sha256_final(&sh0, d0);
+        tripi_sha256_hex(d0, hex);
+        EXPECT(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+               "SHA-256 NULL/0 partial update mismatch: %s", hex);
+    }
+
+    /* 1,000,000 x 'a' standard NIST vector + unaligned multi-chunk streaming split parity */
+    const size_t N = 1000000u;
+    uint8_t *buf = (uint8_t *)malloc(N);
+    EXPECT(buf != NULL, "sha256 alloc 1M");
+    memset(buf, 'a', N);
+    tripi_sha256_bytes_hex(buf, N, hex);
+    EXPECT(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0,
+           "SHA-256 1M 'a' mismatch: %s", hex);
+
+    /* Stream in irregular unaligned chunks spanning 1..513 bytes with interleaved (NULL, 0) */
+    TriPiSha256 sh;
+    tripi_sha256_init(&sh);
+    const size_t steps[] = { 1, 3, 63, 64, 65, 127, 128, 193, 7, 15, 31, 513 };
+    size_t pos = 0, si = 0;
+    while (pos < N) {
+        size_t chunk = steps[si % (sizeof(steps) / sizeof(steps[0]))];
+        if (chunk > N - pos) chunk = N - pos;
+        tripi_sha256_update(&sh, buf + pos, chunk);
+        if ((si & 3u) == 0) tripi_sha256_update(&sh, NULL, 0);
+        pos += chunk;
+        si++;
+    }
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    char hex2[TRIPI_SHA256_HEX];
+    tripi_sha256_final(&sh, dig);
+    tripi_sha256_hex(dig, hex2);
+    EXPECT(strcmp(hex, hex2) == 0, "SHA-256 split-chunk mismatch: %s vs %s", hex, hex2);
+
+    /* Non-aligned pointer offset (+3) parity on 8 KiB non-uniform buffer */
+    uint8_t raw[8200];
+    for (size_t i = 0; i < sizeof(raw); i++) raw[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    char h0[TRIPI_SHA256_HEX], h1[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(raw, 8192, h0);
+    memmove(raw + 3, raw, 8192);
+    tripi_sha256_bytes_hex(raw + 3, 8192, h1);
+    EXPECT(strcmp(h0, h1) == 0, "SHA-256 unaligned +3 pointer mismatch: %s vs %s", h0, h1);
+
+    free(buf);
     return 0;
 }
 /* ============================================================================
@@ -5098,6 +5255,7 @@ int main(int argc, char **argv) {
         { "v4_runtime_quant_tree",        test_v4_runtime },
         { "stream_crc32c_bounded",        test_stream_crc },
         { "stream_f18_priority",          test_stream_f18_priority },
+        { "phase7_sha256_hw",             test_phase7_sha256_hw },
         { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },

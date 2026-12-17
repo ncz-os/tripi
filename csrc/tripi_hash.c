@@ -6,11 +6,21 @@
 #include "tripi_hash.h"
 
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#define TRIPI_HAVE_ARM64_SHA2_RUNTIME 1
+#endif
 
 static const uint32_t K256[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -25,35 +35,126 @@ static const uint32_t K256[64] = {
 
 static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
 
-static void sha256_transform(TriPiSha256 *ctx, const uint8_t block[64]) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)block[i * 4 + 0] << 24) |
-               ((uint32_t)block[i * 4 + 1] << 16) |
-               ((uint32_t)block[i * 4 + 2] << 8)  |
-               ((uint32_t)block[i * 4 + 3]);
+static void sha256_transform_scalar(TriPiSha256 *ctx, const uint8_t *blocks, size_t n_blocks) {
+    for (size_t b_idx = 0; b_idx < n_blocks; b_idx++) {
+        const uint8_t *block = blocks + b_idx * 64u;
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)block[i * 4 + 0] << 24) |
+                   ((uint32_t)block[i * 4 + 1] << 16) |
+                   ((uint32_t)block[i * 4 + 2] << 8)  |
+                   ((uint32_t)block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19)  ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+
+        uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+        uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1   = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch   = (e & f) ^ ((~e) & g);
+            uint32_t tmp1 = h + S1 + ch + K256[i] + w[i];
+            uint32_t S0   = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj  = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t tmp2 = S0 + maj;
+
+            h = g; g = f; f = e; e = d + tmp1;
+            d = c; c = b; b = a; a = tmp1 + tmp2;
+        }
+        ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+        ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
     }
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19)  ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+}
+
+#if defined(TRIPI_HAVE_ARM64_SHA2_RUNTIME)
+static _Atomic int g_sha2_hw_cap = -1;
+
+static int sha256_use_arm_hw(void) {
+    int v = atomic_load_explicit(&g_sha2_hw_cap, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("TRIPI_SHA256_SCALAR");
+    if (env && env[0] == '1' && env[1] == '\0') {
+        v = 0;
+    } else {
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        v = (hwcap & HWCAP_SHA2) ? 1 : 0;
+    }
+    atomic_store_explicit(&g_sha2_hw_cap, v, memory_order_relaxed);
+    return v;
+}
+
+__attribute__((target("+crypto")))
+static void sha256_transform_arm_sha2(TriPiSha256 *ctx, const uint8_t *blocks, size_t n_blocks) {
+    uint32x4_t st0 = vld1q_u32(&ctx->state[0]);
+    uint32x4_t st1 = vld1q_u32(&ctx->state[4]);
+
+    #define SHA256_4R(s0, s1, w, kidx) do { \
+        uint32x4_t _wk = vaddq_u32((w), vld1q_u32(&K256[(kidx)])); \
+        uint32x4_t _t0 = (s0); \
+        (s0) = vsha256hq_u32((s0), (s1), _wk); \
+        (s1) = vsha256h2q_u32((s1), _t0, _wk); \
+    } while (0)
+    #define SHA256_SU(w0, w1, w2, w3) \
+        (w0) = vsha256su1q_u32(vsha256su0q_u32((w0), (w1)), (w2), (w3))
+
+    for (size_t b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = blocks + b * 64u;
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+
+        uint32x4_t s0 = st0;
+        uint32x4_t s1 = st1;
+
+        SHA256_4R(s0, s1, m0,  0); SHA256_SU(m0, m1, m2, m3);
+        SHA256_4R(s0, s1, m1,  4); SHA256_SU(m1, m2, m3, m0);
+        SHA256_4R(s0, s1, m2,  8); SHA256_SU(m2, m3, m0, m1);
+        SHA256_4R(s0, s1, m3, 12); SHA256_SU(m3, m0, m1, m2);
+
+        SHA256_4R(s0, s1, m0, 16); SHA256_SU(m0, m1, m2, m3);
+        SHA256_4R(s0, s1, m1, 20); SHA256_SU(m1, m2, m3, m0);
+        SHA256_4R(s0, s1, m2, 24); SHA256_SU(m2, m3, m0, m1);
+        SHA256_4R(s0, s1, m3, 28); SHA256_SU(m3, m0, m1, m2);
+
+        SHA256_4R(s0, s1, m0, 32); SHA256_SU(m0, m1, m2, m3);
+        SHA256_4R(s0, s1, m1, 36); SHA256_SU(m1, m2, m3, m0);
+        SHA256_4R(s0, s1, m2, 40); SHA256_SU(m2, m3, m0, m1);
+        SHA256_4R(s0, s1, m3, 44); SHA256_SU(m3, m0, m1, m2);
+
+        SHA256_4R(s0, s1, m0, 48);
+        SHA256_4R(s0, s1, m1, 52);
+        SHA256_4R(s0, s1, m2, 56);
+        SHA256_4R(s0, s1, m3, 60);
+
+        st0 = vaddq_u32(st0, s0);
+        st1 = vaddq_u32(st1, s1);
     }
 
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1   = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        uint32_t ch   = (e & f) ^ ((~e) & g);
-        uint32_t tmp1 = h + S1 + ch + K256[i] + w[i];
-        uint32_t S0   = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        uint32_t maj  = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t tmp2 = S0 + maj;
+    #undef SHA256_4R
+    #undef SHA256_SU
 
-        h = g; g = f; f = e; e = d + tmp1;
-        d = c; c = b; b = a; a = tmp1 + tmp2;
+    vst1q_u32(&ctx->state[0], st0);
+    vst1q_u32(&ctx->state[4], st1);
+}
+#endif
+
+static inline void sha256_transform_blocks(TriPiSha256 *ctx, const uint8_t *blocks, size_t n_blocks) {
+    if (n_blocks == 0) return;
+#if defined(TRIPI_HAVE_ARM64_SHA2_RUNTIME)
+    if (sha256_use_arm_hw()) {
+        sha256_transform_arm_sha2(ctx, blocks, n_blocks);
+        return;
     }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+#endif
+    sha256_transform_scalar(ctx, blocks, n_blocks);
+}
+
+static inline void sha256_transform(TriPiSha256 *ctx, const uint8_t block[64]) {
+    sha256_transform_blocks(ctx, block, 1u);
 }
 
 void tripi_sha256_init(TriPiSha256 *ctx) {
@@ -66,8 +167,9 @@ void tripi_sha256_init(TriPiSha256 *ctx) {
 }
 
 void tripi_sha256_update(TriPiSha256 *ctx, const void *data, size_t len) {
+    if (len == 0) return;
     const uint8_t *p = (const uint8_t *)data;
-    while (len > 0) {
+    if (ctx->buflen > 0) {
         size_t take = 64u - ctx->buflen;
         if (len < take) take = len;
         memcpy(ctx->buf + ctx->buflen, p, take);
@@ -79,6 +181,18 @@ void tripi_sha256_update(TriPiSha256 *ctx, const void *data, size_t len) {
             ctx->bitlen += 512ULL;
             ctx->buflen = 0;
         }
+    }
+    if (len >= 64u) {
+        size_t n_blocks = len >> 6;
+        sha256_transform_blocks(ctx, p, n_blocks);
+        size_t consumed = n_blocks << 6;
+        ctx->bitlen += (uint64_t)consumed * 8ULL;
+        p   += consumed;
+        len -= consumed;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->buflen = len;
     }
 }
 
