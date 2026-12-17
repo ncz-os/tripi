@@ -32,6 +32,9 @@ void     tripi_v2_bf16_linear(const uint16_t *w_bf16, int N, int K, int M, const
 
 // Pool management (supports 1..8 Cortex-A720 threads with clock-weighted splits)
 int  tripi_v2_init_pool(int n_threads, const int *cpu_ids);
+int  tripi_v2_set_active_threads(int n_active);
+int  tripi_v2_get_active_threads(void);
+int  tripi_v2_get_spawned_threads(void);
 void tripi_v2_pin_caller(void);
 void tripi_v2_restore_caller_affinity(void);
 void tripi_v2_shutdown(void);

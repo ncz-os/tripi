@@ -34,6 +34,17 @@ TriPi `v1.0.0` is the initial public release of the 100% Pure-C11 and Vulkan SPI
 
 ---
 
+## Shipped in `v1.0.1` - `v1.0.3` (`BOARD-VERIFIED`)
+
+- **`v1.0.1` - `v1.0.2` (NPU Tooling, Prebuilt Bundles & Core Kernels):** Added prebuilt weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) release assets, GGUF-direct Gemma-4 `.tnpu` graph compilation (`tripi-build-tnpu --mode gemma4` without `.npz`), Dense-27B `tscale` enforcement, GQA M=1 Flash-Decoding (`1.8x-3.3x` faster attention at 4K-8K), A520 linear recall vectorization (`3.2x-4.1x`), and zero-alloc warm decode verification.
+- **`v1.0.3` (Serving, Streaming, Vision/Hash & Phase-Adaptive Threading):**
+  - **Serving & Scheduler:** Mixed prefill/decode continuous batching, SSE lock/JSON cleanup, deterministic stochastic yield parity, and tamper-checked persistent session checkpoints (`0.46 MiB`, exact cold restore).
+  - **NVMe Streaming:** Dual-priority `demand_q`/`prefetch_q` `io_uring` scheduler with queued-prefetch promotion, `eventfd + IORING_OP_POLL_ADD` wakeup, and fail-closed CRC/I/O cache unmapping (`gpt-oss-120b` `+2.5%` decode / `-9.4%` p99; `Qwen3.8-Flash-Next` `-15.6%` p99).
+  - **Vision & Hashing:** Runtime-dispatched ARMv9 SHA2 crypto extensions (`8.7x-10.3x` faster SHA-256, `1,863 MiB/s`), parallel NEON vision quantization + clamping, fused RoPE + head-major KV packing, and Mali-G720 `F16`/`Q8_0` vision offload (`-19.6%` Qwen3.8-F16, `-18.9%` Bonsai-Q8_0 at `256x256`, higher `Q8_0` fidelity vs unquantized `F16`).
+  - **Phase-Adaptive Threading & Qwen4 Split:** Zero-overhead `tripi_v2_set_active_threads` (`7T` NPU prefill <-> `8T` CPU M=1 decode) recovers `cpu0` (2.6 GHz) for Dense-27B CPU decode (`+5.6%` Bonsai 2.5 `4.86 -> 5.13 tok/s`, `+7.8%` Loyal 6GB `4.62 -> 4.98 tok/s`, exact parity), and `prefill_q4_hetero` now honors `--split-e` (`+9.8%` Qwen4-35B-RCO prefill vs CPU at `split_e=64`). Expanded verification suite to `30/30` strict-board tests and `13/13` ASan+UBSan sanitizer tests.
+
+---
+
 ## Future Hardware-Dependent Opportunities (`v1.1+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

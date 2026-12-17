@@ -2311,6 +2311,7 @@ static bool engine_try_lazy_dense27b_init(TriPiEngine *eng) {
                 (double)eng->plan.mem.cma_reclaimable_bytes / (1024.0 * 1024.0));
         eng->dense27b_lazy_failed = true;
         eng->dense27b_lazy_pending = false;
+        (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
         return false;
     }
 
@@ -2323,6 +2324,7 @@ static bool engine_try_lazy_dense27b_init(TriPiEngine *eng) {
         fprintf(stderr, "tripi_engine: Dense-27B NPU open failed (%s)\n", derr);
         eng->dense27b_lazy_failed = true;
         eng->dense27b_lazy_pending = false;
+        (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
         return false;
     }
     eng->info.load_timers.npu_open_ms += (now_sec() - t_no0) * 1e3;
@@ -2496,7 +2498,21 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         else close(lfd);
     }
     if (target_fam != TRIPI_FAMILY_GEMMA4) {
-        tripi_v2_init_pool(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids);
+        const char *pt_env = getenv("TRIPI_F9_PHASE_THREADS");
+        bool allow_phase_thr = (!pt_env || !pt_env[0] || atoi(pt_env) != 0);
+        if (allow_phase_thr && is_dense27b_npu_cand && eng->plan.cpu.is_cix_p1 &&
+            eng->plan.cpu.n_threads == 7 && eng->plan.cpu.npu_host_cpu == 0) {
+            /* Phase 8 F9: spawn 8 A720 workers with cpu0 as parked tid=7.
+             * NPU prefill/verify runs on 7 cores (cpu0 exclusive to NPU worker);
+             * pure-CPU M=1 decode wakes tid=7 (cpu0) for full 8-core A720 speed. */
+            int coop8[8];
+            for (int i = 0; i < 7; i++) coop8[i] = eng->plan.cpu.cpu_ids[i];
+            coop8[7] = eng->plan.cpu.npu_host_cpu;
+            tripi_v2_init_pool(8, coop8);
+            tripi_v2_set_active_threads(7);
+        } else {
+            tripi_v2_init_pool(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids);
+        }
     }
 
     int rc = -1;
@@ -3080,13 +3096,17 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
     }
     TriPiNpuMoeInfo ni;
     tripi_npu_moe_info(npu, &ni);
+    int eff_split = ni.split_e;
+    if (eng->cfg.split_e > 0 && eng->cfg.split_e <= ni.split_e) {
+        eff_split = eng->cfg.split_e;
+    }
 
     int done = 0, last_cur = 0;
     while (done < n) {
         int cur = (n - done > ni.chunk_m) ? ni.chunk_m : (n - done);
         if (embeds_opt) tripi_v2_q4_embed_override(ids + done, embeds_opt + (size_t)done * (size_t)eng->info.H, cur, pos0 + done);
         else            tripi_v2_q4_embed_batch(ids + done, cur, pos0 + done);
-        if (ni.split_e > 0) {
+        if (eff_split > 0) {
             if (tripi_npu_moe_prefetch_async(npu, 0) < 0) {
                 eng->last_error = -11;
                 return -11;
@@ -3096,12 +3116,12 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
         for (int l = 0; l < eng->info.nl; l++) {
             TriPiNpuPrepTelemetry ntel;
             int s_need = tripi_v2_q4_cpu_layer_prep_npu_ex(
-                l, cur, pos0 + done, ni.split_e, ni.er, ni.smax - 1, ni.S_gu, ni.S_dn, ni.zero_row,
+                l, cur, pos0 + done, eff_split, ni.er, ni.smax - 1, ni.S_gu, ni.S_dn, ni.zero_row,
                 ni.s_ladder, ni.n_ladder, (float *)ni.va_hin,
                 (int32_t *)ni.va_tok, (int32_t *)ni.va_sg, (int32_t *)ni.va_sd,
                 (int32_t *)ni.va_ent, (float *)ni.va_wrow,
                 eng->npu_top_ids, eng->npu_top_wts, &ntel);
-            int s_bucket = (ni.split_e > 0 && s_need > 0) ? tripi_npu_moe_pick_bucket(npu, s_need) : -1;
+            int s_bucket = (eff_split > 0 && s_need > 0) ? tripi_npu_moe_pick_bucket(npu, s_need) : -1;
             bool use_npu = (s_bucket > 0);
             if (use_npu) {
                 int src = tripi_npu_moe_submit_async(npu, l, s_bucket);
@@ -3111,8 +3131,8 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
                 }
                 if (src != 0) use_npu = false;
             }
-            if (!use_npu && ni.split_e > 0) eng->run_npu_fallbacks++;
-            int cpu_lo = use_npu ? ni.split_e : 0;
+            if (!use_npu && eff_split > 0) eng->run_npu_fallbacks++;
+            int cpu_lo = use_npu ? eff_split : 0;
             tripi_v2_q4_run_cpu_exps_cur(l, cur, eng->npu_top_ids, eng->npu_top_wts, cpu_lo, eng->info.NE);
             if (engine_check_backend_err(eng) != 0) {
                 if (use_npu) (void)tripi_npu_moe_wait(npu);
@@ -3126,7 +3146,7 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
                 }
                 eng->run_npu_exposed_wait_s += (now_sec() - tw0);
             }
-            if (ni.split_e > 0 && l + 1 < eng->info.nl) {
+            if (eff_split > 0 && l + 1 < eng->info.nl) {
                 if (tripi_npu_moe_prefetch_async(npu, l + 1) < 0) {
                     eng->last_error = -11;
                     return -11;
@@ -3248,9 +3268,11 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
                 }
                 if (engine_check_backend_err(eng) == 0) nt = run_moe_head(eng, eng->x_raw_buf, h);
             } else if (eng->gpu_head.active) {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 tripi_v2_moe_body_step(tok, pos, eng->x_raw_buf, h);
                 if (engine_check_backend_err(eng) == 0) nt = run_moe_head(eng, eng->x_raw_buf, h);
             } else {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 nt = tripi_v2_moe_step(tok, pos, h, 0, eng->info.vocab, NULL);
             }
             break;
@@ -3296,6 +3318,7 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
                 int drc = tripi_dense27b_body_step(eng->dense27b_runner, tok, pos, eng->x_raw_buf, h);
                 if (drc != 0) return drc;
             } else {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 tripi_v2_moe_body_step(tok, pos, eng->x_raw_buf, h);
             }
             break;

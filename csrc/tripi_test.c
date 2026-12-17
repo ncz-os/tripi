@@ -1328,6 +1328,31 @@ static int test_planner_policy_mem_0c(void) {
         EXPECT(p_coop.npu_host_cpu == 0 && p_coop.vk_submit_cpu == 1, "3-way coop cpu0=NPU cpu1=VK");
     }
 
+    /* 2b. Phase 8 F9: zero-overhead active thread shrink/grow switching (parked tid >= active_nt) */
+    {
+        EXPECT(tripi_v2_init_pool(4, NULL) == 0, "F9 init 4-thread pool");
+        EXPECT(tripi_v2_get_spawned_threads() == 4 && tripi_v2_get_active_threads() == 4, "F9 spawned=4 active=4");
+        float *w = (float *)calloc(128u * 64u, sizeof(float));
+        float *x = (float *)calloc(64u, sizeof(float));
+        float *y4 = (float *)calloc(128u, sizeof(float));
+        float *y2 = (float *)calloc(128u, sizeof(float));
+        float *y4b = (float *)calloc(128u, sizeof(float));
+        EXPECT(w && x && y4 && y2 && y4b, "F9 alloc");
+        for (int i = 0; i < 128 * 64; i++) w[i] = (float)((i % 19) - 9) * 0.05f;
+        for (int i = 0; i < 64; i++) x[i] = (float)((i % 11) - 5) * 0.1f;
+        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y4, 1);
+        EXPECT(tripi_v2_set_active_threads(2) == 2 && tripi_v2_get_active_threads() == 2, "F9 shrink 4->2");
+        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y2, 1);
+        EXPECT(tripi_v2_set_active_threads(4) == 4 && tripi_v2_get_active_threads() == 4, "F9 grow 2->4");
+        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y4b, 1);
+        for (int i = 0; i < 128; i++) {
+            EXPECT(fabsf(y4[i] - y2[i]) < 1e-4f && fabsf(y4[i] - y4b[i]) < 1e-4f,
+                   "F9 phase-thread matvec mismatch at %d", i);
+        }
+        tripi_v2_shutdown();
+        free(w); free(x); free(y4); free(y2); free(y4b);
+    }
+
     /* 3. Deduplicated physical memory ledger (CMA never double-subtracted from MemAvailable) */
     TriPiMemLedger led;
     tripi_mem_ledger_init(&led);

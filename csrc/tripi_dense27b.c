@@ -21,6 +21,8 @@ struct TriPiDense27BRunner {
     int                n_geoms;
     int                max_geom;
     bool               m1_use_cpu;
+    int                coop_threads;
+    int                cpu_m1_threads;
     int                last_error;
     TriPiDense27BStats stats;
 };
@@ -103,7 +105,8 @@ TriPiDense27BRunner *tripi_dense27b_open(
     for (int i = 0; i < r->n_geoms; i++) r->geoms_desc[i] = r->geoms_asc[r->n_geoms - 1 - i];
     r->max_geom = r->geoms_desc[0];
 
-    /* Independent M=1 policy: Bonsai PQ2_0 CPU (5.22 tok/s) beats hetero M=1 (4.59 tok/s). */
+    /* Independent M=1 policy: Bonsai/Loyal ternary CPU beats hetero M=1; phase-adaptive thread count
+     * parks tid=7 (cpu0) during NPU prefill/verify and wakes all 8 A720 cores during CPU M=1 decode. */
     if (m1_cpu_override >= 0) {
         r->m1_use_cpu = (m1_cpu_override != 0);
     } else {
@@ -111,6 +114,12 @@ TriPiDense27BRunner *tripi_dense27b_open(
         if (env && env[0]) r->m1_use_cpu = (atoi(env) != 0);
         else               r->m1_use_cpu = (r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN);
     }
+    int cur_nt = tripi_v2_get_active_threads();
+    int max_nt = tripi_v2_get_spawned_threads();
+    const char *pt_env = getenv("TRIPI_F9_PHASE_THREADS");
+    bool allow_phase_thr = (!pt_env || !pt_env[0] || atoi(pt_env) != 0);
+    r->coop_threads   = (cur_nt > 0) ? cur_nt : 7;
+    r->cpu_m1_threads = (allow_phase_thr && max_nt > r->coop_threads) ? max_nt : r->coop_threads;
     return r;
 }
 
@@ -202,6 +211,7 @@ int tripi_dense27b_forward_chunk(
     int pos0
 ) {
     if (!r || !r->npu || n <= 0 || (!ids_opt && !embeds_opt)) return -1;
+    if (r->coop_threads > 0) (void)tripi_v2_set_active_threads(r->coop_threads);
     if (tripi_npu_dense_is_quarantined(r->npu)) {
         r->last_error = -2;
         return -2;
@@ -382,6 +392,7 @@ int tripi_dense27b_body_step(
 ) {
     if (!r) return -1;
     if (r->m1_use_cpu) {
+        if (r->cpu_m1_threads > 0) (void)tripi_v2_set_active_threads(r->cpu_m1_threads);
         tripi_v2_moe_body_step(tok, pos, out_x_raw, out_h_norm);
         return tripi_v2_moe_get_last_error();
     }

@@ -40,14 +40,19 @@ typedef void (*V2TaskFn)(int tid, int nt, void *ctx);
 
 typedef struct {
     int initialized;
-    int nt;
+    int nt;                             // currently active threads (1..n_spawned)
+    int n_spawned;                      // total threads created (1..V2_MAX_THREADS)
     int cpu_ids[V2_MAX_THREADS];
-    double w_pref[V2_MAX_THREADS + 1]; // clock-weighted prefix fractions [0..1]
+    double cpu_ws[V2_MAX_THREADS];      // cached per-core clock weights
+    double w_pref[V2_MAX_THREADS + 1];  // clock-weighted prefix fractions [0..1]
     pthread_t threads[V2_MAX_THREADS];
 
     _Atomic int gen;
     _Atomic int done_cnt;
     _Atomic int stop;
+    _Atomic int active_nt;
+    _Atomic int resume_gen;
+    int         worker_parked[V2_MAX_THREADS];
     V2TaskFn    fn;
     void       *ctx;
 
@@ -58,6 +63,7 @@ typedef struct {
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
     pthread_cond_t  cv;
+    pthread_cond_t  cv_state;
     _Atomic int     sleeping;
 } V2Pool;
 
@@ -88,21 +94,60 @@ static double v2_cpu_weight(int cpu) {
 
 static _Thread_local int v2_in_parallel = 0;
 
+static void v2_recompute_w_pref(int n_active) {
+    double wsum = 0.0;
+    for (int i = 0; i < n_active; i++) wsum += P.cpu_ws[i];
+    if (wsum <= 0.0) wsum = 1.0;
+    P.w_pref[0] = 0.0;
+    double acc = 0.0;
+    for (int i = 0; i < n_active; i++) {
+        acc += P.cpu_ws[i];
+        P.w_pref[i + 1] = acc / wsum;
+    }
+    P.w_pref[n_active] = 1.0;
+}
+
 static void *v2_worker_main(void *arg) {
     int tid = (int)(intptr_t)arg;
     v2_pin_cpu(P.cpu_ids[tid]);
     int my_gen = 0;
     while (!atomic_load_explicit(&P.stop, memory_order_acquire)) {
+        if (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
+            pthread_mutex_lock(&P.mu);
+            P.worker_parked[tid] = 1;
+            pthread_cond_broadcast(&P.cv_state);
+            while (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire) &&
+                   !atomic_load_explicit(&P.stop, memory_order_acquire)) {
+                pthread_cond_wait(&P.cv, &P.mu);
+            }
+            if (atomic_load_explicit(&P.stop, memory_order_acquire)) {
+                P.worker_parked[tid] = 0;
+                pthread_cond_broadcast(&P.cv_state);
+                pthread_mutex_unlock(&P.mu);
+                return NULL;
+            }
+            my_gen = atomic_load_explicit(&P.resume_gen, memory_order_acquire);
+            P.worker_parked[tid] = 0;
+            pthread_cond_broadcast(&P.cv_state);
+            pthread_mutex_unlock(&P.mu);
+            continue;
+        }
         int spins = 0;
+        int parked_req = 0;
         while (atomic_load_explicit(&P.gen, memory_order_acquire) == my_gen) {
             if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
+            if (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
+                parked_req = 1;
+                break;
+            }
             if (++spins < 600000) {
                 __asm__ volatile("yield" ::: "memory");
             } else {
                 pthread_mutex_lock(&P.mu);
                 atomic_fetch_add_explicit(&P.sleeping, 1, memory_order_seq_cst);
                 while (atomic_load_explicit(&P.gen, memory_order_seq_cst) == my_gen &&
-                       !atomic_load_explicit(&P.stop, memory_order_acquire)) {
+                       !atomic_load_explicit(&P.stop, memory_order_acquire) &&
+                       tid < atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
                     pthread_cond_wait(&P.cv, &P.mu);
                 }
                 atomic_fetch_sub_explicit(&P.sleeping, 1, memory_order_seq_cst);
@@ -110,6 +155,7 @@ static void *v2_worker_main(void *arg) {
                 spins = 0;
             }
         }
+        if (parked_req) continue;
         my_gen = atomic_load_explicit(&P.gen, memory_order_acquire);
         if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
         v2_in_parallel = 1;
@@ -181,27 +227,22 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     if (n_threads > V2_MAX_THREADS) n_threads = V2_MAX_THREADS;
     memset(&P, 0, sizeof(P));
     P.nt = n_threads;
+    P.n_spawned = n_threads;
     const int default_cpus[8] = {0, 9, 10, 11, 5, 6, 7, 8};
-    double wsum = 0.0;
-    double ws[V2_MAX_THREADS];
     for (int i = 0; i < n_threads; i++) {
         P.cpu_ids[i] = cpu_ids ? cpu_ids[i] : default_cpus[i];
-        ws[i] = v2_cpu_weight(P.cpu_ids[i]);
-        wsum += ws[i];
+        P.cpu_ws[i] = v2_cpu_weight(P.cpu_ids[i]);
     }
-    P.w_pref[0] = 0.0;
-    double acc = 0.0;
-    for (int i = 0; i < n_threads; i++) {
-        acc += ws[i];
-        P.w_pref[i + 1] = acc / wsum;
-    }
-    P.w_pref[n_threads] = 1.0;
+    v2_recompute_w_pref(n_threads);
 
     pthread_mutex_init(&P.mu, NULL);
     pthread_cond_init(&P.cv, NULL);
+    pthread_cond_init(&P.cv_state, NULL);
     atomic_store(&P.gen, 0);
     atomic_store(&P.done_cnt, 0);
     atomic_store(&P.stop, 0);
+    atomic_store(&P.active_nt, n_threads);
+    atomic_store(&P.resume_gen, 0);
     atomic_store(&P.sleeping, 0);
 
     CPU_ZERO(&P.orig_cpus);
@@ -219,6 +260,55 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     return 0;
 }
 
+int tripi_v2_set_active_threads(int n_active) {
+    if (!P.initialized) return -1;
+    if (v2_in_parallel) return P.nt;
+    if (n_active < 1) n_active = 1;
+    if (n_active > P.n_spawned) n_active = P.n_spawned;
+    if (n_active == P.nt) return P.nt;
+
+    pthread_mutex_lock(&P.mu);
+    int old_nt = P.nt;
+    v2_recompute_w_pref(n_active);
+    if (n_active > old_nt) {
+        atomic_store_explicit(&P.resume_gen,
+                              atomic_load_explicit(&P.gen, memory_order_seq_cst),
+                              memory_order_release);
+    }
+    P.nt = n_active;
+    atomic_store_explicit(&P.active_nt, n_active, memory_order_seq_cst);
+    pthread_cond_broadcast(&P.cv);
+    if (n_active < old_nt) {
+        for (;;) {
+            int all_parked = 1;
+            for (int i = n_active; i < old_nt; i++) {
+                if (!P.worker_parked[i]) { all_parked = 0; break; }
+            }
+            if (all_parked) break;
+            pthread_cond_wait(&P.cv_state, &P.mu);
+        }
+    } else {
+        for (;;) {
+            int all_awake = 1;
+            for (int i = old_nt; i < n_active; i++) {
+                if (P.worker_parked[i]) { all_awake = 0; break; }
+            }
+            if (all_awake) break;
+            pthread_cond_wait(&P.cv_state, &P.mu);
+        }
+    }
+    pthread_mutex_unlock(&P.mu);
+    return P.nt;
+}
+
+int tripi_v2_get_active_threads(void) {
+    return P.initialized ? P.nt : 0;
+}
+
+int tripi_v2_get_spawned_threads(void) {
+    return P.initialized ? P.n_spawned : 0;
+}
+
 void tripi_v2_pin_caller(void) {
     if (!P.initialized) return;
     v2_pin_cpu(P.cpu_ids[0]);
@@ -231,13 +321,14 @@ void tripi_v2_restore_caller_affinity(void) {
 
 void tripi_v2_shutdown(void) {
     if (!P.initialized) return;
-    atomic_store_explicit(&P.stop, 1, memory_order_release);
     pthread_mutex_lock(&P.mu);
+    atomic_store_explicit(&P.stop, 1, memory_order_release);
     pthread_cond_broadcast(&P.cv);
     pthread_mutex_unlock(&P.mu);
-    for (int i = 1; i < P.nt; i++) {
+    for (int i = 1; i < P.n_spawned; i++) {
         pthread_join(P.threads[i], NULL);
     }
+    pthread_cond_destroy(&P.cv_state);
     pthread_cond_destroy(&P.cv);
     pthread_mutex_destroy(&P.mu);
     P.initialized = 0;

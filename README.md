@@ -49,6 +49,12 @@ Key Pure-C `v1.0.0` architecture wins on Orange Pi 6 Plus:
 - **6 GB Ternary 27B head-to-head (Loyal 6GB vs Bonsai 2.5 27B):** Both convert cleanly into TriPi's Wave 3.5 ternary CPU `USMMLA` and 3-Way Zhouyi V3 NPU kernels (`25.45` vs `25.25 tok/s pp512`). On identical `Qwen3.8-27B-DFlash2` (`k=7`), **Loyal 6GB** (`6.16 GB` disk) beats Bonsai 2.5 (`6.49*` vs `6.34*` GeoMean; **`8.25*`** vs `7.01*` math) thanks to higher acceptance (`tau=3.08` vs `2.87`), while **Bonsai 2.5** (`7.54 GB` disk) wins overall decode via its built-in `blk.64` MTP head (**`8.23*` GeoMean**, `9.11*` math) with zero extra drafter RAM.
 - **Startup & tokenization:** GGUF open is **10x to 19.6x faster**, BPE/SPM tokenization is **6.1x to 11.5x faster** (`66-200 us` for 512 tokens), and Direct-C `.tnpu` startup cuts NPU cold-to-ready time **2.94x** with zero TinyGrad/TinyJit compilation overhead.
 
+### Highlights since `v1.0.0` (through `v1.0.3`)
+- **Phase-adaptive threading & dynamic Qwen4 NPU split (`v1.0.3`):** Zero-overhead `7T <-> 8T` active worker switching in `libtripi_v2.so` parks `cpu0` during NPU prefill/verify and wakes all 8 Cortex-A720 cores for CPU M=1 decode, lifting accelerated decode **`+5.6%`** on Bonsai 2.5 27B (`4.86 -> 5.13 tok/s`) and **`+7.8%`** on Loyal 6GB (`4.62 -> 4.98 tok/s`) with exact token parity. Qwen4 hetero prefill now honors `--split-e`, lifting `Qwen4-35B-RCO` prefill **`+9.8%`** vs CPU (`69.2 -> 76.0 tok/s`).
+- **ARMv9 hardware SHA-256 & Mali-G720 `F16`/`Q8_0` vision offload (`v1.0.3`):** Runtime-dispatched ARMv9 SHA2 crypto extensions accelerate hashing **`8.7x-10.3x`** (`1,863 MiB/s`, cached 5.1 MiB image encode `23.65 -> 2.74 ms`). Parallel vision quantization, fused RoPE+KV packing, and Mali-G720 `F16`/`Q8_0` offload speed up `Qwen3.8-27B` (`-19.6%`) and `Bonsai-27B` (`-18.9%`) vision encoders at `256x256` while improving `Q8_0` precision against unquantized `F16`.
+- **Priority NVMe `io_uring` streaming & fail-closed cache (`v1.0.3`):** Dual demand/prefetch queues with LBA sorting, queued-prefetch promotion, `eventfd + IORING_OP_POLL_ADD` wakeup, and fail-closed CRC unmapping lift `gpt-oss-120b` streaming decode **`+2.5%`** (`p99 -9.4%`) and cut `Qwen3.8-Flash-Next` `p99` **`-15.6%`**.
+- **Long-context attention, serving & NPU tooling (`v1.0.1 - v1.0.3`):** GQA M=1 Flash-Decoding (`1.8x-3.3x` faster attention at 4K-8K), `3.2x-4.1x` faster A520 linear recall, mixed prefill/decode continuous batching, persistent session checkpoints (`0.46 MiB`, exact cold restore), GGUF-direct Gemma-4 `.tnpu` compilation (no `.npz` required), and prebuilt weight-free `.tnpu.gz` release bundles (`30/30` strict-board test suite).
+
 For the complete 43-target `v1.0.0` matrix, Bonsai 2.5 vs Loyal 6GB breakdown, and `llama.cpp` / Google LiteRT-LM comparisons, see [Benchmarks](docs/BENCHMARKS.md).
 At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `MongrelDB v0.70.0` recall lifts Gemma 4 E2B from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`9/10` tasks at `100%`) and **`100.0%` strict** with opt-in corpus statistics, and across all 13 official NVIDIA/RULER tasks (`1,300` fresh unseen samples) reaches **`84.64%` Track B** (`97.27%` non-aggregation) and **`97.69%` Track C** ([RULER 128K](docs/LONG_CONTEXT_AND_RECALL.md#ruler-128k-at-131072-tokens)).
 
@@ -64,7 +70,7 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE or Dense-27B GGUF weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the Pure-C automated verification suite (`24/24` strict board) | `make strict-test` |
+| Run the Pure-C automated verification suite (`30/30` strict board) | `make strict-test` |
 | Run the Pure-C ARM64 fleet benchmark suite | `make bench` |
 
 ## Quick start
