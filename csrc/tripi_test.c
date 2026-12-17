@@ -1322,11 +1322,12 @@ static int test_planner_policy_mem_0c(void) {
     tripi_planner_select_cpus(TRIPI_CPU_PHASE_COOP_3WAY,  0, &p_coop);
     EXPECT(p_tiny.n_threads >= 1 && p_moe.n_threads >= 1 && p_coop.n_threads >= 1, "valid CPU plans");
     if (p_moe.is_cix_p1) {
+        const TriPiCpuTopo *topo = tripi_cpu_topo(); /* legacy device-tree ids apply when detection is invalid */
         EXPECT(p_tiny.n_threads == 6, "CIX P1 tiny dense uses 6x A720");
         EXPECT(p_moe.n_threads == 8, "CIX P1 MoE uses 8x A720");
-        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == tripi_cpu_topo()->workers[0], "CIX P1 coop uses 7x A720 (device tree: {9..11,5..8})");
+        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == (topo->valid ? topo->workers[0] : 9), "CIX P1 coop uses 7x A720 (device tree: {9..11,5..8})");
         EXPECT(p_moe.vk_submit_cpu != p_moe.npu_host_cpu, "Vulkan and NPU host CPUs must not collide");
-        EXPECT(p_coop.npu_host_cpu == tripi_cpu_topo()->host && p_coop.vk_submit_cpu == tripi_cpu_topo()->vk, "3-way coop NPU host and Vulkan submit follow the detected layout (device tree: cpu0, cpu1)");
+        EXPECT(p_coop.npu_host_cpu == (topo->valid ? topo->host : 0) && p_coop.vk_submit_cpu == (topo->valid ? topo->vk : 1), "3-way coop NPU host and Vulkan submit follow the detected layout (device tree: cpu0, cpu1)");
     }
 
     /* 2b. Phase 8 F9: zero-overhead active thread shrink/grow switching (parked tid >= active_nt) */
