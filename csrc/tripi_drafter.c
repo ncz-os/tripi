@@ -5,6 +5,7 @@
 
 #include "tripi_drafter.h"
 #include "tripi_cix.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_pack_cache.h"
@@ -177,6 +178,7 @@ static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t 
         return -1;
     }
     int cix_cpus[7] = { 9, 10, 11, 5, 6, 7, 8 };
+    if (tripi_cpu_topo()->valid) memcpy(cix_cpus, tripi_cpu_topo()->workers, sizeof(cix_cpus));
     dr->init_pool(7, cix_cpus);
     return 0;
 }

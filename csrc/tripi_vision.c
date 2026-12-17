@@ -4,6 +4,7 @@
 
 #define _GNU_SOURCE
 #include "tripi_vision.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_quant.inc"
 
 #include <errno.h>
@@ -606,7 +607,11 @@ static void vis_pool_ensure(int nt) {
     if (VPOOL.inited) return;
     memset(&VPOOL, 0, sizeof(VPOOL));
     VPOOL.nt = nt;
-    static const int a720_cpus[8] = { 0, 9, 10, 11, 5, 6, 7, 8 };
+    int a720_cpus[8] = { 0, 9, 10, 11, 5, 6, 7, 8 };
+    if (tripi_cpu_topo()->valid) {
+        a720_cpus[0] = tripi_cpu_topo()->host;
+        for (int i = 0; i < 7; i++) a720_cpus[i + 1] = tripi_cpu_topo()->workers[i];
+    }
     double wsum = 0.0, ws[VIS_MAX_THREADS];
     for (int i = 0; i < nt; i++) {
         VPOOL.cpu_ids[i] = a720_cpus[i];

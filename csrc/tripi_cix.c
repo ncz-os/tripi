@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "tripi_cix.h"
+#include "tripi_cpu_topo.h"
 
 #include <arm_neon.h>
 #include <limits.h>
@@ -3990,13 +3991,15 @@ static double read_cpu_max_mhz(int cpu) {
         fclose(f);
     }
     // Measured CIX P1 Sky1 cluster efficiency adjustment (Iter 167: 3-active-core big cluster delivers ~2.6% more/MHz than 4-core mid cluster!)
-    if (cpu >= 9 && cpu <= 11) {
+    const TriPiCpuTopo *tp = tripi_cpu_topo();
+    const int legacy_layout = !tp->valid || tp->dt_layout;
+    if (legacy_layout && cpu >= 9 && cpu <= 11) {
         mhz *= 1.026;
-    } else if (cpu >= 5 && cpu <= 8) {
+    } else if (legacy_layout && cpu >= 5 && cpu <= 8) {
         mhz *= 0.978;
     }
     // Cortex-A520 efficiency cluster (cpu1..4 on CIX P1 Sky1): scale weight vs Cortex-A720
-    if (cpu >= 1 && cpu <= 4) {
+    if (tripi_topo_cpu_is_little(cpu)) {
         const char *env = getenv("TRIPI_A520_SCALE");
         double fac = env ? atof(env) : 0.40;
         mhz *= fac;
@@ -4018,7 +4021,9 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     S.dn_blks_total = 0;
     S.head_a520_quads = 0;
     S.head_a720_quads = 0;
-    const int def_cpus[7] = { 9, 10, 11, 5, 6, 7, 8 };
+    static const int legacy_cpus[7] = { 9, 10, 11, 5, 6, 7, 8 };
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    const int *def_cpus = topo->valid ? topo->workers : legacy_cpus;
     if (n_threads <= 0) n_threads = 7;
     if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
     S.nt = n_threads;
@@ -4068,7 +4073,7 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     // C3: Measured equal-finish per-geometry worker weights on boosted CIX P1 7x A720 {9,10,11,5,6,7,8}
     // Cuts worker finish spread from 1.73-5.04 ms down to 0.36-0.85 ms across M=1,4,8,12,24,48!
     const char *mw_env = getenv("TRIPI_MEASURED_WEIGHTS");
-    if ((!mw_env || atoi(mw_env) != 0) && S.nt == 7 && cw[0] > 2100.0) {
+    if ((!mw_env || atoi(mw_env) != 0) && S.nt == 7 && cw[0] > 2100.0 && (!topo->valid || topo->dt_layout)) {
         int is_def7 = 1;
         for (int i = 0; i < 7; i++) {
             if (S.ws[i].cpu_id != def_cpus[i]) { is_def7 = 0; break; }
@@ -4098,7 +4103,8 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     }
     const char *a520_env = getenv("TRIPI_A520_HEAD");
     S.a520_head_mode = a520_env ? atoi(a520_env) : 0;
-    const int a520_cpus[4] = { 1, 2, 3, 4 };
+    int a520_cpus[4] = { 1, 2, 3, 4 };
+    if (topo->valid) for (int i = 0; i < 4; i++) a520_cpus[i] = topo->little[i < topo->n_little ? i : topo->n_little - 1];
     if (S.a520_head_mode == 1) {
         S.nt_a520 = 4;
         for (int i = 0; i < S.nt_a520; i++) {
@@ -4108,7 +4114,8 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
         }
     }
     if (S.a520_prep_mode == 2) {
-        const int pcpus[3] = { 2, 3, 4 };
+        int pcpus[3] = { 2, 3, 4 };
+        if (topo->valid) for (int i = 0; i < 3; i++) pcpus[i] = topo->little[(i + 1) < topo->n_little ? i + 1 : topo->n_little - 1];
         S.prep_a520_epoch = 0;
         for (int i = 0; i < 3; i++) {
             S.prep_a520_cpus[i] = pcpus[i];
@@ -4855,7 +4862,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
 
 static void *vk_a520_worker_fn(void *arg) {
     (void)arg;
-    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(1, &cs);
+    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(tripi_cpu_topo()->valid ? tripi_cpu_topo()->vk : 1, &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
     while (1) {
         int act;

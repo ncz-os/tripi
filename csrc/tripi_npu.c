@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "tripi_cpu_topo.h"
 
 /* ============================================================================
  * Arm China Zhouyi V3 /dev/aipu Linux Kernel UAPI (armchina_aipu.h)
@@ -578,7 +579,7 @@ static int npu_parse_pin_cpu(int default_cpu) {
 
 static void *npu_worker_loop(void *arg) {
     TriPiNpuMoe *npu = (TriPiNpuMoe *)arg;
-    int pin_cpu = npu_parse_pin_cpu(2);
+    int pin_cpu = npu_parse_pin_cpu(tripi_cpu_topo()->valid ? tripi_cpu_topo()->npu_helper : 2);
     if (pin_cpu >= 0) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -2222,7 +2223,7 @@ static int dense_run_graph(TriPiNpuDense27B *npu, int phase, int layer, int real
 
 static void *dense_worker_loop(void *arg) {
     TriPiNpuDense27B *npu = (TriPiNpuDense27B *)arg;
-    int pin_cpu = npu_parse_pin_cpu(0);
+    int pin_cpu = npu_parse_pin_cpu(tripi_cpu_topo()->valid ? tripi_cpu_topo()->host : 0);
     if (pin_cpu >= 0) {
         cpu_set_t cs;
         CPU_ZERO(&cs);

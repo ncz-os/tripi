@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_planner.h"
+#include "tripi_cpu_topo.h"
 
 #include <sched.h>
 #include <stdio.h>
@@ -92,6 +93,12 @@ bool tripi_mem_ledger_can_admit(const TriPiMemLedger *led, uint64_t add_host_byt
 }
 
 static bool detect_cix_p1_topology(const cpu_set_t *allowed) {
+    if (tripi_cpu_topo()->valid) {
+        for (int c = 0; c < 12; c++) {
+            if (!CPU_ISSET(c, allowed)) return false;
+        }
+        return true;
+    }
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpu != 12) return false;
     /* Verify cpu0 (2.6 GHz A720) and cpu1..4 (A520) / cpu5..11 (A720) are online & permitted */
@@ -124,36 +131,45 @@ void tripi_planner_select_cpus(TriPiCpuPhase phase, int requested_threads, TriPi
     out->is_cix_p1 = is_cix;
 
     if (is_cix) {
-        static const int BIG_ALL[8]  = { 0, 9, 10, 11, 5, 6, 7, 8 };
-        static const int BIG_COOP[7] = { 9, 10, 11, 5, 6, 7, 8 };
-        static const int BIG_TINY[6] = { 0, 9, 10, 11, 5, 6 };
+        int BIG_ALL[8]  = { 0, 9, 10, 11, 5, 6, 7, 8 };
+        int BIG_COOP[7] = { 9, 10, 11, 5, 6, 7, 8 };
+        int BIG_TINY[6] = { 0, 9, 10, 11, 5, 6 };
+        int LIT[4] = { 1, 2, 3, 4 };
+        const TriPiCpuTopo *topo = tripi_cpu_topo();
+        if (topo->valid) {
+            BIG_ALL[0] = topo->host;
+            for (int i = 0; i < 7; i++) { BIG_COOP[i] = topo->workers[i]; BIG_ALL[i + 1] = topo->workers[i]; }
+            BIG_TINY[0] = topo->host;
+            for (int i = 0; i < 5; i++) BIG_TINY[i + 1] = topo->workers[i];
+            for (int i = 0; i < 4; i++) LIT[i] = topo->little[i < topo->n_little ? i : topo->n_little - 1];
+        }
 
         if (phase == TRIPI_CPU_PHASE_COOP_3WAY) {
             int nt = (requested_threads > 0 && requested_threads <= 7) ? requested_threads : 7;
             out->n_threads = nt;
             for (int i = 0; i < nt; i++) out->cpu_ids[i] = BIG_COOP[i];
-            out->npu_host_cpu  = 0;
-            out->vk_submit_cpu = 1;
-            out->a520_cpus[0]  = 2;
-            out->a520_cpus[1]  = 3;
-            out->a520_cpus[2]  = 4;
+            out->npu_host_cpu  = BIG_ALL[0];
+            out->vk_submit_cpu = LIT[0];
+            out->a520_cpus[0]  = LIT[1];
+            out->a520_cpus[1]  = LIT[2];
+            out->a520_cpus[2]  = LIT[3];
             out->n_a520        = 3;
         } else if (phase == TRIPI_CPU_PHASE_TINY_DENSE) {
             int nt = (requested_threads > 0 && requested_threads <= 8) ? requested_threads : 6;
             out->n_threads = nt;
             for (int i = 0; i < nt; i++) out->cpu_ids[i] = (nt <= 6) ? BIG_TINY[i] : BIG_ALL[i];
-            out->a520_cpus[0] = 1; out->a520_cpus[1] = 2;
-            out->a520_cpus[2] = 3; out->a520_cpus[3] = 4;
+            out->a520_cpus[0] = LIT[0]; out->a520_cpus[1] = LIT[1];
+            out->a520_cpus[2] = LIT[2]; out->a520_cpus[3] = LIT[3];
             out->n_a520 = 4;
         } else {
             /* Pure CPU MoE decode or CPU prefill: all 8 A720 performance cores */
             int nt = (requested_threads > 0 && requested_threads <= 8) ? requested_threads : 8;
             out->n_threads = nt;
             for (int i = 0; i < nt; i++) out->cpu_ids[i] = BIG_ALL[i];
-            out->vk_submit_cpu = 1; /* Dedicated A520 core 1 matches vk_a520_worker_fn */
-            out->npu_host_cpu  = 2; /* Non-overlapping A520 core 2 for NPU worker */
-            out->a520_cpus[0]  = 3;
-            out->a520_cpus[1]  = 4;
+            out->vk_submit_cpu = LIT[0]; /* Dedicated A520 core matches vk_a520_worker_fn */
+            out->npu_host_cpu  = LIT[1]; /* Non-overlapping A520 core for NPU worker */
+            out->a520_cpus[0]  = LIT[2];
+            out->a520_cpus[1]  = LIT[3];
             out->n_a520        = 2;
         }
         return;

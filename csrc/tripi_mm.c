@@ -22,6 +22,7 @@
 
 #include "tripi_hash.h"
 #include "tripi_v2.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_vision.h"
 #include "tripi_vpu.h"
 
@@ -90,9 +91,14 @@ static void pin_a520_thread(void) {
 #ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(2, &set);
-    CPU_SET(3, &set);
-    CPU_SET(4, &set);
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    if (topo->valid) {
+        for (int i = 1; i < 4 && i < topo->n_little; i++) CPU_SET(topo->little[i], &set);
+    } else {
+        CPU_SET(2, &set);
+        CPU_SET(3, &set);
+        CPU_SET(4, &set);
+    }
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #endif
 }
