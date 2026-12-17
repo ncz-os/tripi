@@ -806,7 +806,7 @@ int tripi_v2_moe_batch_forward(
                 tripi_quant_row_q8_0(M.h_buf, H, A_BUF.q80[0]);
             }
             if (L->tgate != TRIPI_GGML_IQ4_NL || L->tup != TRIPI_GGML_IQ4_NL) {
-                tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k[0]);
+                tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k);
             }
             static float mid_f32_b[32 * 4096] __attribute__((aligned(64)));
             static TriPiQ8KBlock mid_q8k_b[32 * 16];

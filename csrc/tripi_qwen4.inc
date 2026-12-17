@@ -306,7 +306,7 @@ typedef struct {
     float       *N;
     int          n, HC, H;
     float        eps;
-    int          quant_mode; // 0=none, 1=quant into A_BUF.q8k[0] (n==1), 2=quant into A_BUF.q80[0] (n==1)
+    int          quant_mode; // 0=none, 1=quant into A_BUF.q8k (n==1), 2=quant into A_BUF.q80[0] (n==1)
 } Q4HcNormCtx;
 
 static void q4_hc_norm_task(int tid, int nt, void *p) {
@@ -320,7 +320,7 @@ static void q4_hc_norm_task(int tid, int nt, void *p) {
             float *dst = c->N + off;
             v2_rmsnorm(c->X + off, c->norm_w + (size_t)s * c->H, c->H, c->eps, dst);
             if (c->quant_mode == 1) {
-                tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k[0] + (size_t)s * (c->H / 256));
+                tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k + (size_t)s * (c->H / 256));
             } else if (c->quant_mode == 2) {
                 tripi_quant_row_q8_0(dst, c->H, A_BUF.q80[0] + (size_t)s * (c->H / 32));
             }
@@ -336,7 +336,7 @@ static void q4_hc_norm_task(int tid, int nt, void *p) {
         float *dst = c->N + off;
         v2_rmsnorm(c->X + off, c->norm_w + (size_t)s * c->H, c->H, c->eps, dst);
         if (c->quant_mode == 1) {
-            tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k[0] + (size_t)s * (c->H / 256));
+            tripi_quant_row_q8_k(dst, c->H, A_BUF.q8k + (size_t)s * (c->H / 256));
         } else if (c->quant_mode == 2) {
             tripi_quant_row_q8_0(dst, c->H, A_BUF.q80[0] + (size_t)s * (c->H / 32));
         }
@@ -2058,8 +2058,8 @@ static void q4_moe_m1_task(int tid, int nt, void *p) {
             float *mid = c->mid_f32 + (size_t)k * FF;
             for (int r = r0; r < r1; r += 4) {
                 float g4[4], u4[4];
-                q4_dot_4rows_dispatch(wg + (size_t)r * rb_g, L->tgate, rb_g, H, A_BUF.q8k[0], A_BUF.q80[0], g4);
-                q4_dot_4rows_dispatch(wu + (size_t)r * rb_u, L->tup,   rb_u, H, A_BUF.q8k[0], A_BUF.q80[0], u4);
+                q4_dot_4rows_dispatch(wg + (size_t)r * rb_g, L->tgate, rb_g, H, A_BUF.q8k, A_BUF.q80[0], g4);
+                q4_dot_4rows_dispatch(wu + (size_t)r * rb_u, L->tup,   rb_u, H, A_BUF.q8k, A_BUF.q80[0], u4);
                 float32x4_t vg = vld1q_f32(g4), vu = vld1q_f32(u4);
                 float32x4_t sv = vdivq_f32(vg, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(vg))));
                 vst1q_f32(mid + r, vmulq_f32(sv, vu));
@@ -2701,7 +2701,7 @@ static void q4_run_moe_experts_ex(
 
         // Quantize h_in AFTER q4_compute_shared_expert (which uses v2_linear_batch -> A_BUF)!
         if (gu_need_q80) tripi_quant_row_q8_0(h_in, H, A_BUF.q80[0]);
-        if (gu_need_q8k) tripi_quant_row_q8_k(h_in, H, A_BUF.q8k[0]);
+        if (gu_need_q8k) tripi_quant_row_q8_k(h_in, H, A_BUF.q8k);
 
         Q4MoeM1Ctx mc;
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts;

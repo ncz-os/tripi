@@ -2052,6 +2052,10 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
         h.pack_bytes == 0 || h.pack_bytes > 0x80000000ULL) {
         set_err(err_buf, err_cap, "invalid TNPU0002 geometry/counts"); return -4;
     }
+    if ((h.ff_npu % 48) != 0 && !h.down_hadamard && (h.flags & TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2) == 0u) {
+        set_err(err_buf, err_cap, "stale TNPU0002 bundle (ff_npu % 48 != 0 requires rebuild with tripi-build-tnpu)");
+        return -5;
+    }
     uint64_t end_g = 0, end_d = 0, end_a = 0, end_w = 0;
     if (!u64_add_ok(h.off_gu, 2ULL * h.S_gu, &end_g) || end_g > h.pack_bytes ||
         !u64_add_ok(h.off_dn, h.S_dn, &end_d) || end_d > h.pack_bytes ||

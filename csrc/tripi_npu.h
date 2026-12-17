@@ -213,6 +213,8 @@ enum {
     TRIPI_NPU_DENSE_PHASE_WO   = 2,
 };
 
+#define TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2 1u
+
 typedef struct __attribute__((packed)) {
     char     magic[8];          /* "TNPU0002" */
     uint32_t version;           /* 1 */
@@ -229,7 +231,7 @@ typedef struct __attribute__((packed)) {
     int32_t  down_hadamard;
     int32_t  hadamard_bs;
     int32_t  wo_min_m;
-    int32_t  reserved0;
+    uint32_t flags;             /* bit 0: TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2 */
 
     uint64_t S_gu;
     uint64_t S_dn;

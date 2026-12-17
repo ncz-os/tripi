@@ -48,6 +48,8 @@ void tripi_v2_pack_q8_0_to_q8i8mm4(const uint8_t *q8_src, int N, int K, uint8_t 
 void tripi_v2_pack_ggml_to_q8i8mm4(const uint8_t *src, int ggml_type, int N, int K, uint8_t *dst);
 // Pack lossless Q3_K [N, K] -> 4-row interleaved compact Q3K_FAST [N/4, K/256, 464B] (pre-expanded signed scales + ~hmask + fp32 d!)
 void tripi_v2_pack_q3k_to_q3kfast(const uint8_t *q3k_src, int N, int K, uint8_t *dst);
+// Pack lossless IQ1_M [N, K] -> 4-row interleaved compact IQ1M_FAST [N/4, K/256, 304B] (2-bit u=g+1 + delta mask + packed 12b scales + fp16 d!)
+void tripi_v2_pack_iq1m_to_iq1mfast(const uint8_t *iq1m_src, int N, int K, uint8_t *dst);
 
 // Standalone quant dot/GEMM verification helper (verifies Q4_K, Q6_K, Q8_0, Q3_K, IQ4_NL, Q4_g32, Q8_i8mm4)
 double tripi_v2_test_matvec(const uint8_t *w, int w_fmt, int N, int K, const float *x, float *y, int reps);
@@ -59,9 +61,10 @@ double tripi_v2_test_matmul(const uint8_t *w, int w_fmt, int N, int K, int M, co
 //   100   = prepacked Q8_i8mm4 (272 B / 4x64, SMMLA)
 //   102   = prepacked Q4_g32   (160 B / 4x64, USMMLA, lossless Q4_K)
 // ----------------------------------------------------------------------------
-#define TRIPI_FMT_Q8_I8MM4 100
-#define TRIPI_FMT_Q4_G32   102
-#define TRIPI_FMT_Q3K_FAST 104
+#define TRIPI_FMT_Q8_I8MM4  100
+#define TRIPI_FMT_Q4_G32    102
+#define TRIPI_FMT_Q3K_FAST  104
+#define TRIPI_FMT_IQ1M_FAST 106
 
 // ============================================================================
 // Architecture 1: Dense GQA Transformer (ERNIE-4.5-0.3B, Llama, Qwen2/3 Dense)

@@ -600,6 +600,51 @@ void tripi_v2_pack_q3k_to_q3kfast(const uint8_t *q3k_src, int N, int K, uint8_t 
     }
 }
 
+void tripi_v2_pack_iq1m_to_iq1mfast(const uint8_t *iq1m_src, int N, int K, uint8_t *dst) {
+    const int nb = K / 256;
+    const size_t row_bytes = (size_t)nb * 56u;
+    TriPiIq1mFastBlk4 *out_blks = (TriPiIq1mFastBlk4 *)dst;
+    for (int q = 0; q < N / 4; q++) {
+        for (int b = 0; b < nb; b++) {
+            TriPiIq1mFastBlk4 *out = &out_blks[(size_t)q * (size_t)nb + (size_t)b];
+            memset(out, 0, sizeof(*out));
+            for (int ri = 0; ri < 4; ri++) {
+                const uint8_t *wb = iq1m_src + (size_t)(q * 4 + ri) * row_bytes + (size_t)b * 56u;
+                uint16_t sc[4];
+                memcpy(sc, wb + 48, 8);
+                out->dh[ri] = (uint16_t)(((sc[0] >> 12) & 0xFu) | (((sc[1] >> 12) & 0xFu) << 4) |
+                                         (((sc[2] >> 12) & 0xFu) << 8) | (((sc[3] >> 12) & 0xFu) << 12));
+                uint64_t p48 = (uint64_t)(sc[0] & 0xFFFu) | ((uint64_t)(sc[1] & 0xFFFu) << 12) |
+                               ((uint64_t)(sc[2] & 0xFFFu) << 24) | ((uint64_t)(sc[3] & 0xFFFu) << 36);
+                memcpy(out->sc_p[ri], &p48, 6);
+                for (int g = 0; g < 4; g++) {
+                    const uint8_t *qs = wb + g * 8;
+                    const uint8_t *qh = wb + 32 + g * 4;
+                    uint8_t dm = 0;
+                    uint8_t tmp[4][16];
+                    for (int k = 0; k < 4; k++) {
+                        uint32_t h = qh[k];
+                        uint32_t i0 = qs[2 * k]     | ((h << 8) & 0x700u);
+                        uint32_t i1 = qs[2 * k + 1] | ((h << 4) & 0x700u);
+                        if (h & 0x08u) dm |= (uint8_t)(1u << (2 * k + 0));
+                        if (h & 0x80u) dm |= (uint8_t)(1u << (2 * k + 1));
+                        uint64_t g0 = tripi_iq1s_grid[i0];
+                        uint64_t g1 = tripi_iq1s_grid[i1];
+                        for (int e = 0; e < 8; e++) {
+                            tmp[k][e]     = (uint8_t)((int8_t)((g0 >> (e * 8)) & 0xFFu) + 1);
+                            tmp[k][8 + e] = (uint8_t)((int8_t)((g1 >> (e * 8)) & 0xFFu) + 1);
+                        }
+                    }
+                    out->dm[ri][g] = dm;
+                    for (int e = 0; e < 16; e++) {
+                        out->u[ri][g][e] = (uint8_t)(tmp[0][e] | (tmp[1][e] << 2) | (tmp[2][e] << 4) | (tmp[3][e] << 6));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 0-Spill ARMv9.2 USMMLA (Q4_g32) & SMMLA (Q8_i8mm4) Row-Major GEMM (M = 1..8)
 // ============================================================================
@@ -611,8 +656,9 @@ typedef struct {
     int32_t xsum_i32[8 * (V2_MAX_K / 64) * 4] __attribute__((aligned(64))); // {sum0,sum1,sum0,sum1} for PQ2_0/Q2_0 USMMLA (M<=16!)
     int8_t  tern_x_m1[V2_MAX_K]               __attribute__((aligned(64))); // Pre-deinterleaved M=1 Q8_K for PQ2_0/Q2_0!
     int32_t tern_xsum_m1[V2_MAX_K / 64]       __attribute__((aligned(64))); // Precomputed M=1 128/64-elem bsums for PQ2_0/Q2_0!
+    TriPiIq1mCorr1 iq1m_corr[V2_MAX_K / 256];                               // Precomputed M=1 delta-bias table for IQ1M_FAST!
     uint16_t x_bf16[4 * (V2_MAX_K / 4) * 8]   __attribute__((aligned(64))); // [mpair, K/4, 8] BF16 pairs for BFMMLA!
-    TriPiQ8KBlock q8k[16][V2_MAX_K / 256];
+    TriPiQ8KBlock q8k[16 * (V2_MAX_K / 256)];
     TriPiQ80Block q80[V2_MAX_M_TILE][V2_MAX_K / 32];
     const float  *x_f32;
 } V2ActBuf;
@@ -621,6 +667,11 @@ static V2ActBuf A_BUF;
 
 static inline int v2_fmt_uses_iq_smmla(int fmt, int K) {
     return tripi_fmt_has_iq_smmla(fmt) && ((K & 255) == 0);
+}
+
+static inline int v2_fmt_uses_m16_q8k_smmla(int fmt, int K) {
+    return ((K & 255) == 0) &&
+           (fmt == TRIPI_FMT_IQ1M_FAST || fmt == TRIPI_GGML_Q2_K || tripi_fmt_has_iq_smmla(fmt));
 }
 
 #ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
@@ -935,81 +986,81 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q4k_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                     w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                    A_BUF.q8k[0], nb, y + r);
+                                    A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q4k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q4k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_Q5_K) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q5k_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                     w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                    A_BUF.q8k[0], nb, y + r);
+                                    A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q5k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q5k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_Q6_K) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q6k_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                     w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                    A_BUF.q8k[0], nb, y + r);
+                                    A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q6k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q6k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ2_XXS) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq2xxs_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                        w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                       A_BUF.q8k[0], nb, y + r);
+                                       A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq2xxs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq2xxs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ3_XXS) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq3xxs_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                        w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                       A_BUF.q8k[0], nb, y + r);
+                                       A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq3xxs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq3xxs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ3_S) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq3s_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                      w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                     A_BUF.q8k[0], nb, y + r);
+                                     A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq3s_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq3s_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ2_S) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq2s_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                      w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                     A_BUF.q8k[0], nb, y + r);
+                                     A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq2s_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq2s_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ2_XS) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq2xs_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                       w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                      A_BUF.q8k[0], nb, y + r);
+                                      A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq2xs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq2xs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ1_M) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq1m_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                      w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                     A_BUF.q8k[0], nb, y + r);
+                                     A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq1m_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq1m_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_Q8_0) {
         const int nb = K / 32;
         int r = r0;
@@ -1023,7 +1074,13 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
-            tripi_dot_q3kf_q8k_4rows(w + (size_t)r * rb, A_BUF.q8k[0], nb, y + r);
+            tripi_dot_q3kf_q8k_4rows(w + (size_t)r * rb, A_BUF.q8k, nb, y + r);
+        }
+    } else if (fmt == TRIPI_FMT_IQ1M_FAST) {
+        const int nb = K / 256;
+        int r = r0;
+        for (; r + 4 <= r1; r += 4) {
+            tripi_dot_iq1mf_q8k_4rows(w + (size_t)r * rb, A_BUF.q8k, A_BUF.iq1m_corr, nb, y + r);
         }
     } else if (fmt == TRIPI_GGML_Q3_K) {
         const int nb = K / 256;
@@ -1031,28 +1088,28 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q3k_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                     w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                    A_BUF.q8k[0], nb, y + r);
+                                    A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q3k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q3k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ4_XS) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_iq4xs_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                       w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                      A_BUF.q8k[0], nb, y + r);
+                                      A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_iq4xs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_iq4xs_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_PQ2_0) {
         const int nb = K / 256;
         int r = r0;
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_pq2_0_q8k_4rows_pre(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                           w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                          A_BUF.q8k[0], A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb, y + r);
+                                          A_BUF.q8k, A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb, y + r);
         }
         for (; r < r1; r++) {
-            y[r] = tripi_dot_pq2_0_q8k_1row_pre(w + (size_t)r * rb, A_BUF.q8k[0],
+            y[r] = tripi_dot_pq2_0_q8k_1row_pre(w + (size_t)r * rb, A_BUF.q8k,
                                                 A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb);
         }
     } else if (fmt == TRIPI_GGML_Q2_0 && (K & 255) == 0) {
@@ -1061,10 +1118,10 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q2_0_q8k_4rows_pre(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                          w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                         A_BUF.q8k[0], A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb, y + r);
+                                         A_BUF.q8k, A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb, y + r);
         }
         for (; r < r1; r++) {
-            y[r] = tripi_dot_q2_0_q8k_1row_pre(w + (size_t)r * rb, A_BUF.q8k[0],
+            y[r] = tripi_dot_q2_0_q8k_1row_pre(w + (size_t)r * rb, A_BUF.q8k,
                                                A_BUF.tern_x_m1, A_BUF.tern_xsum_m1, nb);
         }
     } else if (fmt == TRIPI_GGML_Q2_0) {
@@ -1082,9 +1139,9 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q4_0_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                      w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                     A_BUF.q8k[0], nb, y + r);
+                                     A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q4_0_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q4_0_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_Q4_0) {
         const int nb = K / 32;
         int r = r0;
@@ -1118,9 +1175,9 @@ static void v2_matvec_rows_s(const uint8_t *w, int fmt, int N, int K, float *y, 
         for (; r + 4 <= r1; r += 4) {
             tripi_dot_q2k_q8k_4rows(w + (size_t)r * rb, w + (size_t)(r + 1) * rb,
                                     w + (size_t)(r + 2) * rb, w + (size_t)(r + 3) * rb,
-                                    A_BUF.q8k[0], nb, y + r);
+                                    A_BUF.q8k, nb, y + r);
         }
-        for (; r < r1; r++) y[r] = tripi_dot_q2k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k[0], nb);
+        for (; r < r1; r++) y[r] = tripi_dot_q2k_q8k_1row(w + (size_t)r * rb, A_BUF.q8k, nb);
     } else if (fmt == TRIPI_GGML_IQ4_NL) {
         const int nb = K / 32;
         int r = r0;
@@ -1442,12 +1499,31 @@ static void v2_matmul_rows_s(const uint8_t *w, int fmt, int N, int K, int M, flo
             }
         }
     } else if (fmt == TRIPI_GGML_Q2_K) {
-        for (int m0 = 0; m0 < M; m0 += 8) {
-            int mc = (M - m0 < 8) ? (M - m0) : 8;
-            for (int r = r0; r < r1; r++) {
-                float out8[8];
-                tripi_gemm_q2k_m8(w + (size_t)r * rb, A_BUF.q8k[m0], V2_MAX_K / 256, nb256, mc, out8);
-                for (int t = 0; t < mc; t++) y[(size_t)(m0 + t) * y_stride + r] = out8[t];
+        if ((K & 255) == 0) {
+            int r = r0;
+            for (; r + 2 <= r1; r += 2) {
+                float o0[16], o1[16];
+                tripi_q2k_usmmla_2rows_m16(w + (size_t)r * rb, w + (size_t)(r + 1) * rb, nb256, M,
+                                           A_BUF.xq_i8mm, A_BUF.xs_vec, A_BUF.q8k, V2_MAX_K / 256, o0, o1);
+                for (int t = 0; t < M; t++) {
+                    y[(size_t)t * y_stride + r]     = o0[t];
+                    y[(size_t)t * y_stride + r + 1] = o1[t];
+                }
+            }
+            if (r < r1) {
+                float o0[16], o1[16];
+                tripi_q2k_usmmla_2rows_m16(w + (size_t)r * rb, w + (size_t)r * rb, nb256, M,
+                                           A_BUF.xq_i8mm, A_BUF.xs_vec, A_BUF.q8k, V2_MAX_K / 256, o0, o1);
+                for (int t = 0; t < M; t++) y[(size_t)t * y_stride + r] = o0[t];
+            }
+        } else {
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = (M - m0 < 8) ? (M - m0) : 8;
+                for (int r = r0; r < r1; r++) {
+                    float out8[8];
+                    tripi_gemm_q2k_m8(w + (size_t)r * rb, A_BUF.q8k + (size_t)m0 * (V2_MAX_K / 256), V2_MAX_K / 256, nb256, mc, out8);
+                    for (int t = 0; t < mc; t++) y[(size_t)(m0 + t) * y_stride + r] = out8[t];
+                }
             }
         }
     } else if (fmt == TRIPI_FMT_Q3K_FAST) {
@@ -1456,6 +1532,17 @@ static void v2_matmul_rows_s(const uint8_t *w, int fmt, int N, int K, int M, flo
         for (; r + 4 <= r1; r += 4) {
             float o0[16], o1[16], o2[16], o3[16];
             tripi_q3kf_smmla_4rows_m16(w + (size_t)r * rb, nb256, M, A_BUF.xq_i8mm, A_BUF.xs_vec, o0, o1, o2, o3);
+            for (int t = 0; t < M; t++) {
+                float *yt = y + (size_t)t * y_stride + r;
+                yt[0] = o0[t]; yt[1] = o1[t]; yt[2] = o2[t]; yt[3] = o3[t];
+            }
+        }
+    } else if (fmt == TRIPI_FMT_IQ1M_FAST) {
+        // 4-row interleaved lossless IQ1M_FAST SMMLA M<=16 (zero 32KB LUT eviction, bit-exact!)
+        int r = r0;
+        for (; r + 4 <= r1; r += 4) {
+            float o0[16], o1[16], o2[16], o3[16];
+            tripi_iq1mf_smmla_4rows_m16(w + (size_t)r * rb, nb256, M, A_BUF.xq_i8mm, A_BUF.xs_vec, o0, o1, o2, o3);
             for (int t = 0; t < M; t++) {
                 float *yt = y + (size_t)t * y_stride + r;
                 yt[0] = o0[t]; yt[1] = o1[t]; yt[2] = o2[t]; yt[3] = o3[t];
@@ -1659,9 +1746,9 @@ static void v2_quant_task(int tid, int nt, void *p) {
                c->fmt == TRIPI_GGML_Q2_K || c->fmt == TRIPI_GGML_Q3_K || c->fmt == TRIPI_FMT_Q3K_FAST ||
                c->fmt == TRIPI_GGML_IQ2_XXS || c->fmt == TRIPI_GGML_IQ2_XS ||
                c->fmt == TRIPI_GGML_IQ3_XXS || c->fmt == TRIPI_GGML_IQ3_S || c->fmt == TRIPI_GGML_IQ2_S ||
-               c->fmt == TRIPI_GGML_IQ4_XS || c->fmt == TRIPI_GGML_IQ1_M ||
+               c->fmt == TRIPI_GGML_IQ4_XS || c->fmt == TRIPI_GGML_IQ1_M || c->fmt == TRIPI_FMT_IQ1M_FAST ||
                (c->fmt == TRIPI_GGML_Q4_0 && (c->K & 255) == 0)) {
-        for (int t = tid; t < c->M; t += nt) tripi_quant_row_q8_k(c->x + (size_t)t * c->K, c->K, A_BUF.q8k[t]);
+        for (int t = tid; t < c->M; t += nt) tripi_quant_row_q8_k(c->x + (size_t)t * c->K, c->K, A_BUF.q8k + (size_t)t * (V2_MAX_K / 256));
     } else if (c->fmt == TRIPI_GGML_BF16) {
 #ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
         if ((c->K & 3) == 0 && c->M > 1) v2_pack_bf16_pairs_rows(c->x, c->M, c->K, tid, nt);
@@ -2081,13 +2168,15 @@ static void v2_quant_act_for_fmt(const float *x, int M, int K, int fmt) {
                    fmt == TRIPI_GGML_Q2_K || fmt == TRIPI_GGML_Q3_K || fmt == TRIPI_FMT_Q3K_FAST ||
                    fmt == TRIPI_GGML_IQ2_XXS || fmt == TRIPI_GGML_IQ2_XS ||
                    fmt == TRIPI_GGML_IQ3_XXS || fmt == TRIPI_GGML_IQ3_S || fmt == TRIPI_GGML_IQ2_S ||
-                   fmt == TRIPI_GGML_IQ4_XS || fmt == TRIPI_GGML_IQ1_M ||
+                   fmt == TRIPI_GGML_IQ4_XS || fmt == TRIPI_GGML_IQ1_M || fmt == TRIPI_FMT_IQ1M_FAST ||
                    fmt == TRIPI_GGML_PQ2_0 ||
                    ((fmt == TRIPI_GGML_Q2_0 || fmt == TRIPI_GGML_Q4_0) && (K & 255) == 0)) {
-            tripi_quant_row_q8_k(x, K, A_BUF.q8k[0]);
+            tripi_quant_row_q8_k(x, K, A_BUF.q8k);
             if (fmt == TRIPI_GGML_PQ2_0 || fmt == TRIPI_GGML_Q2_0) {
-                tripi_prep_q8k_tern_m1(A_BUF.q8k[0], K / 256, fmt == TRIPI_GGML_PQ2_0,
+                tripi_prep_q8k_tern_m1(A_BUF.q8k, K / 256, fmt == TRIPI_GGML_PQ2_0,
                                        A_BUF.tern_x_m1, A_BUF.tern_xsum_m1);
+            } else if (fmt == TRIPI_FMT_IQ1M_FAST) {
+                tripi_prep_iq1m_corr1(A_BUF.q8k, K / 256, A_BUF.iq1m_corr);
             }
         } else {
             tripi_quant_row_q8_0(x, K, A_BUF.q80[0]);
@@ -2107,9 +2196,29 @@ static void v2_quant_act_for_fmt(const float *x, int M, int K, int fmt) {
     }
     V2QuantCtx qc = { x, M, K, fmt };
     v2_parallel(v2_quant_task, &qc);
-    if (fmt != TRIPI_GGML_PQ2_0 && fmt != TRIPI_GGML_Q2_0 && v2_fmt_uses_iq_smmla(fmt, K)) {
-        tripi_pack_q8k_smmla_m16(A_BUF.q8k[0], V2_MAX_K / 256, K / 256, M, A_BUF.xq_i8mm, A_BUF.xs_vec);
+    if (fmt != TRIPI_GGML_PQ2_0 && fmt != TRIPI_GGML_Q2_0 && v2_fmt_uses_m16_q8k_smmla(fmt, K)) {
+        if (fmt == TRIPI_FMT_IQ1M_FAST) {
+            tripi_pack_q8k_smmla_bmaj_m16(A_BUF.q8k, V2_MAX_K / 256, K / 256, M, A_BUF.xq_i8mm, A_BUF.xs_vec);
+        } else {
+            tripi_pack_q8k_smmla_m16(A_BUF.q8k, V2_MAX_K / 256, K / 256, M, A_BUF.xq_i8mm, A_BUF.xs_vec);
+        }
     }
+}
+
+typedef struct {
+    const uint8_t *w1, *w2;
+    float         *y1, *y2;
+    int            fmt, N1, N2, K, M, ys1, ys2;
+} V2LinDualCtx;
+
+static void v2_lin_dual_task(int tid, int nt, void *p) {
+    V2LinDualCtx *c = (V2LinDualCtx *)p;
+    int r0, r1;
+    (void)nt;
+    v2_split_range(tid, c->N1, 4, &r0, &r1);
+    if (r0 < r1) v2_matmul_rows_s(c->w1, c->fmt, c->N1, c->K, c->M, c->y1, c->ys1, r0, r1, 0);
+    v2_split_range(tid, c->N2, 4, &r0, &r1);
+    if (r0 < r1) v2_matmul_rows_s(c->w2, c->fmt, c->N2, c->K, c->M, c->y2, c->ys2, r0, r1, 0);
 }
 
 static void v2_lin_task(int tid, int nt, void *p) {
@@ -2216,7 +2325,7 @@ static void v2_linear_batch_s(const uint8_t *w, int fmt, int N, int K, int M, co
     }
     // CRITICAL: Q4_g32 uses 0-spill M=4 tile; Q4_K/Q5_K USMMLA & IQ/IQ4_NL/PQ2_0/Q2_0(K%256==0) use M=16 tile; Q8/BF16/Q5_0/MXFP4/Q2_K use M=8!
     const int use_m16 = (fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || fmt == TRIPI_GGML_IQ4_NL ||
-                         v2_fmt_uses_iq_smmla(fmt, K));
+                         v2_fmt_uses_m16_q8k_smmla(fmt, K));
     const int tile = (fmt == TRIPI_FMT_Q4_G32) ? 4 : (use_m16 ? 16 : V2_MAX_M_TILE);
     for (int m0 = 0; m0 < M; m0 += tile) {
         int mc = (M - m0 < tile) ? (M - m0) : tile;
@@ -2273,6 +2382,38 @@ static void v2_swiglu_task(int tid, int nt, void *p) {
             float32x4_t u = vld1q_f32(ut + i);
             float32x4_t sig = vdivq_f32(g, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(g))));
             vst1q_f32(dst + i, vmulq_f32(sig, u));
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t *wg, *wu;
+    float         *yg, *yu;
+    int            fmt, N, K, M, y_stride;
+} V2LinSwiGluCtx;
+
+static void v2_lin_swiglu_task(int tid, int nt, void *p) {
+    V2LinSwiGluCtx *c = (V2LinSwiGluCtx *)p;
+    int r0, r1;
+    (void)nt;
+    v2_split_range(tid, c->N, 4, &r0, &r1);
+    if (r0 >= r1) return;
+    v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->M, c->yg, c->y_stride, r0, r1, 0);
+    v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->M, c->yu, c->y_stride, r0, r1, 0);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (int t = 0; t < c->M; t++) {
+        float *gt = c->yg + (size_t)t * c->y_stride;
+        const float *ut = c->yu + (size_t)t * c->y_stride;
+        int i = r0;
+        for (; i + 4 <= r1; i += 4) {
+            float32x4_t g = vld1q_f32(gt + i);
+            float32x4_t u = vld1q_f32(ut + i);
+            float32x4_t sig = vdivq_f32(g, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(g))));
+            vst1q_f32(gt + i, vmulq_f32(sig, u));
+        }
+        for (; i < r1; i++) {
+            float g = gt[i];
+            gt[i] = (g / (1.0f + expf(-g))) * ut[i];
         }
     }
 }
@@ -3484,13 +3625,15 @@ typedef struct {
 } V2HeadCtx;
 
 static inline int v2_fmt_is_packed4(int fmt) {
-    return (fmt == TRIPI_FMT_Q4_G32 || fmt == TRIPI_FMT_Q8_I8MM4 || fmt == TRIPI_FMT_Q3K_FAST);
+    return (fmt == TRIPI_FMT_Q4_G32 || fmt == TRIPI_FMT_Q8_I8MM4 ||
+            fmt == TRIPI_FMT_Q3K_FAST || fmt == TRIPI_FMT_IQ1M_FAST);
 }
 
 static inline size_t v2_packed4_quad_bytes(int fmt, int K) {
-    if (fmt == TRIPI_FMT_Q4_G32)   return (size_t)(K / 64) * 160u;
-    if (fmt == TRIPI_FMT_Q8_I8MM4) return (size_t)(K / 64) * 272u;
-    if (fmt == TRIPI_FMT_Q3K_FAST) return (size_t)(K / 256) * 464u;
+    if (fmt == TRIPI_FMT_Q4_G32)    return (size_t)(K / 64) * 160u;
+    if (fmt == TRIPI_FMT_Q8_I8MM4)  return (size_t)(K / 64) * 272u;
+    if (fmt == TRIPI_FMT_Q3K_FAST)  return (size_t)(K / 256) * 464u;
+    if (fmt == TRIPI_FMT_IQ1M_FAST) return (size_t)(K / 256) * 304u;
     return 0;
 }
 
@@ -3679,7 +3822,7 @@ static void v2_run_head_batch_argmax_slice(const uint8_t *w, int fmt, int vocab,
         return;
     }
     const int tile_max = (fmt == TRIPI_FMT_Q4_G32) ? 4 :
-                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_iq_smmla(fmt, K)) ? 16 : 8);
+                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_m16_q8k_smmla(fmt, K)) ? 16 : 8);
     int done = 0;
     while (done < M_tok) {
         int mc = (M_tok - done < tile_max) ? (M_tok - done) : tile_max;
@@ -3738,7 +3881,7 @@ static void v2_head_batch_logits_f16_task(int tid, int nt, void *p) {
 static void v2_run_head_batch_logits_f16(const uint8_t *w, int fmt, int vocab, int K,
                                          const float *h_all, int M_tok, uint16_t *out_logits_f16) {
     const int tile_max = (fmt == TRIPI_FMT_Q4_G32) ? 4 :
-                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_iq_smmla(fmt, K)) ? 16 : 8);
+                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_m16_q8k_smmla(fmt, K)) ? 16 : 8);
     int done = 0;
     while (done < M_tok) {
         int mc = (M_tok - done < tile_max) ? (M_tok - done) : tile_max;
@@ -3872,7 +4015,7 @@ static void v2_run_head_batch_topk(
     if (topk > V2_TOPK_MAX) topk = V2_TOPK_MAX;
     if (topk > vocab) topk = vocab;
     const int tile_max = (fmt == TRIPI_FMT_Q4_G32) ? 4 :
-                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_iq_smmla(fmt, K)) ? 16 : 8);
+                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_m16_q8k_smmla(fmt, K)) ? 16 : 8);
     int done = 0;
     while (done < M_tok) {
         int mc = (M_tok - done < tile_max) ? (M_tok - done) : tile_max;
@@ -5654,81 +5797,81 @@ static void v2_moe_m1_task(int tid, int nt, void *p) {
                 float g4[4], u4[4];
                 if (L->tgate == TRIPI_GGML_Q4_K) {
                     tripi_dot_q4k_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_Q5_K) {
                     tripi_dot_q5k_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_Q6_K) {
                     tripi_dot_q6k_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ2_XXS) {
                     tripi_dot_iq2xxs_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                               wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                               wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ3_XXS) {
                     tripi_dot_iq3xxs_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                               wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                               wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ3_S) {
                     tripi_dot_iq3s_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ2_S) {
                     tripi_dot_iq2s_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ2_XS) {
                     tripi_dot_iq2xs_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                              wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                              wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ1_M) {
                     tripi_dot_iq1m_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                             wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ4_XS) {
                     tripi_dot_iq4xs_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                              wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                              wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 } else if (L->tgate == TRIPI_GGML_IQ4_NL) {
                     tripi_dot_iq4nl_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
                                           wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q80[0], nb32_H, g4);
                 } else if (L->tgate == TRIPI_FMT_Q3K_FAST) {
-                    tripi_dot_q3kf_q8k_4rows(wg + (size_t)r * rb_g, A_BUF.q8k[0], nb_H, g4);
+                    tripi_dot_q3kf_q8k_4rows(wg + (size_t)r * rb_g, A_BUF.q8k, nb_H, g4);
                 } else {
                     tripi_dot_q3k_q8k_4rows(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g,
-                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k[0], nb_H, g4);
+                                            wg + (size_t)(r + 2) * rb_g, wg + (size_t)(r + 3) * rb_g, A_BUF.q8k, nb_H, g4);
                 }
                 if (L->tup == TRIPI_GGML_Q4_K) {
                     tripi_dot_q4k_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_Q5_K) {
                     tripi_dot_q5k_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_Q6_K) {
                     tripi_dot_q6k_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ2_XXS) {
                     tripi_dot_iq2xxs_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                               wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                               wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ3_XXS) {
                     tripi_dot_iq3xxs_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                               wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                               wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ3_S) {
                     tripi_dot_iq3s_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ2_S) {
                     tripi_dot_iq2s_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ2_XS) {
                     tripi_dot_iq2xs_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                              wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                              wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ1_M) {
                     tripi_dot_iq1m_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                             wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ4_XS) {
                     tripi_dot_iq4xs_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                              wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                              wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 } else if (L->tup == TRIPI_GGML_IQ4_NL) {
                     tripi_dot_iq4nl_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
                                           wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q80[0], nb32_H, u4);
                 } else if (L->tup == TRIPI_FMT_Q3K_FAST) {
-                    tripi_dot_q3kf_q8k_4rows(wu + (size_t)r * rb_u, A_BUF.q8k[0], nb_H, u4);
+                    tripi_dot_q3kf_q8k_4rows(wu + (size_t)r * rb_u, A_BUF.q8k, nb_H, u4);
                 } else {
                     tripi_dot_q3k_q8k_4rows(wu + (size_t)r * rb_u, wu + (size_t)(r + 1) * rb_u,
-                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k[0], nb_H, u4);
+                                            wu + (size_t)(r + 2) * rb_u, wu + (size_t)(r + 3) * rb_u, A_BUF.q8k, nb_H, u4);
                 }
                 if (M.spec.act_type == 1) {
                     for (int j = 0; j < 4; j++) mid[r + j] = (g4[j] > 0.0f ? g4[j] : 0.0f) * u4[j];
@@ -7656,10 +7799,32 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
             v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, n, H, 0, 0, 0);
             h_rot = M.hdmd_buf;
         }
-        v2_linear_batch(wqkv, tqkv, gdn_c, H, n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.gdn_qkv, gdn_c);
-        v2_linear_batch(wz,   tz,   gdn_z, H, n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.gdn_z,   gdn_z);
-        v2_linear_batch(L->ssm_alpha_w, L->t_alpha, NV, H, n, M.h_buf, M.gdn_alpha, NV);
-        v2_linear_batch(L->ssm_beta_w,  L->t_beta,  NV, H, n, M.h_buf, M.gdn_beta,  NV);
+        const float *h_qkv = (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf;
+        const float *h_z   = (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf;
+        if (tqkv == tz && h_qkv == h_z && !(tqkv == TRIPI_GGML_PQ2_0 && n == 48 && v2_pq48_block_rows() > 0)) {
+            const int tile = (tqkv == TRIPI_FMT_Q4_G32) ? 4 :
+                             ((tqkv == TRIPI_GGML_Q4_K || tqkv == TRIPI_GGML_Q5_K || tqkv == TRIPI_GGML_IQ4_NL ||
+                               v2_fmt_uses_m16_q8k_smmla(tqkv, H)) ? 16 : V2_MAX_M_TILE);
+            for (int m0 = 0; m0 < n; m0 += tile) {
+                int mc = (n - m0 < tile) ? (n - m0) : tile;
+                v2_quant_act_for_fmt(h_qkv + (size_t)m0 * H, mc, H, tqkv);
+                V2LinDualCtx dc = { wqkv, wz, M.gdn_qkv + (size_t)m0 * gdn_c, M.gdn_z + (size_t)m0 * gdn_z,
+                                    tqkv, gdn_c, gdn_z, H, mc, gdn_c, gdn_z };
+                v2_parallel(v2_lin_dual_task, &dc);
+            }
+        } else {
+            v2_linear_batch(wqkv, tqkv, gdn_c, H, n, h_qkv, M.gdn_qkv, gdn_c);
+            v2_linear_batch(wz,   tz,   gdn_z, H, n, h_z,   M.gdn_z,   gdn_z);
+        }
+        if (L->t_alpha == L->t_beta && n == 1) {
+            v2_quant_act_for_fmt(M.h_buf, 1, H, L->t_alpha);
+            V2LinDualCtx dab = { L->ssm_alpha_w, L->ssm_beta_w, M.gdn_alpha, M.gdn_beta,
+                                 L->t_alpha, NV, NV, H, 1, NV, NV };
+            v2_parallel(v2_lin_dual_task, &dab);
+        } else {
+            v2_linear_batch(L->ssm_alpha_w, L->t_alpha, NV, H, n, M.h_buf, M.gdn_alpha, NV);
+            v2_linear_batch(L->ssm_beta_w,  L->t_beta,  NV, H, n, M.h_buf, M.gdn_beta,  NV);
+        }
         if (M.spec_capture && n <= M.spec_cap && M.spec_conv_in && M.spec_conv_in[l]) {
             memcpy(M.spec_conv_in[l], M.gdn_qkv, (size_t)n * gdn_c * sizeof(float));
         }
@@ -8225,11 +8390,26 @@ static void v2_moe_forward_chunk_ex(const int32_t *ids, const float *embeds_opt,
                 v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, n, H, 0, 0, 0);
                 h_rot = M.hdmd_buf;
             }
-            v2_linear_batch(wg, tg, dff, H, n, (lmask & TRIPI_HDMD_GATE) ? h_rot : M.h_buf, M.dense_gate, dff);
-            v2_linear_batch(wu, tu, dff, H, n, (lmask & TRIPI_HDMD_UP)   ? h_rot : M.h_buf, M.dense_up,   dff);
-            V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, n, dff, 0 };
-            if (n == 1) v2_swiglu_task(0, 1, &sc);
-            else        v2_parallel(v2_swiglu_task, &sc);
+            const float *xg = (lmask & TRIPI_HDMD_GATE) ? h_rot : M.h_buf;
+            const float *xu = (lmask & TRIPI_HDMD_UP)   ? h_rot : M.h_buf;
+            if (tg == tu && xg == xu && !(tg == TRIPI_GGML_PQ2_0 && n == 48 && v2_pq48_block_rows() > 0)) {
+                const int tile = (tg == TRIPI_FMT_Q4_G32) ? 4 :
+                                 ((tg == TRIPI_GGML_Q4_K || tg == TRIPI_GGML_Q5_K || tg == TRIPI_GGML_IQ4_NL ||
+                                   v2_fmt_uses_m16_q8k_smmla(tg, H)) ? 16 : V2_MAX_M_TILE);
+                for (int m0 = 0; m0 < n; m0 += tile) {
+                    int mc = (n - m0 < tile) ? (n - m0) : tile;
+                    v2_quant_act_for_fmt(xg + (size_t)m0 * H, mc, H, tg);
+                    V2LinSwiGluCtx sc = { wg, wu, M.dense_gate + (size_t)m0 * dff, M.dense_up + (size_t)m0 * dff,
+                                          tg, dff, H, mc, dff };
+                    v2_parallel(v2_lin_swiglu_task, &sc);
+                }
+            } else {
+                v2_linear_batch(wg, tg, dff, H, n, xg, M.dense_gate, dff);
+                v2_linear_batch(wu, tu, dff, H, n, xu, M.dense_up,   dff);
+                V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, n, dff, 0 };
+                if (n == 1) v2_swiglu_task(0, 1, &sc);
+                else        v2_parallel(v2_swiglu_task, &sc);
+            }
             if (lmask & TRIPI_HDMD_DOWN) {
                 v2_hdmd_transform_batch(M.dense_gate, M.dense_gate, n, dff, 0, 0, 0);
             }
@@ -8273,7 +8453,7 @@ static void v2_moe_forward_chunk_ex(const int32_t *ids, const float *embeds_opt,
                 tripi_quant_row_q8_0(M.h_buf, H, A_BUF.q80[0]);
             }
             if (L->tgate != TRIPI_GGML_IQ4_NL || L->tup != TRIPI_GGML_IQ4_NL) {
-                tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k[0]);
+                tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k);
             }
             static float mid_f32_buf[32 * 4096] __attribute__((aligned(64)));
             static TriPiQ8KBlock mid_q8k_buf[32 * 16];
@@ -9132,14 +9312,22 @@ void tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu) {
         // Full Gated Attn: NPU runs attn_q[0..attn_npu) concurrently; CPU runs attn_q[attn_npu..2*q_dim) + K + V + KV cache!
         const int tot_q = (s->attn_q_gated == 1) ? (2 * q_dim) : q_dim;
         const int rem_q = tot_q - attn_npu;
-        const size_t rb_q = tripi_ggml_row_bytes(L->tq, H);
+        const uint8_t *wq = (n > 1 && L->wq_pf && (attn_npu & 3) == 0) ? L->wq_pf : L->wq;
+        const int      tq = (n > 1 && L->wq_pf && (attn_npu & 3) == 0) ? L->tq_pf : L->tq;
+        const uint8_t *wk = (n > 1 && L->wk_pf) ? L->wk_pf : L->wk;
+        const int      tk = (n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
+        const uint8_t *wv = (n > 1 && L->wv_pf) ? L->wv_pf : L->wv;
+        const int      tv = (n > 1 && L->wv_pf) ? L->tv_pf : L->tv;
         if (rem_q > 0) {
             float *dst_q = (s->attn_q_gated == 1) ? (M.qg_buf + attn_npu) : (M.q_buf + attn_npu);
-            v2_linear_batch(L->wq + (size_t)attn_npu * rb_q, L->tq, rem_q, H, n,
+            const size_t q_off_b = v2_fmt_is_packed4(tq)
+                ? ((size_t)(attn_npu / 4) * v2_packed4_quad_bytes(tq, H))
+                : ((size_t)attn_npu * tripi_ggml_row_bytes(tq, H));
+            v2_linear_batch(wq + q_off_b, tq, rem_q, H, n,
                             (lmask & TRIPI_HDMD_WQ) ? M.hdmd_buf : M.h_buf, dst_q, tot_q);
         }
-        v2_linear_batch(L->wk, L->tk, kv_dim, H, n, (lmask & TRIPI_HDMD_WK) ? M.hdmd_buf : M.h_buf, M.k_buf, kv_dim);
-        v2_linear_batch(L->wv, L->tv, kv_dim, H, n, (lmask & TRIPI_HDMD_WV) ? M.hdmd_buf : M.h_buf, M.v_buf, kv_dim);
+        v2_linear_batch(wk, tk, kv_dim, H, n, (lmask & TRIPI_HDMD_WK) ? M.hdmd_buf : M.h_buf, M.k_buf, kv_dim);
+        v2_linear_batch(wv, tv, kv_dim, H, n, (lmask & TRIPI_HDMD_WV) ? M.hdmd_buf : M.h_buf, M.v_buf, kv_dim);
         const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
         const float *rs = (L->is_swa && M.rope_sin_swa) ? M.rope_sin_swa : M.rope_sin;
         const int rcap = L->is_swa ? 0 : M.kv_ring_cap;
@@ -9289,7 +9477,9 @@ static void v2_dense_attn_post_npu(
         return;
     }
 
-    v2_linear_batch(L->wo, L->to, H, wo_k, n, o_in, M.o_buf, H);
+    const uint8_t *wo = (n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
+    const int      to = (n > 1 && L->wo_pf) ? L->to_pf : L->to;
+    v2_linear_batch(wo, to, H, wo_k, n, o_in, M.o_buf, H);
     v2_moe_apply_solospec_lora(layer, o_in, wo_k, n, M.o_buf, H);
     const int do_hdmd = (lmask & (TRIPI_HDMD_GATE | TRIPI_HDMD_UP)) ? 1 : 0;
     V2DenseNormHdmdCopyCtx nc = {
@@ -9318,8 +9508,12 @@ void tripi_v2_moe_dense_attn_wo_cpu(int layer, int n, int wo_npu) {
     const float *o_in = (lmask & TRIPI_HDMD_WO) ? M.hdmd_buf : ((L->is_conv == 2) ? M.gdn_out : M.attn_buf);
     const int rem = H - wo_npu;
     if (rem > 0) {
-        const size_t rb_wo = tripi_ggml_row_bytes(L->to, wo_k);
-        v2_linear_batch(L->wo + (size_t)wo_npu * rb_wo, L->to, rem, wo_k, n, o_in, M.o_buf + wo_npu, H);
+        const uint8_t *wo = (n > 1 && L->wo_pf && (wo_npu & 3) == 0) ? L->wo_pf : L->wo;
+        const int      to = (n > 1 && L->wo_pf && (wo_npu & 3) == 0) ? L->to_pf : L->to;
+        const size_t wo_off_b = v2_fmt_is_packed4(to)
+            ? ((size_t)(wo_npu / 4) * v2_packed4_quad_bytes(to, wo_k))
+            : ((size_t)wo_npu * tripi_ggml_row_bytes(to, wo_k));
+        v2_linear_batch(wo + wo_off_b, to, rem, wo_k, n, o_in, M.o_buf + wo_npu, H);
     }
     // Overlapped with NPU wo_npu: add full-width LoRA delta directly into M.x_buf before wo_merge_prep.
     v2_moe_apply_solospec_lora(layer, o_in, wo_k, n, M.x_buf, H);
@@ -9382,7 +9576,7 @@ void tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi) {
         // Shared activation quant+pack ONCE + fused gate|up single barrier!
         const int fmt = L->tgate;
         const int tile = (fmt == TRIPI_FMT_Q4_G32) ? 4 :
-                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_iq_smmla(fmt, H)) ? 16 : V2_MAX_M_TILE);
+                         ((fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || v2_fmt_uses_m16_q8k_smmla(fmt, H)) ? 16 : V2_MAX_M_TILE);
         for (int m0 = 0; m0 < n; m0 += tile) {
             int mc = (n - m0 < tile) ? (n - m0) : tile;
             v2_quant_act_for_fmt(x_g + (size_t)m0 * H, mc, H, fmt);
@@ -9394,7 +9588,10 @@ void tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi) {
         v2_linear_batch(wu, L->tup,   sub_ff, H, n, x_u, M.dense_up,   sub_ff);
     }
     const size_t down_full_rb = tripi_ggml_row_bytes(L->tdown, dff);
-    const size_t down_col_off = (ff_lo > 0) ? tripi_ggml_row_bytes(L->tdown, ff_lo) : 0;
+    const size_t down_col_off = (ff_lo > 0)
+        ? (v2_fmt_is_packed4(L->tdown) ? (4u * tripi_ggml_row_bytes(L->tdown, ff_lo))
+                                       : tripi_ggml_row_bytes(L->tdown, ff_lo))
+        : 0;
     const int do_down_hdmd = (lmask & TRIPI_HDMD_DOWN) ? 1 : 0;
     if (rblk48 > 0 && v2_pq48_fuse_sw_enabled() && n == 48 && L->tdown == TRIPI_GGML_PQ2_0 &&
         sub_ff <= 9216 && (sub_ff % 1024) == 0 && (H % 16) == 0 &&

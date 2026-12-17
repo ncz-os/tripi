@@ -105,14 +105,24 @@ TriPiDense27BRunner *tripi_dense27b_open(
     for (int i = 0; i < r->n_geoms; i++) r->geoms_desc[i] = r->geoms_asc[r->n_geoms - 1 - i];
     r->max_geom = r->geoms_desc[0];
 
-    /* Independent M=1 policy: Bonsai/Loyal ternary CPU beats hetero M=1; phase-adaptive thread count
-     * parks tid=7 (cpu0) during NPU prefill/verify and wakes all 8 A720 cores during CPU M=1 decode. */
+    /* Independent M=1 policy: ternary and sub-4-bit (IQ1/IQ2/Q2) CPU decode beats 4-bit Q4T hetero M=1;
+     * phase-adaptive thread count parks tid=7 (cpu0) during NPU prefill/verify and wakes all 8 A720 cores for M=1. */
     if (m1_cpu_override >= 0) {
         r->m1_use_cpu = (m1_cpu_override != 0);
     } else {
         const char *env = getenv("TRIPI_D27_M1_CPU");
-        if (env && env[0]) r->m1_use_cpu = (atoi(env) != 0);
-        else               r->m1_use_cpu = (r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN);
+        if (env && env[0]) {
+            r->m1_use_cpu = (atoi(env) != 0);
+        } else {
+            bool sub4_ffn = false;
+            const TriPiGgufTensor *g0 = tripi_gguf_find_tensor(gguf, "blk.0.ffn_gate.weight");
+            if (g0) {
+                int gt = g0->ggml_type;
+                sub4_ffn = (gt == 10 || gt == 16 || gt == 17 || gt == 19 ||
+                            gt == 22 || gt == 29 || gt == 34 || gt == 42 || gt == 142);
+            }
+            r->m1_use_cpu = (r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn;
+        }
     }
     int cur_nt = tripi_v2_get_active_threads();
     int max_nt = tripi_v2_get_spawned_threads();
@@ -379,6 +389,15 @@ int tripi_dense27b_prefill(
 
     if (out_x_raw || out_h_norm) {
         tripi_v2_moe_get_last_x(last_cur, out_x_raw, out_h_norm);
+    }
+    const char *prof_env = getenv("TRIPI_D27_PROFILE");
+    if (prof_env && atoi(prof_env) != 0) {
+        fprintf(stderr,
+                "[tripi_d27_prof] n=%d attn=%.1fms (wo=%.1fms) ffn_wall=%.1fms (cpu_ffn=%.1fms) "
+                "merge=%.1fms npu_exec=%.1fms exposed_wait=%.1fms\n",
+                n, r->stats.attn_s * 1e3, r->stats.wo_s * 1e3, r->stats.ffn_wall_s * 1e3,
+                r->stats.cpu_ffn_s * 1e3, r->stats.merge_s * 1e3,
+                r->stats.npu_exec_s * 1e3, r->stats.exposed_npu_wait_s * 1e3);
     }
     return 0;
 }

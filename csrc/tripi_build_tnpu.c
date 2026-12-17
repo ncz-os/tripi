@@ -353,13 +353,14 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                 tot_u, nb, nb, nrb, up_off, nrb, up_off, up_off, nrb);
         }
     } else if (compact) {
-        int iqr = (real + 3) / 4;
-        int nch = m_dim / 64;
-        int npr = 3 * nrb;
-        int pb  = 256 * iqr;
-        int gb  = (npr + 3) * pb;
-        int ob  = 512 * iqr;
-        int out0 = 4 * gb;
+        int iqr   = (real + 3) / 4;
+        int nch   = m_dim / 64;
+        int up_j  = 3 * ((m_dim + 47) / 48);
+        int npr   = 3 * nrb;
+        int pb    = 256 * iqr;
+        int gb    = (npr + 3) * pb;
+        int ob    = 512 * iqr;
+        int out0  = 4 * gb;
         TriPiV3DescSpec ds[2] = {
             { (uint32_t)gb, (uint32_t)pb, 768u, (uint32_t)pb },
             { (uint32_t)ob, 0, 0, 0 },
@@ -404,17 +405,18 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
             "  }\n"
             "  DMA_WAIT_ALL();\n"
             "}\n",
-            nch, nch, m_dim / 16, npr * 192, gb, npr * 192,
-            m_dim / 16, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
+            nch, nch, up_j, npr * 192, gb, npr * 192,
+            up_j, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
             out0 + ob, 256 * iqr, out0, 256 * iqr,
-            2 * gb, gb / 4, out0, ob, m_dim / 16,
+            2 * gb, gb / 4, out0, ob, up_j,
             npr, 64 * iqr, npr, 64 * iqr, iqr, iqr,
             out0 + ob, 256 * iqr, out0, 256 * iqr);
     } else {
-        int nch = m_dim / 64;
-        int nu  = nrb * nch;
-        int gb  = 2 * 2304;
-        int ob  = 1536;
+        int nch  = m_dim / 64;
+        int up_j = 3 * ((m_dim + 47) / 48);
+        int nu   = nrb * nch;
+        int gb   = 2 * 2304;
+        int ob   = 1536;
         int out0 = 4 * gb;
         TriPiV3DescSpec ds[2] = {
             { (uint32_t)gb, 2304u, (uint32_t)(2304 * nrb), 2304u },
@@ -460,10 +462,10 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
             "  }\n"
             "  DMA_WAIT_ALL();\n"
             "}\n",
-            nu, nu, nch, nch, m_dim / 16, nrb, gb, nrb,
-            nch, nch, m_dim / 16, 2 * gb, nrb, 3 * gb, nrb, nrb, gb, nrb,
+            nu, nu, nch, nch, up_j, nrb, gb, nrb,
+            nch, nch, up_j, 2 * gb, nrb, 3 * gb, nrb, nrb, gb, nrb,
             nch, nch, out0 + ob, nrb, out0, nrb,
-            2 * gb, gb / 4, out0, ob, nch, m_dim / 16,
+            2 * gb, gb / 4, out0, ob, nch, up_j,
             nch, nch, out0 + ob, nrb, out0, nrb);
     }
 
@@ -611,6 +613,7 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     int64_t FF64       = tripi_json_get_i64(root, "FF", 0);
     int64_t ff_npu64   = tripi_json_get_i64(root, "ff_npu", 0);
     int64_t attn_npu64 = tripi_json_get_i64(root, "attn_npu", 0);
+    int64_t gdn_z64    = tripi_json_get_i64(root, "gdn_z", (H64 >= 5120) ? 6144 : 0);
     int64_t wo_npu64   = tripi_json_get_i64(root, "wo_npu", 0);
     int64_t wo_k64     = tripi_json_get_i64(root, "wo_k", 0);
     int64_t ng_gu64    = tripi_json_get_i64(root, "ng_gu", 0);
@@ -651,9 +654,9 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
         S_gu64 <= 0 || S_dn64 <= 0 || S_ap64 < 0 || S_wo64 < 0 ||
         ng_gu64 < 0 || ng_gu64 > 65536 || ng_dn64 < 0 || ng_dn64 > 65536 ||
         ng_ap64 < 0 || ng_ap64 > 65536 || ng_wo64 < 0 || ng_wo64 > 65536 ||
-        (attn_npu64 < 0 || (attn_npu64 > 0 && (attn_npu64 < 6144 || attn_npu64 > 1048576 || (attn_npu64 % 48) != 0))) ||
+        (attn_npu64 < 0 || (attn_npu64 > 0 && (attn_npu64 < 4096 || attn_npu64 > 1048576 || (attn_npu64 % 16) != 0))) ||
         (wo_k64 < 0 || wo_k64 > 1048576) ||
-        (wo_npu64 < 0 || (wo_npu64 > 0 && (wo_npu64 > H64 || (wo_npu64 % 48) != 0 || wo_k64 <= 0 || (wo_k64 % 128) != 0))) ||
+        (wo_npu64 < 0 || (wo_npu64 > 0 && (wo_npu64 > H64 || (wo_npu64 % 16) != 0 || wo_k64 <= 0 || (wo_k64 % 128) != 0))) ||
         (had_bs64 < 0 || had_bs64 > 65536) ||
         (down_had && (had_bs64 != 1024 || (ff_npu64 % 1024) != 0))) {
         fprintf(stderr, "tripi-build-tnpu: invalid meta.json in %s (nl=%lld H=%lld FF=%lld ff_npu=%lld attn_npu=%lld wo_npu=%lld wo_k=%lld had=%d bs=%lld)\n",
@@ -742,6 +745,11 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
 
     for (int gi = 0; gi < n_geoms; gi++) {
         int m = geom_list[gi];
+        if (m <= 0 || (m > 12 && (m % 12) != 0)) {
+            fprintf(stderr, "tripi-build-tnpu: invalid Dense-27B geom M=%d (must be 1..12 or a positive multiple of 12)\n", m);
+            tripi_v3_bundle_destroy(b);
+            return -1;
+        }
         bool compact = (m <= 12);
         int nrb    = compact ? 2 : (m / 12);
         int phys_m = compact ? 24 : m;
@@ -750,8 +758,11 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
 
         int an_m = 0, ng_ap_m = 0;
         if (attn_npu > 0 && ng_ap > 0) {
-            an_m    = (m < 24 && attn_npu > 6144 && (attn_npu % 48 == 0)) ? 6144 : attn_npu;
-            ng_ap_m = (an_m == 6144 && attn_npu > 6144) ? 128 : ng_ap;
+            /* Only truncate attn_npu to 6144 at M<24 when 6144 is the exact full GDN gate width (gdn_z==6144).
+             * For smaller GDN gate widths (e.g., 9B gdn_z=4096), truncating L*_attn.bin shifts qkv tail rows! */
+            bool can_trunc_6144 = (m < 24 && attn_npu > 6144 && gdn_z64 == 6144 && (attn_npu % 48 == 0));
+            an_m    = can_trunc_6144 ? 6144 : attn_npu;
+            ng_ap_m = can_trunc_6144 ? 128 : ng_ap;
         }
         bool has_wo = (wo_npu > 0 && ng_wo > 0 && m >= wo_min_m);
 
@@ -950,6 +961,7 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     hdr.down_hadamard = down_had ? 1 : 0;
     hdr.hadamard_bs   = had_bs;
     hdr.wo_min_m      = wo_min_m;
+    hdr.flags         = TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2;
     hdr.S_gu          = S_gu;
     hdr.S_dn          = S_dn;
     hdr.S_ap          = S_ap;

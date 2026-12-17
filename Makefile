@@ -161,6 +161,7 @@ sanitize: check-version $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-pack-npu-
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter stream_f18_priority
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter phase7_sha256_hw
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter q3k_fast_slice_alignment
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter iq1m_fast_and_q2k_smmla
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter planner_policy_mem_0c

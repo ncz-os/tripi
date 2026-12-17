@@ -135,20 +135,28 @@ typedef int  (*cix_head_init_fn)(const char *, int, uint32_t, uint32_t,
                                  const int8_t *, const uint16_t *,
                                  uint32_t, uint32_t, const int8_t *, const uint16_t *,
                                  const TriPiHeadSplit[13]);
+typedef int  (*cix_head_init_q4_fn)(const char *, int, uint32_t, uint32_t,
+                                    const uint8_t *, const uint16_t *, const uint16_t *,
+                                    uint32_t, uint32_t, const uint8_t *, const uint16_t *, const uint16_t *,
+                                    const TriPiHeadSplit[13]);
 typedef void (*cix_head_launch_fn)(const float *, const float *, float, int);
 typedef void (*cix_head_wait_fn)(int, float *, int32_t *, float *, int32_t *, double *, double *);
 
 typedef struct {
-    void              *dl;
-    cix_init_pool_fn   init_pool;
-    cix_shutdown_fn    shutdown;
-    cix_head_init_fn   head_init;
-    cix_head_launch_fn head_launch;
-    cix_head_wait_fn   head_wait;
-    int32_t            gpu_N;
-    int32_t            K;
-    int32_t            V;
-    bool               active;
+    void               *dl;
+    cix_init_pool_fn    init_pool;
+    cix_shutdown_fn     shutdown;
+    cix_head_init_fn    head_init;
+    cix_head_init_q4_fn head_init_q4;
+    cix_head_launch_fn  head_launch;
+    cix_head_wait_fn    head_wait;
+    int32_t             gpu_row_off;
+    int32_t             gpu_N;
+    int32_t             cpu_r0;
+    int32_t             cpu_r1;
+    int32_t             K;
+    int32_t             V;
+    bool                active;
 } GpuHeadState;
 
 struct TriPiEngine {
@@ -356,8 +364,9 @@ static void pack_tq1_0_to_pq2_0(const uint8_t *src, int N, int K, const int8_t *
 static size_t pack_mat_calc_bytes(int gtype, int N, int K, int32_t *out_fmt) {
     if (gtype == 34 && (K % 256) == 0) { *out_fmt = 142; return (size_t)N * (size_t)(K / 128) * 34u; }
     if ((N & 3) != 0 || (K & 63) != 0) return 0;
-    if (gtype == 11 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q3K_FAST; return (size_t)(N / 4) * (size_t)(K / 256) * 464u; }
-    if (gtype == 12 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q4_G32;   return (size_t)(N / 4) * (size_t)(K / 64) * 160u; }
+    if (gtype == 11 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q3K_FAST;  return (size_t)(N / 4) * (size_t)(K / 256) * 464u; }
+    if (gtype == 29 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_IQ1M_FAST; return (size_t)(N / 4) * (size_t)(K / 256) * 304u; }
+    if (gtype == 12 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q4_G32;    return (size_t)(N / 4) * (size_t)(K / 64) * 160u; }
     if ((gtype == 13 || gtype == 14 || gtype == 20 || gtype == 23) && (K % 256) == 0) {
         *out_fmt = TRIPI_FMT_Q8_I8MM4; return (size_t)(N / 4) * (size_t)(K / 64) * 272u;
     }
@@ -368,6 +377,7 @@ static size_t pack_mat_calc_bytes(int gtype, int N, int K, int32_t *out_fmt) {
 static void pack_one_slice(int gtype, const uint8_t *src, const int8_t *post_signs, int N, int K, uint8_t *dst) {
     if (gtype == 34)      pack_tq1_0_to_pq2_0(src, N, K, post_signs, dst);
     else if (gtype == 11) tripi_v2_pack_q3k_to_q3kfast(src, N, K, dst);
+    else if (gtype == 29) tripi_v2_pack_iq1m_to_iq1mfast(src, N, K, dst);
     else if (gtype == 12) tripi_v2_pack_q4k_to_q4g32(src, N, K, dst);
     else if (gtype == 13) tripi_v2_pack_q5k_to_q8i8mm4(src, N, K, dst);
     else if (gtype == 14) tripi_v2_pack_q6k_to_q8i8mm4(src, N, K, dst);
@@ -567,6 +577,13 @@ static float *keep_f32_t_fmt(KeepList *kl, const TriPiGguf *g, const char *fmt, 
     return f;
 }
 
+static inline uint16_t eng_f32_to_f16_u16(float x) {
+    __fp16 h = (__fp16)x;
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    return u;
+}
+
 static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac) {
     if (!out_t || frac <= 0.0f) return 0;
     double t_gh0 = now_sec();
@@ -587,78 +604,183 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
     }
 
     GpuHeadState *gh = &eng->gpu_head;
-    gh->dl          = dl;
-    gh->init_pool   = (cix_init_pool_fn)dlsym(dl, "tripi_init_pool");
-    gh->shutdown    = (cix_shutdown_fn)dlsym(dl, "tripi_shutdown");
-    gh->head_init   = (cix_head_init_fn)dlsym(dl, "tripi_head_init");
-    gh->head_launch = (cix_head_launch_fn)dlsym(dl, "tripi_head_launch");
-    gh->head_wait   = (cix_head_wait_fn)dlsym(dl, "tripi_head_wait");
+    gh->dl           = dl;
+    gh->init_pool    = (cix_init_pool_fn)dlsym(dl, "tripi_init_pool");
+    gh->shutdown     = (cix_shutdown_fn)dlsym(dl, "tripi_shutdown");
+    gh->head_init    = (cix_head_init_fn)dlsym(dl, "tripi_head_init");
+    gh->head_init_q4 = (cix_head_init_q4_fn)dlsym(dl, "tripi_head_init_q4_g32");
+    gh->head_launch  = (cix_head_launch_fn)dlsym(dl, "tripi_head_launch");
+    gh->head_wait    = (cix_head_wait_fn)dlsym(dl, "tripi_head_wait");
     if (!gh->init_pool || !gh->head_init || !gh->head_launch || !gh->head_wait) {
         dlclose(dl);
         memset(gh, 0, sizeof(*gh));
         return -1;
     }
 
-    char hkind[31];
-    snprintf(hkind, sizeof(hkind), "gpuh_%d", gpu_N);
-    TriPiPackItemDesc hdesc[2];
-    hdesc[0].key_hash = tripi_pack_item_hash(0, out_t->ggml_type, gpu_N, K, 1, 8);
-    hdesc[0].out_fmt  = 8; hdesc[0].reserved = 0;
-    hdesc[0].data_bytes = (uint64_t)gpu_N * (uint64_t)K;
-    hdesc[1].key_hash = tripi_pack_item_hash(1, out_t->ggml_type, gpu_N, K / 32, 1, 1);
-    hdesc[1].out_fmt  = 1; hdesc[1].reserved = 0;
-    hdesc[1].data_bytes = (uint64_t)gpu_N * (uint64_t)(K / 32) * sizeof(uint16_t);
+    /* Choose Q4_g32 tail-vocab GPU head ([V - gpu_N .. V)) for sub-6-bit heads (Q5_K/Q4_K/Q3_K/Q2_K/IQ*)
+     * so GPU uses 5.0 bpw (instead of 8.5 bpw Q8) while CPU preserves exact native precision on [0..V-gpu_N). */
+    bool default_q4 = (gh->head_init_q4 != NULL) &&
+                      (out_t->ggml_type == 13 || out_t->ggml_type == 12 || out_t->ggml_type == 11 ||
+                       out_t->ggml_type == 10 || out_t->ggml_type == 2 || out_t->ggml_type == 20 ||
+                       out_t->ggml_type == 29 || out_t->ggml_type == 16 || out_t->ggml_type == 17);
+    const char *fmt_env = getenv("TRIPI_GPU_HEAD_FMT");
+    bool use_q4 = default_q4;
+    if (fmt_env && strcmp(fmt_env, "q8") == 0) use_q4 = false;
+    else if (fmt_env && strcmp(fmt_env, "q4") == 0 && gh->head_init_q4 != NULL) use_q4 = true;
 
-    double t_hpco0 = now_sec();
-    TriPiPackCache *hpc = eng->model_fp[0] ? tripi_pack_cache_open(eng->model_fp, hkind, hdesc, 2) : NULL;
-    eng->info.load_timers.pack_cache_open_ms += (now_sec() - t_hpco0) * 1e3;
-    if (hpc) eng->info.load_timers.madvise_ms += tripi_pack_cache_madvise_ms(hpc);
-    int8_t *wq_alloc = NULL;
-    uint16_t *ws_alloc = NULL;
-    const int8_t *wq = NULL;
-    const uint16_t *ws = NULL;
-    if (hpc) {
-        wq = (const int8_t *)tripi_pack_cache_ptr(hpc, 0);
-        ws = (const uint16_t *)tripi_pack_cache_ptr(hpc, 1);
-    } else {
-        wq_alloc = (int8_t *)aligned64_alloc((size_t)gpu_N * (size_t)K);
-        ws_alloc = (uint16_t *)aligned64_alloc((size_t)gpu_N * (size_t)(K / 32) * sizeof(uint16_t));
-        if (!wq_alloc || !ws_alloc) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
-        int32_t *rids = (int32_t *)malloc((size_t)gpu_N * sizeof(int32_t));
-        if (!rids) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
-        for (int i = 0; i < gpu_N; i++) rids[i] = i;
-        int qrc = tripi_v2_dequant_rows_to_q8(out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
-        free(rids);
-        if (qrc != 0) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
-        if (eng->model_fp[0]) {
-            const uint8_t *ptrs[2] = { (const uint8_t *)wq_alloc, (const uint8_t *)ws_alloc };
-            (void)tripi_pack_cache_save(eng->model_fp, hkind, hdesc, ptrs, 2);
-        }
-        wq = wq_alloc;
-        ws = ws_alloc;
-    }
+    int32_t gpu_row_off = (use_q4 && gpu_N < V) ? (V - gpu_N) : 0;
+    int32_t cpu_r0 = (gpu_row_off > 0) ? 0 : gpu_N;
+    int32_t cpu_r1 = (gpu_row_off > 0) ? gpu_row_off : V;
 
-    /* GPU-only head mode (cpu_buf_N=0): skip spawning duplicate CIX 7-worker A720 pool! */
     TriPiHeadSplit splits[13];
     memset(splits, 0, sizeof(splits));
     for (int m = 1; m <= 8; m++) {
-        splits[m].gpu_row_off = 0;
+        splits[m].gpu_row_off = (uint32_t)gpu_row_off;
         splits[m].gpu_N       = (uint32_t)gpu_N;
     }
-    int rc = gh->head_init(sdir, K, 0, (uint32_t)gpu_N, wq, ws, 0, 0, NULL, NULL, splits);
-    if (hpc) tripi_pack_cache_close(hpc);
-    free(wq_alloc);
-    free(ws_alloc);
+
+    int rc = -1;
+    if (use_q4) {
+        int nb = K / 32;
+        char hkind[31];
+        snprintf(hkind, sizeof(hkind), "gpuh4_%d_%d", gpu_row_off, gpu_N);
+        TriPiPackItemDesc hdesc[3];
+        hdesc[0].key_hash   = tripi_pack_item_hash(0, out_t->ggml_type + 4000, gpu_N, K, 1, 4);
+        hdesc[0].out_fmt    = 4; hdesc[0].reserved = 0;
+        hdesc[0].data_bytes = (uint64_t)gpu_N * (uint64_t)K;
+        hdesc[1].key_hash   = tripi_pack_item_hash(1, out_t->ggml_type + 4000, gpu_N, nb, 1, 1);
+        hdesc[1].out_fmt    = 1; hdesc[1].reserved = 0;
+        hdesc[1].data_bytes = (uint64_t)gpu_N * (uint64_t)nb * sizeof(uint16_t);
+        hdesc[2].key_hash   = tripi_pack_item_hash(2, out_t->ggml_type + 4000, gpu_N, nb, 1, 2);
+        hdesc[2].out_fmt    = 2; hdesc[2].reserved = 0;
+        hdesc[2].data_bytes = (uint64_t)gpu_N * (uint64_t)nb * sizeof(uint16_t);
+
+        double t_hpco0 = now_sec();
+        TriPiPackCache *hpc = eng->model_fp[0] ? tripi_pack_cache_open(eng->model_fp, hkind, hdesc, 3) : NULL;
+        eng->info.load_timers.pack_cache_open_ms += (now_sec() - t_hpco0) * 1e3;
+        if (hpc) eng->info.load_timers.madvise_ms += tripi_pack_cache_madvise_ms(hpc);
+        uint8_t  *u_alloc = NULL;
+        uint16_t *a_alloc = NULL, *b_alloc = NULL;
+        const uint8_t  *u_ptr = NULL;
+        const uint16_t *a_ptr = NULL, *b_ptr = NULL;
+        if (hpc) {
+            u_ptr = (const uint8_t  *)tripi_pack_cache_ptr(hpc, 0);
+            a_ptr = (const uint16_t *)tripi_pack_cache_ptr(hpc, 1);
+            b_ptr = (const uint16_t *)tripi_pack_cache_ptr(hpc, 2);
+        } else {
+            u_alloc = (uint8_t  *)aligned64_alloc((size_t)gpu_N * (size_t)K);
+            a_alloc = (uint16_t *)aligned64_alloc((size_t)gpu_N * (size_t)nb * sizeof(uint16_t));
+            b_alloc = (uint16_t *)aligned64_alloc((size_t)gpu_N * (size_t)nb * sizeof(uint16_t));
+            float *ftmp = (float *)aligned64_alloc(1024u * (size_t)K * sizeof(float));
+            int32_t *rids = (int32_t *)malloc(1024u * sizeof(int32_t));
+            if (!u_alloc || !a_alloc || !b_alloc || !ftmp || !rids) {
+                free(u_alloc); free(a_alloc); free(b_alloc); free(ftmp); free(rids);
+                dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1;
+            }
+            for (int r0 = 0; r0 < gpu_N; r0 += 1024) {
+                int nr = (gpu_N - r0 < 1024) ? (gpu_N - r0) : 1024;
+                for (int i = 0; i < nr; i++) rids[i] = gpu_row_off + r0 + i;
+                tripi_v2_dequant_rows_f32(out_t->ptr, out_t->ggml_type, rids, nr, K, ftmp);
+                for (int i = 0; i < nr; i++) {
+                    const float *row = ftmp + (size_t)i * K;
+                    uint8_t *ur = u_alloc + (size_t)(r0 + i) * K;
+                    uint16_t *ar = a_alloc + (size_t)(r0 + i) * nb;
+                    uint16_t *br = b_alloc + (size_t)(r0 + i) * nb;
+                    for (int blk = 0; blk < nb; blk++) {
+                        const float *xb = row + blk * 32;
+                        float vmin = xb[0], vmax = xb[0];
+                        for (int j = 1; j < 32; j++) {
+                            if (xb[j] < vmin) vmin = xb[j];
+                            if (xb[j] > vmax) vmax = xb[j];
+                        }
+                        float span = vmax - vmin;
+                        float scale = span / 15.0f;
+                        float inv = (span > 1e-12f) ? (15.0f / span) : 0.0f;
+                        ar[blk] = eng_f32_to_f16_u16(scale);
+                        br[blk] = eng_f32_to_f16_u16(vmin);
+                        uint8_t *ub = ur + blk * 32;
+                        for (int j = 0; j < 32; j++) {
+                            int q = (int)lrintf((xb[j] - vmin) * inv);
+                            if (q < 0) q = 0; else if (q > 15) q = 15;
+                            ub[j] = (uint8_t)q;
+                        }
+                    }
+                }
+            }
+            free(ftmp);
+            free(rids);
+            if (eng->model_fp[0]) {
+                const uint8_t *ptrs[3] = { u_alloc, (const uint8_t *)a_alloc, (const uint8_t *)b_alloc };
+                (void)tripi_pack_cache_save(eng->model_fp, hkind, hdesc, ptrs, 3);
+            }
+            u_ptr = u_alloc;
+            a_ptr = a_alloc;
+            b_ptr = b_alloc;
+        }
+        rc = gh->head_init_q4(sdir, K, (uint32_t)gpu_row_off, (uint32_t)gpu_N, u_ptr, a_ptr, b_ptr,
+                              0, 0, NULL, NULL, NULL, splits);
+        if (hpc) tripi_pack_cache_close(hpc);
+        free(u_alloc);
+        free(a_alloc);
+        free(b_alloc);
+    } else {
+        char hkind[31];
+        snprintf(hkind, sizeof(hkind), "gpuh_%d", gpu_N);
+        TriPiPackItemDesc hdesc[2];
+        hdesc[0].key_hash = tripi_pack_item_hash(0, out_t->ggml_type, gpu_N, K, 1, 8);
+        hdesc[0].out_fmt  = 8; hdesc[0].reserved = 0;
+        hdesc[0].data_bytes = (uint64_t)gpu_N * (uint64_t)K;
+        hdesc[1].key_hash = tripi_pack_item_hash(1, out_t->ggml_type, gpu_N, K / 32, 1, 1);
+        hdesc[1].out_fmt  = 1; hdesc[1].reserved = 0;
+        hdesc[1].data_bytes = (uint64_t)gpu_N * (uint64_t)(K / 32) * sizeof(uint16_t);
+
+        double t_hpco0 = now_sec();
+        TriPiPackCache *hpc = eng->model_fp[0] ? tripi_pack_cache_open(eng->model_fp, hkind, hdesc, 2) : NULL;
+        eng->info.load_timers.pack_cache_open_ms += (now_sec() - t_hpco0) * 1e3;
+        if (hpc) eng->info.load_timers.madvise_ms += tripi_pack_cache_madvise_ms(hpc);
+        int8_t *wq_alloc = NULL;
+        uint16_t *ws_alloc = NULL;
+        const int8_t *wq = NULL;
+        const uint16_t *ws = NULL;
+        if (hpc) {
+            wq = (const int8_t *)tripi_pack_cache_ptr(hpc, 0);
+            ws = (const uint16_t *)tripi_pack_cache_ptr(hpc, 1);
+        } else {
+            wq_alloc = (int8_t *)aligned64_alloc((size_t)gpu_N * (size_t)K);
+            ws_alloc = (uint16_t *)aligned64_alloc((size_t)gpu_N * (size_t)(K / 32) * sizeof(uint16_t));
+            if (!wq_alloc || !ws_alloc) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
+            int32_t *rids = (int32_t *)malloc((size_t)gpu_N * sizeof(int32_t));
+            if (!rids) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
+            for (int i = 0; i < gpu_N; i++) rids[i] = gpu_row_off + i;
+            int qrc = tripi_v2_dequant_rows_to_q8(out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
+            free(rids);
+            if (qrc != 0) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
+            if (eng->model_fp[0]) {
+                const uint8_t *ptrs[2] = { (const uint8_t *)wq_alloc, (const uint8_t *)ws_alloc };
+                (void)tripi_pack_cache_save(eng->model_fp, hkind, hdesc, ptrs, 2);
+            }
+            wq = wq_alloc;
+            ws = ws_alloc;
+        }
+        rc = gh->head_init(sdir, K, (uint32_t)gpu_row_off, (uint32_t)gpu_N, wq, ws, 0, 0, NULL, NULL, splits);
+        if (hpc) tripi_pack_cache_close(hpc);
+        free(wq_alloc);
+        free(ws_alloc);
+    }
+
     if (rc != 0) {
         if (gh->shutdown) gh->shutdown();
         dlclose(dl);
         memset(gh, 0, sizeof(*gh));
         return -1;
     }
-    gh->gpu_N  = gpu_N;
-    gh->K      = K;
-    gh->V      = V;
-    gh->active = true;
+    gh->gpu_row_off = gpu_row_off;
+    gh->gpu_N       = gpu_N;
+    gh->cpu_r0      = cpu_r0;
+    gh->cpu_r1      = cpu_r1;
+    gh->K           = K;
+    gh->V           = V;
+    gh->active      = true;
     eng->info.has_gpu_head = true;
     eng->info.load_timers.gpu_head_open_ms += (now_sec() - t_gh0) * 1e3;
     return 0;
@@ -954,7 +1076,8 @@ static void init_moe_hadamard(TriPiEngine *eng, int nl) {
             long li = strtol(nm + 4, &dot, 10);
             if (!dot || *dot != '.' || li < 0 || li >= nl) continue;
             const char *suf = dot + 1;
-            if (strcmp(suf, "attn_q.weight") == 0 || strcmp(suf, "attn_qkv.weight") == 0) lmasks[li] |= TRIPI_HDMD_WQ;
+            if (strcmp(suf, "attn_qkv_gate.weight") == 0) lmasks[li] |= (TRIPI_HDMD_WQ | TRIPI_HDMD_WK);
+            else if (strcmp(suf, "attn_q.weight") == 0 || strcmp(suf, "attn_qkv.weight") == 0) lmasks[li] |= TRIPI_HDMD_WQ;
             else if (strcmp(suf, "attn_k.weight") == 0 || strcmp(suf, "attn_gate.weight") == 0) lmasks[li] |= TRIPI_HDMD_WK;
             else if (strcmp(suf, "attn_v.weight") == 0) lmasks[li] |= TRIPI_HDMD_WV;
             else if (strcmp(suf, "attn_output.weight") == 0 || strcmp(suf, "ssm_out.weight") == 0) lmasks[li] |= TRIPI_HDMD_WO;
@@ -1138,7 +1261,12 @@ static int load_moe_family(TriPiEngine *eng) {
         gdn_dv    = (gdn_nv > 0) ? (inner / gdn_nv) : 128;
     }
 
-    bool do_pack_attn    = (eng->cfg.pack_attn >= 0) ? (eng->cfg.pack_attn != 0) : (strcmp(arch, "qwen35") != 0);
+    const char *q35_pa = getenv("TRIPI_QWEN35_PACK_ATTN");
+    bool q35_auto_pa = (strcmp(arch, "qwen35") == 0 && eng->plan.mem.file_map_bytes > 0 &&
+                        eng->plan.mem.file_map_bytes <= (4ULL << 30));
+    bool do_pack_attn = (eng->cfg.pack_attn >= 0) ? (eng->cfg.pack_attn != 0) :
+                        (q35_pa && q35_pa[0] ? (atoi(q35_pa) != 0) :
+                         (strcmp(arch, "qwen35") != 0 || q35_auto_pa));
     bool do_pack_experts = (eng->cfg.pack_experts >= 0) ? (eng->cfg.pack_experts != 0) : (strcmp(arch, "lfm2moe") == 0);
     eng->leading_dense   = leading_dense;
     bool pack_q3k        = (strcmp(arch, "smallthinker") == 0);
@@ -1177,12 +1305,22 @@ static int load_moe_family(TriPiEngine *eng) {
         }
     }
     int n_tq1_jobs = 0;
+    int n_iq1m_jobs = 0;
+    const char *iq1mf_env = getenv("TRIPI_IQ1M_FAST");
+    bool use_iq1m_fast = (!iq1mf_env || !iq1mf_env[0] || atoi(iq1mf_env) != 0);
 
     PackBatch pbatch;
     pack_batch_init(&pbatch);
 
-#define MAYBE_ADD_TQ1(T_PTR, DST_P, DST_T) do { \
-    if ((T_PTR) && (T_PTR)->ggml_type == 34) { \
+#define MAYBE_ADD_IQ1M_RAW(PTR, GTYPE, N_ROWS, K_COLS, DST_P, DST_T) do { \
+    if (use_iq1m_fast && (PTR) && (GTYPE) == 29 && ((N_ROWS) % 4) == 0 && ((K_COLS) % 256) == 0) { \
+        pack_batch_add(&pbatch, 29, (PTR), (N_ROWS), (K_COLS), 1, 0, (DST_P), (DST_T), NULL); \
+        n_iq1m_jobs++; \
+    } \
+} while (0)
+
+#define MAYBE_ADD_TQ1_SLICE(T_PTR, SLICE_PTR, N_ROWS, K_COLS, DST_P, DST_T) do { \
+    if ((T_PTR) && (SLICE_PTR) && (T_PTR)->ggml_type == 34) { \
         const int8_t *_ps = NULL; \
         if (is_explicit_post && kv_hdmd_w && kv_hdmd_w->vtype == TRIPI_GGUF_TYPE_ARRAY && \
             kv_hdmd_w->v.arr.elem_type == TRIPI_GGUF_TYPE_STRING) { \
@@ -1192,14 +1330,19 @@ static int load_moe_family(TriPiEngine *eng) {
                 if (_hn && strcmp(_hn, (T_PTR)->name) == 0) { _found = true; break; } \
             } \
             if (_found) { \
-                int _kw = (int)(T_PTR)->dims[0]; \
+                int _kw = (K_COLS); \
                 for (int _pi = 0; _pi < n_post; _pi++) { if (post_w[_pi] == _kw) { _ps = post_s[_pi]; break; } } \
             } \
         } \
-        pack_batch_add_ex(&pbatch, 34, (T_PTR)->ptr, _ps, (int)(T_PTR)->dims[1], (int)(T_PTR)->dims[0], 1, 0, (DST_P), (DST_T), NULL); \
+        pack_batch_add_ex(&pbatch, 34, (SLICE_PTR), _ps, (N_ROWS), (K_COLS), 1, 0, (DST_P), (DST_T), NULL); \
         n_tq1_jobs++; \
+    } else if ((T_PTR) && (SLICE_PTR) && (T_PTR)->ggml_type == 29) { \
+        MAYBE_ADD_IQ1M_RAW((SLICE_PTR), 29, (N_ROWS), (K_COLS), (DST_P), (DST_T)); \
     } \
 } while (0)
+
+#define MAYBE_ADD_TQ1(T_PTR, DST_P, DST_T) \
+    MAYBE_ADD_TQ1_SLICE((T_PTR), (T_PTR) ? (T_PTR)->ptr : NULL, (T_PTR) ? (int)(T_PTR)->dims[1] : 0, (T_PTR) ? (int)(T_PTR)->dims[0] : 0, (DST_P), (DST_T))
 
     for (int l = 0; l < nl; l++) {
         TriPiMoeLayer *L = &layers[l];
@@ -1218,32 +1361,59 @@ static int load_moe_family(TriPiEngine *eng) {
             L->wq = ti->ptr; L->tq = ti->ggml_type;
             L->wo = to->ptr; L->to = to->ggml_type;
             if (do_pack_attn) {
-                pack_batch_add(&pbatch, ti->ggml_type, ti->ptr, (int)ti->dims[1], (int)ti->dims[0], 1, 0, &L->wq_pf, &L->tq_pf, NULL);
-                pack_batch_add(&pbatch, to->ggml_type, to->ptr, (int)to->dims[1], (int)to->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
+                if (ti->ggml_type != 29) pack_batch_add(&pbatch, ti->ggml_type, ti->ptr, (int)ti->dims[1], (int)ti->dims[0], 1, 0, &L->wq_pf, &L->tq_pf, NULL);
+                if (to->ggml_type != 29) pack_batch_add(&pbatch, to->ggml_type, to->ptr, (int)to->dims[1], (int)to->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
             }
             L->conv_w = keep_f32_t_fmt(&eng->keep, g, "blk.%d.shortconv.conv.weight", l);
         } else if (is_gdn) {
             L->is_conv = 2;
+            const int gdn_c = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+            const int gdn_z = gdn_nv * gdn_dv;
             const TriPiGgufTensor *tqkv = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv.weight", l);
             const TriPiGgufTensor *tgat = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_gate.weight", l);
+            const TriPiGgufTensor *tqz  = (!tqkv || !tgat) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv_gate.weight", l) : NULL;
             const TriPiGgufTensor *tout = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_out.weight", l);
             const TriPiGgufTensor *ta   = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_alpha.weight", l);
             const TriPiGgufTensor *tb   = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_beta.weight", l);
-            if (!tqkv || !tgat || !tout || !ta || !tb) { pack_batch_abort(&pbatch); free(nkv_per); return -1; }
-            L->wq = tqkv->ptr; L->tq = tqkv->ggml_type;
-            L->wk = tgat->ptr; L->tk = tgat->ggml_type;
+            const TriPiGgufTensor *tba  = (!ta || !tb) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_beta_alpha.weight", l) : NULL;
+            if (((!tqkv || !tgat) && (!tqz || tqz->ndims != 2 || (int)tqz->dims[0] != H || (int)tqz->dims[1] != gdn_c + gdn_z)) ||
+                !tout ||
+                ((!ta || !tb) && (!tba || tba->ndims != 2 || (int)tba->dims[0] != H || (int)tba->dims[1] != 2 * gdn_nv))) {
+                pack_batch_abort(&pbatch); for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]); free(nkv_per); return -1;
+            }
+            if (tqkv && tgat) {
+                L->wq = tqkv->ptr; L->tq = tqkv->ggml_type;
+                L->wk = tgat->ptr; L->tk = tgat->ggml_type;
+                MAYBE_ADD_TQ1(tqkv, &L->wq, &L->tq);
+                MAYBE_ADD_TQ1(tgat, &L->wk, &L->tk);
+            } else {
+                L->wq = tqz->ptr; L->tq = tqz->ggml_type;
+                L->wk = tqz->ptr + (size_t)gdn_c * (size_t)tqz->row_bytes; L->tk = tqz->ggml_type;
+                MAYBE_ADD_TQ1_SLICE(tqz, L->wq, gdn_c, H, &L->wq, &L->tq);
+                MAYBE_ADD_TQ1_SLICE(tqz, L->wk, gdn_z, H, &L->wk, &L->tk);
+            }
             L->wo = tout->ptr; L->to = tout->ggml_type;
-            MAYBE_ADD_TQ1(tqkv, &L->wq, &L->tq);
-            MAYBE_ADD_TQ1(tgat, &L->wk, &L->tk);
             MAYBE_ADD_TQ1(tout, &L->wo, &L->to);
             if (do_pack_attn) {
-                pack_batch_add(&pbatch, tqkv->ggml_type, tqkv->ptr, (int)tqkv->dims[1], (int)tqkv->dims[0], 1, 0, &L->wq_pf, &L->tq_pf, NULL);
-                pack_batch_add(&pbatch, tgat->ggml_type, tgat->ptr, (int)tgat->dims[1], (int)tgat->dims[0], 1, 0, &L->wk_pf, &L->tk_pf, NULL);
-                pack_batch_add(&pbatch, tout->ggml_type, tout->ptr, (int)tout->dims[1], (int)tout->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
+                int k_in = (int)(tqkv ? tqkv->dims[0] : tqz->dims[0]);
+                int t_q = tqkv ? tqkv->ggml_type : tqz->ggml_type;
+                int t_k = tgat ? tgat->ggml_type : tqz->ggml_type;
+                if (t_q != 29) pack_batch_add(&pbatch, t_q, L->wq, gdn_c, k_in, 1, 0, &L->wq_pf, &L->tq_pf, NULL);
+                if (t_k != 29) pack_batch_add(&pbatch, t_k, L->wk, gdn_z, k_in, 1, 0, &L->wk_pf, &L->tk_pf, NULL);
+                if (tout->ggml_type != 29) pack_batch_add(&pbatch, tout->ggml_type, tout->ptr, (int)tout->dims[1], (int)tout->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
             }
             L->conv_w      = keep_f32_t_fmt(&eng->keep, g, "blk.%d.ssm_conv1d.weight", l);
-            L->ssm_alpha_w = ta->ptr; L->t_alpha = ta->ggml_type;
-            L->ssm_beta_w  = tb->ptr; L->t_beta  = tb->ggml_type;
+            if (ta && tb) {
+                L->ssm_alpha_w = ta->ptr; L->t_alpha = ta->ggml_type;
+                L->ssm_beta_w  = tb->ptr; L->t_beta  = tb->ggml_type;
+                MAYBE_ADD_TQ1(ta, &L->ssm_alpha_w, &L->t_alpha);
+                MAYBE_ADD_TQ1(tb, &L->ssm_beta_w,  &L->t_beta);
+            } else {
+                L->ssm_beta_w  = tba->ptr; L->t_beta = tba->ggml_type;
+                L->ssm_alpha_w = tba->ptr + (size_t)gdn_nv * (size_t)tba->row_bytes; L->t_alpha = tba->ggml_type;
+                MAYBE_ADD_TQ1_SLICE(tba, L->ssm_beta_w,  gdn_nv, H, &L->ssm_beta_w,  &L->t_beta);
+                MAYBE_ADD_TQ1_SLICE(tba, L->ssm_alpha_w, gdn_nv, H, &L->ssm_alpha_w, &L->t_alpha);
+            }
             L->ssm_a       = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ssm_a", l);
             L->ssm_dt_bias = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ssm_dt.bias", l);
             L->ssm_norm    = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ssm_norm.weight", l);
@@ -1272,11 +1442,11 @@ static int load_moe_family(TriPiEngine *eng) {
                 if (to->ggml_type == 11) pack_batch_add(&pbatch, 11, to->ptr, (int)to->dims[1], (int)to->dims[0], 1, 0, &L->wo, &L->to, NULL);
             }
             if (do_pack_attn) {
-                if (tq->ggml_type != 11) pack_batch_add(&pbatch, tq->ggml_type, tq->ptr, (int)tq->dims[1], (int)tq->dims[0], 1, 0, &L->wq_pf, &L->tq_pf, NULL);
-                if (tk->ggml_type != 11) pack_batch_add(&pbatch, tk->ggml_type, tk->ptr, (int)tk->dims[1], (int)tk->dims[0], 1, 0, &L->wk_pf, &L->tk_pf, NULL);
-                if (tv->ggml_type != 11) pack_batch_add(&pbatch, tv->ggml_type, tv->ptr, (int)tv->dims[1], (int)tv->dims[0], 1, 0, &L->wv_pf, &L->tv_pf, NULL);
-                if (to->ggml_type != 11) pack_batch_add(&pbatch, to->ggml_type, to->ptr, (int)to->dims[1], (int)to->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
-                if (tag && tag->ggml_type != 11) pack_batch_add(&pbatch, tag->ggml_type, tag->ptr, (int)tag->dims[1], (int)tag->dims[0], 1, 0, &L->wattn_gate_pf, &L->tattn_gate_pf, NULL);
+                if (tq->ggml_type != 11 && tq->ggml_type != 29) pack_batch_add(&pbatch, tq->ggml_type, tq->ptr, (int)tq->dims[1], (int)tq->dims[0], 1, 0, &L->wq_pf, &L->tq_pf, NULL);
+                if (tk->ggml_type != 11 && tk->ggml_type != 29) pack_batch_add(&pbatch, tk->ggml_type, tk->ptr, (int)tk->dims[1], (int)tk->dims[0], 1, 0, &L->wk_pf, &L->tk_pf, NULL);
+                if (tv->ggml_type != 11 && tv->ggml_type != 29) pack_batch_add(&pbatch, tv->ggml_type, tv->ptr, (int)tv->dims[1], (int)tv->dims[0], 1, 0, &L->wv_pf, &L->tv_pf, NULL);
+                if (to->ggml_type != 11 && to->ggml_type != 29) pack_batch_add(&pbatch, to->ggml_type, to->ptr, (int)to->dims[1], (int)to->dims[0], 1, 0, &L->wo_pf, &L->to_pf, NULL);
+                if (tag && tag->ggml_type != 11 && tag->ggml_type != 29) pack_batch_add(&pbatch, tag->ggml_type, tag->ptr, (int)tag->dims[1], (int)tag->dims[0], 1, 0, &L->wattn_gate_pf, &L->tattn_gate_pf, NULL);
             }
         }
 
@@ -1293,9 +1463,9 @@ static int load_moe_family(TriPiEngine *eng) {
             MAYBE_ADD_TQ1(tu, &L->wup_exps,   &L->tup);
             MAYBE_ADD_TQ1(td, &L->wdown_exps, &L->tdown);
             if (do_pack_attn && strcmp(arch, "qwen35") != 0) {
-                pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], 1, 0, &L->wgate_pf_exps, &L->tgate_pf, NULL);
-                pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], 1, 0, &L->wup_pf_exps,   &L->tup_pf,   NULL);
-                pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], 1, 0, &L->wdown_pf_exps, &L->tdown_pf, NULL);
+                if (tg->ggml_type != 29) pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], 1, 0, &L->wgate_pf_exps, &L->tgate_pf, NULL);
+                if (tu->ggml_type != 29) pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], 1, 0, &L->wup_pf_exps,   &L->tup_pf,   NULL);
+                if (td->ggml_type != 29) pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], 1, 0, &L->wdown_pf_exps, &L->tdown_pf, NULL);
             }
             L->ff_exp = dense_ff;
         } else {
@@ -1329,9 +1499,9 @@ static int load_moe_family(TriPiEngine *eng) {
             } else {
                 L->wgate_exps = tg->ptr; L->wup_exps = tu->ptr; L->wdown_exps = td->ptr;
                 if (do_pack_experts) {
-                    pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], NE, (size_t)L->gate_stride, &L->wgate_pf_exps, &L->tgate_pf, &L->gate_pf_stride);
-                    pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], NE, (size_t)L->up_stride,   &L->wup_pf_exps,   &L->tup_pf,   &L->up_pf_stride);
-                    pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], NE, (size_t)L->down_stride, &L->wdown_pf_exps, &L->tdown_pf, &L->down_pf_stride);
+                    if (tg->ggml_type != 29) pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], NE, (size_t)L->gate_stride, &L->wgate_pf_exps, &L->tgate_pf, &L->gate_pf_stride);
+                    if (tu->ggml_type != 29) pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], NE, (size_t)L->up_stride,   &L->wup_pf_exps,   &L->tup_pf,   &L->up_pf_stride);
+                    if (td->ggml_type != 29) pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], NE, (size_t)L->down_stride, &L->wdown_pf_exps, &L->tdown_pf, &L->down_pf_stride);
                 }
             }
             L->ff_exp = FF;
@@ -1347,9 +1517,9 @@ static int load_moe_family(TriPiEngine *eng) {
             L->wshexp_up   = su->ptr; L->tshexp_up   = su->ggml_type;
             L->wshexp_down = sd->ptr; L->tshexp_down = sd->ggml_type;
             if (do_pack_attn) {
-                pack_batch_add(&pbatch, sg->ggml_type, sg->ptr, (int)sg->dims[1], (int)sg->dims[0], 1, 0, &L->wshexp_gate_pf, &L->tshexp_gate_pf, NULL);
-                pack_batch_add(&pbatch, su->ggml_type, su->ptr, (int)su->dims[1], (int)su->dims[0], 1, 0, &L->wshexp_up_pf,   &L->tshexp_up_pf,   NULL);
-                pack_batch_add(&pbatch, sd->ggml_type, sd->ptr, (int)sd->dims[1], (int)sd->dims[0], 1, 0, &L->wshexp_down_pf, &L->tshexp_down_pf, NULL);
+                if (sg->ggml_type != 29) pack_batch_add(&pbatch, sg->ggml_type, sg->ptr, (int)sg->dims[1], (int)sg->dims[0], 1, 0, &L->wshexp_gate_pf, &L->tshexp_gate_pf, NULL);
+                if (su->ggml_type != 29) pack_batch_add(&pbatch, su->ggml_type, su->ptr, (int)su->dims[1], (int)su->dims[0], 1, 0, &L->wshexp_up_pf,   &L->tshexp_up_pf,   NULL);
+                if (sd->ggml_type != 29) pack_batch_add(&pbatch, sd->ggml_type, sd->ptr, (int)sd->dims[1], (int)sd->dims[0], 1, 0, &L->wshexp_down_pf, &L->tshexp_down_pf, NULL);
             }
         }
 
@@ -1357,15 +1527,20 @@ static int load_moe_family(TriPiEngine *eng) {
         L->use_rope = 1;
     }
 #undef MAYBE_ADD_TQ1
+#undef MAYBE_ADD_TQ1_SLICE
+#undef MAYBE_ADD_IQ1M_RAW
     pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp,
                             &eng->cpu_pack_cache, &eng->info.load_timers);
     for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
-    if (n_tq1_jobs > 0) {
-        /* Release raw TQ1_0 page cache pages now that lossless PQ2_0 tensors are active */
+    if (n_tq1_jobs > 0 || n_iq1m_jobs > 0) {
+        /* Release raw TQ1_0 / IQ1_M page cache pages now that lossless packed tensors are active */
         uint64_t nt_g = tripi_gguf_num_tensors(g);
         for (uint64_t ti = 0; ti < nt_g; ti++) {
             const TriPiGgufTensor *tt = tripi_gguf_tensor_at(g, ti);
-            if (tt && tt->ggml_type == 34) tripi_gguf_fadvise_tensor(g, tt, 4);
+            if (!tt) continue;
+            if ((n_tq1_jobs > 0 && tt->ggml_type == 34) || (n_iq1m_jobs > 0 && tt->ggml_type == 29)) {
+                tripi_gguf_fadvise_tensor(g, tt, 4);
+            }
         }
     }
     free(nkv_per);
@@ -2231,9 +2406,20 @@ static int load_gemma4(TriPiEngine *eng) {
 
 static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
+    const int exp_nl = tripi_gguf_base_block_count(eng->gguf, NULL);
+    const int exp_H  = (int)tripi_gguf_arch_i64(eng->gguf, "embedding_length", 0);
+    const int exp_FF = (int)tripi_gguf_arch_i64(eng->gguf, "feed_forward_length", 0);
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
         char derr[256] = {0};
-        if (tripi_npu_dense_validate_dir(eng->cfg.npu_cache_dir, NULL, derr, sizeof(derr)) == 0) {
+        TriPiDenseBundleHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        if (tripi_npu_dense_validate_dir(eng->cfg.npu_cache_dir, &hdr, derr, sizeof(derr)) == 0) {
+            if (hdr.nl != exp_nl || hdr.H != exp_H || hdr.FF != exp_FF) {
+                fprintf(stderr,
+                        "tripi_engine: warning: --npu-cache '%s' geometry mismatch (cache=%dL H=%d FF=%d vs model=%dL H=%d FF=%d); falling back to CPU\n",
+                        eng->cfg.npu_cache_dir, hdr.nl, hdr.H, hdr.FF, exp_nl, exp_H, exp_FF);
+                return false;
+            }
             if (engine_validate_json_fingerprint(eng, eng->cfg.npu_cache_dir, "meta.json", true) != 0) {
                 fprintf(stderr, "tripi_engine: warning: falling back to CPU due to Dense-27B cache checkpoint mismatch\n");
                 return false;
@@ -2265,6 +2451,7 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
     const char *env_m = getenv("TRIPI_MODELS_DIR");
     if (env_m && env_m[0]) roots[nr++] = env_m;
     char gdir[1024];
+    char gparent[1024];
     snprintf(gdir, sizeof(gdir), "%s", eng->cfg.gguf_path);
     char *sl = strrchr(gdir, '/');
     if (sl) {
@@ -2272,7 +2459,6 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
         roots[nr++] = gdir;
         char *sl2 = strrchr(gdir, '/');
         if (sl2) {
-            static char gparent[1024];
             size_t plen = (size_t)(sl2 - gdir);
             if (plen > 0 && plen < sizeof(gparent)) {
                 memcpy(gparent, gdir, plen);
@@ -2284,7 +2470,10 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
     for (int i = 0; i < nr; i++) {
         char cand[1024];
         snprintf(cand, sizeof(cand), "%s/%s", roots[i], sub);
-        if (tripi_npu_dense_validate_dir(cand, NULL, NULL, 0) == 0 &&
+        TriPiDenseBundleHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        if (tripi_npu_dense_validate_dir(cand, &hdr, NULL, 0) == 0 &&
+            hdr.nl == exp_nl && hdr.H == exp_H && hdr.FF == exp_FF &&
             engine_validate_json_fingerprint(eng, cand, "meta.json", false) == 0) {
             snprintf(out_dir, 1024, "%s", cand);
             return true;
@@ -2873,13 +3062,15 @@ static int32_t run_q4_head(TriPiEngine *eng, const float *h_final) {
         eng->run_gpu_head_dispatches++;
         gh->head_launch(h_final, NULL, 0.0f, 1);
         float cval = -1e30f;
-        int32_t cid = 0;
-        tripi_v2_q4_head_slice(h_final, gh->gpu_N, eng->info.vocab, &cval, &cid);
+        int32_t cid = -1;
+        if (gh->cpu_r0 < gh->cpu_r1) {
+            tripi_v2_q4_head_slice(h_final, gh->cpu_r0, gh->cpu_r1, &cval, &cid);
+        }
         float gmax[8], cmax[8];
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
-        return (gmax[0] > cval) ? gid[0] : cid;
+        return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
     }
     float cval = 0.0f;
     int32_t cid = 0;
@@ -2902,8 +3093,8 @@ static int32_t run_moe_head(TriPiEngine *eng, const float *x_raw, const float *h
         }
         float cval = -3.4e38f;
         int32_t cid = -1;
-        if (gh->gpu_N < eng->info.vocab) {
-            tripi_v2_moe_head_slice(h_norm, gh->gpu_N, eng->info.vocab, &cval, &cid);
+        if (gh->cpu_r0 < gh->cpu_r1) {
+            tripi_v2_moe_head_slice(h_norm, gh->cpu_r0, gh->cpu_r1, &cval, &cid);
         }
         float gmax[8], cmax[8];
         int32_t gid[8], cidl[8];
@@ -2930,8 +3121,8 @@ static void run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, 
         float cvals[16], gmax[16], cmax[16];
         int32_t cids[16], gid[16], cidl[16];
         for (int i = 0; i < m_ver; i++) { cvals[i] = -3.4e38f; cids[i] = -1; }
-        if (gh->gpu_N < eng->info.vocab) {
-            tripi_v2_moe_head_batch_slice(h_all, m_ver, gh->gpu_N, eng->info.vocab, cvals, cids);
+        if (gh->cpu_r0 < gh->cpu_r1) {
+            tripi_v2_moe_head_batch_slice(h_all, m_ver, gh->cpu_r0, gh->cpu_r1, cvals, cids);
         }
         double gms = 0, cms = 0;
         gh->head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
@@ -2949,13 +3140,19 @@ static int engine_check_backend_err(TriPiEngine *eng);
 static int engine_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver, int pos,
                                    int32_t *out_g_ids, float *out_h_all_opt) {
     float *h_dst = out_h_all_opt ? out_h_all_opt : eng->spec_hall;
+    const char *cv_env = getenv("TRIPI_D27_CPU_VERIFY_MAX");
+    int cpu_ver_max = (cv_env && cv_env[0]) ? atoi(cv_env) : 8;
     if ((eng->dense27b_runner || engine_try_lazy_dense27b_init(eng)) &&
         !tripi_dense27b_is_quarantined(eng->dense27b_runner) &&
+        !(cpu_ver_max > 0 && m_ver <= cpu_ver_max && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) &&
         tripi_dense27b_pick_verify_geom(eng->dense27b_runner, m_ver) > 0) {
         int rc = tripi_dense27b_verify_body(eng->dense27b_runner, toks, m_ver, pos, h_dst);
         if (rc != 0) return rc;
         if (out_g_ids) run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);
         return engine_check_backend_err(eng);
+    }
+    if (eng->dense27b_runner && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) {
+        (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
     }
     if (eng->gpu_head.active && out_g_ids && m_ver >= 1 && m_ver <= 8) {
         tripi_v2_moe_verify_batch(toks, m_ver, pos, NULL, h_dst);
@@ -3190,11 +3387,13 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
                 rc = prefill_moe_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
             } else if (do_head && eng->gpu_head.active) {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 if (embeds_opt) tripi_v2_moe_prefill_embeds(ids, embeds_opt, n, pos0, h, 0);
                 else            tripi_v2_moe_prefill(ids, n, pos0, h, 0);
                 tripi_v2_moe_get_last_x(n, eng->x_raw_buf, h);
                 if (engine_check_backend_err(eng) == 0) tok = run_moe_head(eng, eng->x_raw_buf, h);
             } else {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 if (embeds_opt) tok = tripi_v2_moe_prefill_embeds(ids, embeds_opt, n, pos0, h, do_head ? 1 : 0);
                 else            tok = tripi_v2_moe_prefill(ids, n, pos0, h, do_head ? 1 : 0);
             }
@@ -4273,9 +4472,12 @@ int tripi_engine_generate_embeds_ex(
                 float cval[8], gmax[8], cmax[8];
                 int32_t cid[8], gid[8], cidl[8];
                 double gms = 0, cms = 0;
-                tripi_v2_q4_head_batch_slice(h_all, m_ver, eng->gpu_head.gpu_N, eng->info.vocab, cval, cid);
+                for (int i = 0; i < m_ver; i++) { cval[i] = -3.4e38f; cid[i] = -1; }
+                if (eng->gpu_head.cpu_r0 < eng->gpu_head.cpu_r1) {
+                    tripi_v2_q4_head_batch_slice(h_all, m_ver, eng->gpu_head.cpu_r0, eng->gpu_head.cpu_r1, cval, cid);
+                }
                 eng->gpu_head.head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
-                for (int i = 0; i < m_ver; i++) g_ids[i] = (gmax[i] > cval[i]) ? gid[i] : cid[i];
+                for (int i = 0; i < m_ver; i++) g_ids[i] = (cid[i] < 0 || gmax[i] > cval[i]) ? gid[i] : cid[i];
             } else {
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
             }

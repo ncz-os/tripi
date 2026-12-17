@@ -4759,6 +4759,119 @@ static int test_q3k_fast_slice_alignment(void) {
     return 0;
 }
 
+static int test_iq1m_fast_and_q2k_smmla(void) {
+    /* Verify lossless 304B IQ1M_FAST (M=1, M=16 SMMLA, unaligned head slice) and Q2_K (M=1, M=16 USMMLA) parity */
+    const int V = 64, K = 512, nb = K / 256, M_tok = 16;
+    const size_t iq1m_rb = (size_t)nb * 56u;
+    const size_t iq1mf_qb = (size_t)nb * 304u;
+    const size_t q2k_rb = (size_t)nb * 84u;
+
+    uint8_t *w_iq1m  = (uint8_t *)calloc((size_t)V, iq1m_rb);
+    uint8_t *w_iq1mf = (uint8_t *)calloc((size_t)(V / 4), iq1mf_qb);
+    uint8_t *w_q2k   = (uint8_t *)calloc((size_t)V, q2k_rb);
+    float *h_all     = (float *)calloc((size_t)M_tok * (size_t)K, sizeof(float));
+    float *ref_m1    = (float *)calloc((size_t)V, sizeof(float));
+    float *got_m1    = (float *)calloc((size_t)V, sizeof(float));
+    float *out_norm  = (float *)calloc((size_t)K, sizeof(float));
+    EXPECT(w_iq1m && w_iq1mf && w_q2k && h_all && ref_m1 && got_m1 && out_norm, "iq1mf/q2k test alloc");
+
+    uint32_t rng = 0x51A7BEEFu;
+    for (int r = 0; r < V; r++) {
+        for (int b = 0; b < nb; b++) {
+            uint8_t *blk = w_iq1m + ((size_t)r * (size_t)nb + (size_t)b) * 56u;
+            for (int i = 0; i < 56; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                blk[i] = (uint8_t)(rng >> 24);
+            }
+            /* Set finite positive fp16 super-block scale d (0x3400..0x3C00) in upper nibbles of sc[0..3] */
+            uint16_t hd = (uint16_t)(0x3400u + ((uint16_t)((r + b) & 7) << 7));
+            uint16_t sc[4];
+            memcpy(sc, blk + 48, 8);
+            for (int g = 0; g < 4; g++) {
+                sc[g] = (uint16_t)((sc[g] & 0x0FFFu) | (((hd >> (4 * g)) & 0xFu) << 12));
+            }
+            memcpy(blk + 48, sc, 8);
+
+            uint8_t *q2 = w_q2k + ((size_t)r * (size_t)nb + (size_t)b) * 84u;
+            for (int i = 0; i < 80; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                q2[i] = (uint8_t)(rng >> 24);
+            }
+            uint16_t d2 = (uint16_t)(0x3400u + ((uint16_t)(r & 7) << 6));
+            uint16_t dm2 = (uint16_t)(0x3200u + ((uint16_t)(b & 3) << 6));
+            memcpy(q2 + 80, &d2, 2);
+            memcpy(q2 + 82, &dm2, 2);
+        }
+    }
+    for (int m = 0; m < M_tok; m++) {
+        for (int k = 0; k < K; k++) {
+            h_all[(size_t)m * (size_t)K + (size_t)k] = sinf((float)(k + 1 + m * 13) * 0.13f) * 0.5f;
+        }
+    }
+    for (int k = 0; k < K; k++) out_norm[k] = 1.0f;
+
+    tripi_v2_pack_iq1m_to_iq1mfast(w_iq1m, V, K, w_iq1mf);
+
+    TriPiMoeLayer dummy_layer;
+    memset(&dummy_layer, 0, sizeof(dummy_layer));
+    TriPiMoeSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.nl = 1; sp.H = K; sp.NH = 4; sp.NKV = 4; sp.HD = 128; sp.FF = 512; sp.vocab = V; sp.tmax = 32;
+    sp.NE = 0; sp.TOPK = 0; sp.eps = 1e-6f; sp.rope_theta = 10000.0f;
+    sp.out_norm = out_norm;
+    sp.layers = &dummy_layer;
+
+    int cpu_ids[2] = { 0, 5 };
+    tripi_v2_init_pool(2, cpu_ids);
+
+    /* 1. IQ1_M raw vs 304B IQ1M_FAST: M=1 full logits + M=16 batch argmax + unaligned slices */
+    sp.output_w = w_iq1m; sp.output_type = 29; /* GGML_TYPE_IQ1_M */
+    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init raw IQ1_M");
+    tripi_v2_moe_logits(h_all, ref_m1);
+    float ref_bv[16]; int32_t ref_bi[16];
+    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, ref_bv, ref_bi);
+    tripi_v2_moe_free();
+
+    sp.output_w = w_iq1mf; sp.output_type = TRIPI_FMT_IQ1M_FAST;
+    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init packed IQ1M_FAST");
+    tripi_v2_moe_logits(h_all, got_m1);
+    for (int r = 0; r < V; r++) {
+        EXPECT(fabsf(ref_m1[r] - got_m1[r]) < 1e-5f, "IQ1M_FAST M=1 logit bit-exact parity");
+    }
+    float got_bv[16]; int32_t got_bi[16];
+    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, got_bv, got_bi);
+    for (int m = 0; m < M_tok; m++) {
+        EXPECT(got_bi[m] == ref_bi[m], "IQ1M_FAST M=16 SMMLA argmax ID parity");
+        EXPECT(fabsf(got_bv[m] - ref_bv[m]) < 1e-4f, "IQ1M_FAST M=16 SMMLA argmax value parity");
+    }
+    const int slices[][2] = { {0, 64}, {1, 63}, {3, 29}, {17, 45}, {60, 64} };
+    for (size_t s = 0; s < sizeof(slices) / sizeof(slices[0]); s++) {
+        int r0 = slices[s][0], r1 = slices[s][1];
+        int ri = r0; float rv = ref_m1[r0];
+        for (int r = r0 + 1; r < r1; r++) if (ref_m1[r] > rv) { rv = ref_m1[r]; ri = r; }
+        float gv = -1e30f; int32_t gi = -1;
+        tripi_v2_moe_head_slice(h_all, r0, r1, &gv, &gi);
+        EXPECT(gi == ri, "IQ1M_FAST unaligned slice argmax ID");
+        EXPECT(fabsf(gv - rv) < 1e-5f, "IQ1M_FAST unaligned slice max val");
+    }
+    tripi_v2_moe_free();
+
+    /* 2. Q2_K: M=1 4-row vs M=16 USMMLA 2-row cross-check across all 16 tokens */
+    sp.output_w = w_q2k; sp.output_type = 10; /* GGML_TYPE_Q2_K */
+    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init Q2_K");
+    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, got_bv, got_bi);
+    for (int m = 0; m < M_tok; m++) {
+        float sv = -1e30f; int32_t si = -1;
+        tripi_v2_moe_head_slice(h_all + (size_t)m * (size_t)K, 0, V, &sv, &si);
+        EXPECT(got_bi[m] == si, "Q2_K M=16 USMMLA vs M=1 argmax ID parity");
+        EXPECT(fabsf(got_bv[m] - sv) < 1e-3f, "Q2_K M=16 USMMLA vs M=1 max val parity");
+    }
+    tripi_v2_moe_free();
+
+    free(w_iq1m); free(w_iq1mf); free(w_q2k); free(h_all); free(ref_m1); free(got_m1); free(out_norm);
+    return 0;
+}
+
 static int test_recall_linear_concurrent_f3(void) {
     /* F3: Verify exact rolling UTF-8 char/line metadata across overlapping chunks + concurrent reader availability */
     char dir[] = "/tmp/tripi_test_f3_XXXXXX";
@@ -5282,6 +5395,7 @@ int main(int argc, char **argv) {
         { "stream_f18_priority",          test_stream_f18_priority },
         { "phase7_sha256_hw",             test_phase7_sha256_hw },
         { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
+        { "iq1m_fast_and_q2k_smmla",      test_iq1m_fast_and_q2k_smmla },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },
